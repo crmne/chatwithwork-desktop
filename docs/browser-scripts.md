@@ -43,7 +43,7 @@ What the filter can't see: code a script runs inside an allowed page (`page.eval
 ## The card, the switches, the audit
 
 - **The organization** turns scripts on, off by default, like commands on computers.
-- **The person** turns on "Allow scripts" on Desktop's Browser page or with `cww browser scripts on`, on this computer, off by default. Nothing on the server can turn it on.
+- **The person** turns on "Allow scripts" on Desktop's Browser page or with `cww browser allow-scripts`, on this computer, off by default. Nothing on the server can turn it on.
 - **The card** shows the dry run's screenshot, the site and page, the purpose, the steps in plain words, the whole script folded under them, and: "A script runs its own code inside these pages, with your sign-in there. The steps are the assistant's own description of it."
 - **Effect**: destructive, never allowed for the rest of a chat, and never covered by the computer's automatic browser actions.
 - **Audit**, without contents: the script's length in characters and lines, the site, how long it ran, how it ended, how many commands it sent and screenshots it took. Never the script, the page, or what it returned.
