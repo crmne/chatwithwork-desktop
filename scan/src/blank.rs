@@ -5,9 +5,10 @@
 //! and the feeder's shadows are), as a grid of cells about 4 mm across. A
 //! cell holds ink when a share of its pixels are much darker than the
 //! paper. Before counting, what a scanner draws on an empty sheet is taken
-//! out: specks of dust and noise, and long thin lines, straight or slanted,
-//! whole or broken (a streak from dirty glass, the paper's edge and its
-//! shadow), since writing is short strokes. A page is blank when no more
+//! out: specks of dust and noise, and long thin lines at any slant (a
+//! streak from dirty glass, the paper's edge and its shadow; a broken one
+//! when its pieces are each at least 10 mm long), since writing is short
+//! strokes; writing that touches such a line still counts. A page is blank when no more
 //! than [`MAX_INKED_CELLS`] cells hold ink, which a single word ("Anlage",
 //! a page number) already exceeds. Show-through from the other side is
 //! light grey and stays under the darkness threshold.
@@ -29,9 +30,10 @@ const MARGIN_Y: f64 = 0.05;
 const EDGE_SHARE: f64 = 0.6;
 /// A dark part at least this long (10 mm at 150 dpi) ...
 const LINE_LENGTH: f64 = 59.0;
-/// ... whose pixels spread no more than this across its length (a standard
-/// deviation in pixels: a band about 1.7 mm wide) is a line, not writing.
-const LINE_SPREAD: f64 = 3.0;
+/// ... with nearly all its pixels ([`LINE_SHARE`]) this close to its main
+/// axis (a band about 1.4 mm wide) holds a line, not writing.
+const LINE_HALF_WIDTH: f64 = 4.0;
+const LINE_SHARE: f64 = 0.8;
 /// Dark parts smaller than this are specks of dust or the sensor's noise.
 const MIN_STROKE_PIXELS: usize = 6;
 
@@ -97,30 +99,48 @@ pub fn inked_cells(image: &DynamicImage, resolution: u32) -> usize {
     inked
 }
 
-/// Whether the pixels of a part (indices in a mask `w` wide) lie along
-/// one straight line: long along its main axis and narrow across it, at any
-/// slant. A signature or a letter, however long, spreads across.
-fn is_line(part: &[usize], w: u32) -> bool {
+/// The pixels of a part (indices in a mask `w` wide) that make a straight
+/// line through it, at any slant: those within [`LINE_HALF_WIDTH`] of its
+/// main axis, when the axis is long and they are nearly all of the part.
+/// Strokes of writing that touch the line are left out of it, so they still
+/// count; a signature, however long, spreads across and has no line.
+fn line_pixels(part: &[usize], w: u32) -> Option<Vec<usize>> {
+    let point = |i: usize| (f64::from(i as u32 % w), f64::from(i as u32 / w));
     let n = part.len() as f64;
     let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for &i in part {
-        let (x, y) = (f64::from(i as u32 % w), f64::from(i as u32 / w));
+        let (x, y) = point(i);
         (sx, sy) = (sx + x, sy + y);
         (sxx, syy, sxy) = (sxx + x * x, syy + y * y, sxy + x * y);
     }
     let (mx, my) = (sx / n, sy / n);
     let (a, c, b) = (sxx / n - mx * mx, syy / n - my * my, sxy / n - mx * my);
     let spread = (((a - c) / 2.0).powi(2) + b * b).sqrt();
-    let (along, across) = ((a + c) / 2.0 + spread, ((a + c) / 2.0 - spread).max(0.0));
+    let along = (a + c) / 2.0 + spread;
     // A segment of length L spreads L / sqrt(12) along it.
-    (12.0 * along).sqrt() >= LINE_LENGTH && across.sqrt() <= LINE_SPREAD
+    if (12.0 * along).sqrt() < LINE_LENGTH {
+        return None;
+    }
+    // The main axis's direction, and each pixel's distance from it.
+    let angle = 0.5 * (2.0 * b).atan2(a - c);
+    let (dx, dy) = (angle.cos(), angle.sin());
+    let line: Vec<usize> = part
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let (x, y) = point(i);
+            ((x - mx) * dy - (y - my) * dx).abs() <= LINE_HALF_WIDTH
+        })
+        .collect();
+    (line.len() as f64 >= n * LINE_SHARE).then_some(line)
 }
 
 /// Takes out of `ink` (a `w` by `h` mask) what isn't writing: specks of
-/// dust and sensor noise, and lines long and thin, slanted or broken, that
-/// a scanner draws (a dirty glass's streak, the paper's edge and its
-/// shadow). Writing is made of short strokes; a long one is a line, and a
-/// page with writing has strokes besides its lines.
+/// dust and sensor noise, and lines long and thin, at any slant, that a
+/// scanner draws (a dirty glass's streak, the paper's edge and its shadow),
+/// each piece of a broken one when the piece is itself at least
+/// [`LINE_LENGTH`] long. Writing is made of short strokes; a long one is a
+/// line, and a page with writing has strokes besides its lines.
 fn drop_lines_and_specks(ink: &mut [bool], w: u32, h: u32) {
     let mut seen = vec![false; ink.len()];
     let mut stack = Vec::new();
@@ -157,10 +177,12 @@ fn drop_lines_and_specks(ink: &mut [bool], w: u32, h: u32) {
                 }
             }
         }
-        let speck = part.len() < MIN_STROKE_PIXELS;
-        let line = !speck && is_line(&part, w);
-        if speck || line {
+        if part.len() < MIN_STROKE_PIXELS {
             for &i in &part {
+                ink[i] = false;
+            }
+        } else if let Some(line) = line_pixels(&part, w) {
+            for i in line {
                 ink[i] = false;
             }
         }
@@ -168,7 +190,8 @@ fn drop_lines_and_specks(ink: &mut [bool], w: u32, h: u32) {
 }
 
 fn small_gray(image: &DynamicImage, resolution: u32) -> GrayImage {
-    let scale = (LOOK_DPI / f64::from(resolution.max(1))).min(1.0);
+    // Scaled up too, from a lower resolution: every size here is 150 dpi's.
+    let scale = LOOK_DPI / f64::from(resolution.max(1));
     let (w, h) = (
         ((f64::from(image.width()) * scale).round() as u32).max(1),
         ((f64::from(image.height()) * scale).round() as u32).max(1),
@@ -354,6 +377,30 @@ mod tests {
             }
         }
         assert!(!is_blank(&DynamicImage::ImageLuma8(img), 150));
+    }
+
+    #[test]
+    fn a_word_touching_a_scanner_line_is_not_blank() {
+        // "Anlage" whose letters touch a long rule under them.
+        let marks: Vec<_> = (0..6)
+            .map(|i| (500 + i * 14, 800, 2, 20))
+            .chain((0..6).map(|i| (500 + i * 14, 800, 9, 2)))
+            .chain([(300, 818, 600, 6)])
+            .collect();
+        assert!(!is_blank(&page(&marks, 255), 150));
+    }
+
+    #[test]
+    fn a_line_on_a_low_resolution_scan_is_blank() {
+        // 75 dpi: a 15 mm streak is 44 pixels, judged at 150 dpi's sizes.
+        let mut img = GrayImage::from_pixel(620, 877, Luma([250]));
+        for x in 200..244 {
+            img.put_pixel(x, 400, Luma([40]));
+        }
+        for x in 400..444 {
+            img.put_pixel(x, 600, Luma([40]));
+        }
+        assert!(is_blank(&DynamicImage::ImageLuma8(img), 75));
     }
 
     #[test]
