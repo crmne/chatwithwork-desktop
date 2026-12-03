@@ -75,11 +75,10 @@ static SCRIPT_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
         "Run a short Playwright script in a tab of the \"Chat with Work\" group, for a flow that \
          would take many single actions: filling a long form, collecting rows across pages, \
          repeating an edit on every item. Give `purpose` and `steps` in plain words: the person \
-         approves every script on a card that shows them and the whole script. A press that pays \
+         approves each script on a card that shows them and the whole script, unless they \
+         chose to allow everything. A press that pays \
          or buys stops the script before it is sent (`ended: needs_approval`): then use \
-         `browser_click` on that button, which asks on its own card. Besides the helpers below, \
-         `await screenshot({{ page?, locator?, fullPage?, quality? }})` attaches a picture of \
-         the page or an element (at most 6 a script) that comes back with the result. \
+         `browser_click` on that button, which asks on its own card. \
          `timeout_s` is 30 seconds unless given, at most 120. `dry_run: true` checks the tab \
          and shows it, without running anything.\n\n{}",
         guide.trim()

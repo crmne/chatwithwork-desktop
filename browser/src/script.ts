@@ -398,18 +398,24 @@ const command: Method = async (params: Params, policy: Policy) => {
     if (++run.commands > MAX_COMMANDS) throw new ToolError("too_large", "the script sent too many commands");
     const args = cmd.params ?? {};
     if (!cmd.sessionId) return { result: await browserCommand(run, cmd.method, args) };
-    const tabId = [...run.tabs].find(([, session]) => session === cmd.sessionId)?.[0] ?? run.aliases.get(cmd.sessionId);
-    if (tabId === undefined) throw new ToolError("not_found", "that tab isn't one the script can use");
-    // The tab must still be in the group and on an allowed site.
-    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-    const groups = await ourGroupIds();
-    if (!tab || !groups.has(tab.groupId) || !allowed(run, tab.url ?? "")) throw new ToolError("site_not_allowed", "that tab left the group or the sites the person allowed");
+    const sessionId = cmd.sessionId;
+    const checked = async () => {
+      const tabId = [...run.tabs].find(([, session]) => session === sessionId)?.[0] ?? run.aliases.get(sessionId);
+      if (tabId === undefined) throw new ToolError("not_found", "that tab isn't one the script can use");
+      // The tab must still be in the group and on an allowed site.
+      const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+      const groups = await ourGroupIds();
+      if (!tab || !groups.has(tab.groupId) || !allowed(run, tab.url ?? "")) throw new ToolError("site_not_allowed", "that tab left the group or the sites the person allowed");
+      return sessionCommand(run, tabId, cmd.method, args);
+    };
+    // Input takes its turn before any check waits, so a release never
+    // overtakes its press.
     if (cmd.method.startsWith("Input.")) {
-      const turn = run.inputs.then(() => sessionCommand(run, tabId, cmd.method, args));
+      const turn = run.inputs.then(checked);
       run.inputs = turn.catch(() => {});
       return { result: await turn };
     }
-    return { result: await sessionCommand(run, tabId, cmd.method, args) };
+    return { result: await checked() };
   } catch (error) {
     const code = error instanceof ToolError ? error.code : "page_error";
     const text = error instanceof ToolError ? error.message : String((error as Error)?.message ?? error).slice(0, 500);

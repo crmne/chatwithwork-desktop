@@ -101,6 +101,11 @@ URL: https://example.com/signup
 The locator string for a ref from the last snapshot or labelled screenshot
 of that page, or null: `await page.locator(refToLocator({ page, ref: 'e4' })).click()`.
 
+### screenshot({ page?, locator?, fullPage?, quality? })
+
+A plain JPEG of the page (the script's `page` unless given) or of one
+element, added to your answer. At most six pictures a script, labelled or not.
+
 ### screenshotWithAccessibilityLabels({ page, locator?, interactiveOnly? })
 
 Draws a small label with its ref on every visible interactive element,
