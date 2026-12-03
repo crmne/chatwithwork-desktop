@@ -133,7 +133,9 @@ export function submitReason(el: ElementFacts): string | null {
   const label = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title]
     .filter(Boolean)
     .join(" ");
-  const isLink = el.role === "link" || (el.tag === "a" && el.attrs.href !== undefined);
+  // An anchor drawn as a button is judged as one.
+  const actsAsButton = BUTTON_ROLES.has(el.role) || el.attrs.role === "button";
+  const isLink = !actsAsButton && (el.role === "link" || (el.tag === "a" && el.attrs.href !== undefined));
   if (isLink) {
     return LINK_RE.test(label) ? `it's named “${short(label)}”` : null;
   }

@@ -325,7 +325,9 @@ export async function send<T = any>(
       // so after taking the frame out (and attaching again, if Chrome let go
       // of the tab) it's sent once more. Cleanups and guarded checks never
       // attach again.
-      if (!restrictedFrameError(error) || options.guard || options.existingOnly || options.cleanup || !await removeRestrictedFrames(tabId)) throw error;
+      // Input is never sent twice, and nothing after Stop.
+      if (!restrictedFrameError(error) || options.guard || options.existingOnly || options.cleanup || method.startsWith("Input.") || !await removeRestrictedFrames(tabId)) throw error;
+      if (halted) throw browserStopped();
       if (!sessions.has(tabId)) await attach(tabId, options);
       return await command();
     }

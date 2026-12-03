@@ -169,12 +169,18 @@ const AMOUNT_NEAR = `function () {
 
 export const PAYS = "this click pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice. Nothing was clicked";
 
+// Whether the element's form asks for card details.
+const PAYMENT_FORM = `function () {
+  const form = this.form || this.closest("form");
+  return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
+}`;
+
 export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts | null = null, surfaceId?: number): Promise<{ purchase?: true; amount?: string }> {
-  const formPays = await callOn<boolean>(tabId, t.backendNodeId, `function () {
-    const form = this.form || this.closest("form");
-    return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
-  }`).catch(() => false);
-  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts))) return {};
+  const formPays = await callOn<boolean>(tabId, t.backendNodeId, PAYMENT_FORM).catch(() => false);
+  // The surface the press lands on counts as much as the element: a radio
+  // inside a submit button sends the button's form.
+  const surfacePays = surface && surfaceId !== undefined && submitReason(surface) ? await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM).catch(() => false) : false;
+  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts)) && !surfacePays) return {};
   const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
   return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
 }
@@ -541,7 +547,11 @@ const click: Method = async (params, policy) => {
     return { dry_run: true, ...about(now), ...what, ...shot };
   }
   const started = Date.now();
-  await pressAt(t, policy, surface, location);
+  await pressAt(t, policy, surface, location, 1, unlessPays ? async () => {
+    const now = await target(params, policy);
+    const own = surface !== now.backendNodeId ? await surfaceFacts(now.tabId, surface) : null;
+    if ((await purchaseOf(now.tabId, now, own, own ? surface : undefined)).purchase) throw new ToolError("needs_approval", PAYS);
+  } : undefined);
   return { dry_run: false, ...what, ...(await settle(t.tabId, policy, started)) };
 };
 
@@ -549,7 +559,7 @@ const click: Method = async (params, policy) => {
 // guard against a layout change during dispatch, a hover, then a recheck
 // that nothing now covers the point and the control is still ready before
 // the press. Never retried after the press is sent.
-export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1): Promise<void> {
+export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, afterHover?: () => Promise<void>): Promise<void> {
   const key = `__cwwPointer_${crypto.randomUUID()}`;
   const document = await mainDocument(t.tabId);
   const contextId = await isolatedContext(t.tabId);
@@ -567,6 +577,8 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
     if (moved) throw new ToolError("page_error", moved);
     const state = await callOn<PointerState>(t.tabId, t.backendNodeId, POINTER_STATE, [], [surface]);
     if (state.reason) throw new ToolError("page_error", state.reason);
+    // A hover can rename what's under the pointer ("Continue" to "Pay now").
+    await afterHover?.();
     for (let count = 1; count <= clicks; count++) {
       if (count > 1) {
         // A double click's first press may have opened another page: the

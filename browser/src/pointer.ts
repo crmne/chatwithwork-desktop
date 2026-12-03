@@ -129,7 +129,7 @@ function hitTarget(target: Element, point: Point, control: Element = target, act
     // HTML interactive content plus ARIA/focusable controls: label activation
     // must not borrow the painted surface of another independent action.
     if (target !== control && element !== control && element.matches(
-      'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [tabindex]',
+      'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="tab"], [role="treeitem"], [tabindex]',
     )) {
       return `a different interactive element <${element.localName}> is drawn over that control; read the page again`;
     }

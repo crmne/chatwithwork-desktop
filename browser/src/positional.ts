@@ -353,7 +353,9 @@ const clickAt: Method = async (params, policy) => {
   // An automatic click never pays, judged again right before the press.
   if (unlessPays && (await purchaseOf(tabId, again)).purchase) throw new ToolError("needs_approval", PAYS);
   const started = Date.now();
-  await pressAt(t, policy, t.backendNodeId, location, double ? 2 : 1);
+  await pressAt(t, policy, t.backendNodeId, location, double ? 2 : 1, unlessPays ? async () => {
+    if ((await purchaseOf(tabId, await underPoint(tabId, location, policy))).purchase) throw new ToolError("needs_approval", PAYS);
+  } : undefined);
   captures.delete(tabId);
   return { dry_run: false, ...what, ...(await after(tabId, policy, started)) };
 };
