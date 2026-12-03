@@ -2,6 +2,13 @@
 # browser extension's tests), on amd64 and arm64. Tools only: the checkout is
 # mounted when a job runs. It mirrors CI's Linux jobs (.github/workflows/ci.yml
 # and .github/actions/speech-build); change them together.
+#
+# Rust and Node come from their official images on Docker Hub, multi-arch,
+# rather than from install scripts or tarballs fetched over curl.
+ARG NODE_VERSION=26.13.1
+FROM rust:1-slim-bookworm AS rust
+FROM node:${NODE_VERSION}-bookworm-slim AS node
+
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -12,7 +19,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 # private cupsd of tests/printing_cups.rs, libsane1 (loaded at run time, with
 # SANE's `test` backend) and Tesseract with English and German.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential ca-certificates curl git python3 xz-utils \
+      build-essential ca-certificates curl git python3 \
       pkg-config cmake clang libclang-dev \
       libasound2-dev libpipewire-0.3-dev \
       libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
@@ -25,24 +32,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # SANE's test device only: a fake feeder, never a real scanner.
 RUN mkdir -p /etc/cww-sane.d && echo test > /etc/cww-sane.d/dll.conf
 
-# Rust stable, as CI's dtolnay/rust-toolchain@stable. Jobs run as a normal
-# user, so cargo's and rustup's homes are writable by everyone.
+# Rust stable, as CI's dtolnay/rust-toolchain@stable, with rustfmt and
+# clippy (rustup checks them against the channel's signed manifest). Jobs
+# run as a normal user, so cargo's and rustup's homes are writable by
+# everyone.
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --no-modify-path --profile minimal \
-          --default-toolchain stable --component rustfmt,clippy \
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+RUN rustup component add rustfmt clippy \
     && chmod -R a+w "$RUSTUP_HOME" "$CARGO_HOME"
 
-# Node, the version CI's browser job sets up, from nodejs.org's build for
-# this architecture.
-ARG NODE_VERSION=26.13.1
-RUN case "$(dpkg --print-architecture)" in \
-      amd64) arch=x64 ;; arm64) arch=arm64 ;; \
-      *) echo "no Node build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.xz" \
-      | tar -xJ -C /usr/local --strip-components=1 --exclude='*.md' --exclude=LICENSE
+# Node, the version CI's browser job sets up.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node --version && npm --version
 
 # Chromium's system libraries for the extension's Playwright tests. The
 # browser itself is downloaded by `npx playwright install chromium` in the
