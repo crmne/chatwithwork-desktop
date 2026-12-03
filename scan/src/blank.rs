@@ -191,9 +191,14 @@ fn drop_lines_and_specks(ink: &mut [bool], w: u32, h: u32) {
 
 fn small_gray(image: &DynamicImage, resolution: u32) -> GrayImage {
     // Scaled up too, from a lower resolution: every size here is 150 dpi's.
-    // No scanner scans below 50 dpi; a resolution said to be lower (or 0)
-    // is taken as that, so a page is never scaled up more than three times.
-    let scale = LOOK_DPI / f64::from(resolution.max(50));
+    // No scanner scans below 50 dpi; a resolution said to be lower is taken
+    // as that, so a page is never scaled up more than three times. An
+    // unknown one (0) leaves the page as it is: scaling it up on a guess
+    // would stretch short strokes of writing into lines.
+    let scale = match resolution {
+        0 => 1.0,
+        dpi => LOOK_DPI / f64::from(dpi.max(50)),
+    };
     let (w, h) = (
         ((f64::from(image.width()) * scale).round() as u32).max(1),
         ((f64::from(image.height()) * scale).round() as u32).max(1),
@@ -408,6 +413,15 @@ mod tests {
     #[test]
     fn a_resolution_of_zero_is_judged_without_blowing_up_the_page() {
         assert!(is_blank(&page(&[], 255), 0));
+    }
+
+    #[test]
+    fn writing_at_an_unknown_resolution_is_not_blank() {
+        let marks: Vec<_> = (0..6)
+            .map(|i| (500 + i * 14, 800, 2, 20))
+            .chain((0..6).map(|i| (500 + i * 14, 800, 9, 2)))
+            .collect();
+        assert!(!is_blank(&page(&marks, 255), 0));
     }
 
     #[test]
