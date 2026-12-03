@@ -228,7 +228,8 @@ pub(crate) async fn call(
         Some(route) => {
             tracing::debug!("using bundled browser engine");
             let session = bridge.engine_session().ok_or_else(failed)?;
-            execute(
+            let fallback = (method == "select").then(|| params.clone());
+            let result = execute(
                 bridge,
                 &route.installation,
                 session,
@@ -236,7 +237,17 @@ pub(crate) async fn call(
                 params,
                 route.deadline,
             )
-            .await
+            .await;
+            match (result, fallback) {
+                // A list the page draws itself (a combobox, a listbox): the
+                // engine takes only native lists, and the extension refused it
+                // at admission, before any input left. The extension's own
+                // clicks choose in it, under the same checks.
+                (Err(error), Some(params)) if refused_at_admission(&error) => {
+                    bridge.call(method, params).await
+                }
+                (result, _) => result,
+            }
         }
         None => bridge.call(method, params).await,
     }
@@ -730,6 +741,12 @@ pub(crate) async fn execute(
     result
 }
 
+/// The extension's own refusal of an engine select at admission: the target
+/// isn't a native `<select>` (engine.ts, `semantic`). Nothing was sent.
+fn refused_at_admission(error: &ToolError) -> bool {
+    error.code == ErrorCode::Unsupported && error.message == "not a native list"
+}
+
 fn is_uncertain(error: &ToolError) -> bool {
     error.code == ErrorCode::PageError && error.message == failed().message
 }
@@ -749,7 +766,9 @@ pub(crate) fn outcome_error(action: &str, answer: &Value) -> Option<ToolError> {
     let message = if outcome.get("dispatched")?.as_bool()? {
         let observed = outcome.get("observed")?;
         let flag = |key: &str| observed.get(key).and_then(Value::as_bool);
+        let typed_in = observed.get("value_matches").and_then(Value::as_bool) == Some(true);
         let sent = match (action, outcome.get("complete").and_then(Value::as_bool)) {
+            ("type", _) if typed_in => "The text is in the field",
             ("select", _) => "The choice was sent",
             ("type", Some(true)) => "The text was sent",
             // The text may be on the page before the extension hears it was
@@ -784,6 +803,13 @@ pub(crate) fn outcome_error(action: &str, answer: &Value) -> Option<ToolError> {
             };
             if flag("dialog") == Some(true) {
                 parts.push("a dialog opened and was dismissed");
+            }
+            // Typing is checked by reading the field back, never by the
+            // page's address.
+            match flag("value_matches") {
+                Some(true) => parts.push("reading the field back shows exactly the text"),
+                Some(false) => parts.push("reading the field back doesn't show the text typed"),
+                None => {}
             }
             match flag("element_present") {
                 Some(true) => parts.push("the element is still there"),
