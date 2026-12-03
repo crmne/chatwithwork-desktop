@@ -503,13 +503,10 @@ fn unreadable(number: Option<usize>) -> Value {
 /// a page that isn't there: `not_found`, which the scan window drops
 /// without a word.
 fn load_shown(scans: &Scans, page: &Page) -> Result<DynamicImage, Value> {
-    load(page).map_err(|missing| {
-        let session = scans.session.lock().expect("session");
-        match find(&session, page.id) {
-            Ok(_) => missing,
-            Err(gone) => gone,
-        }
-    })
+    let image = load(page);
+    // Checked after reading too: a deleted page may have shared its file.
+    find(&scans.session.lock().expect("session"), page.id)?;
+    image
 }
 
 fn data_url(image: &DynamicImage, longest: u32, quality: u8) -> String {
@@ -1007,10 +1004,13 @@ pub async fn scan_edit(
         let image = load_shown(&scans, &page)?;
         page.thumb = data_url(&as_sent(&page, &image), THUMB, 70);
         let mut session = scans.session.lock().expect("session");
-        if let Some(slot) = session.pages.iter_mut().find(|p| p.id == page.id) {
-            *slot = page.clone();
-            session.scan_id = None;
-        }
+        let slot = session
+            .pages
+            .iter_mut()
+            .find(|p| p.id == page.id)
+            .ok_or_else(|| refusal("not_found", "That page isn't in the scan any more."))?;
+        *slot = page.clone();
+        session.scan_id = None;
         Ok(json!({ "page": page.json() }))
     })
     .await?
@@ -1613,9 +1613,18 @@ mod tests {
             id: 3,
             ..first.clone()
         };
-        let scans = scans_with(dir.path(), vec![first.clone(), second.clone(), shared]);
+        let scans = scans_with(
+            dir.path(),
+            vec![first.clone(), second.clone(), shared.clone()],
+        );
         let left = scans.arrange(3, None, true).unwrap();
         assert_eq!(left.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+        // Its file is still there, but a request about it is about a page
+        // that's gone.
+        assert_eq!(
+            load_shown(&scans, &shared).unwrap_err()["code"],
+            "not_found"
+        );
         assert!(
             load_shown(&scans, &first).is_ok(),
             "the other page's file stays"
