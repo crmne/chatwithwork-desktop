@@ -24,13 +24,30 @@ The full Apache-2.0 license accompanies this file as LICENSE-APACHE.
 
 cdp.ts's removal of other extensions' frames before attaching and retrying
 (removeRestrictedFrames, attach, send) follows Playwriter's
-removeRestrictedIframes and its reattach after a refused command:
+removeRestrictedIframes and its reattach after a refused command. The
+browser script helpers in engine/script/ (helpers.mjs, aria-snapshot.mjs,
+cdp.mjs, clean-html.mjs, diff.mjs, locator-string.mjs, page-markdown.mjs,
+styles.mjs, wait-for-page-load.mjs) are ported from Playwriter's sandbox
+helpers, and engine/script/prompt.md adapts its guide for models:
 
 Playwriter
 Copyright (c) 2026 Tommy D. Rossi
 https://github.com/remorses/playwriter/tree/530eebc55332b8e2ad3b19d25a2e0472aa9d39db
   extension/src/background.ts
   extension/src/session-reattach.ts
+  playwriter/src/executor.ts
+  playwriter/src/aria-snapshot.ts
+  playwriter/src/a11y-client.ts
+  playwriter/src/cdp-session.ts
+  playwriter/src/playwright-import.ts
+  playwriter/src/clean-html.ts
+  playwriter/src/htmlrewrite.ts
+  playwriter/src/diff-utils.ts
+  playwriter/src/page-markdown.ts
+  playwriter/src/styles.ts
+  playwriter/src/wait-for-page-load.ts
+  playwriter/src/skill.md
+  playwriter/src/resource.md
 The repository is MIT licensed (its LICENSE, reproduced below); its extension
 package declares Apache-2.0, whose text accompanies this file as
 LICENSE-APACHE. Both permit this use.

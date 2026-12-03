@@ -1,0 +1,23 @@
+The browser script helpers in script/ are ported from Playwriter's sandbox
+helpers, and script/prompt.md adapts its guide for models. Each file names
+its sources at its top.
+
+Playwriter
+Copyright (c) 2026 Tommy D. Rossi
+https://github.com/remorses/playwriter/tree/530eebc55332b8e2ad3b19d25a2e0472aa9d39db
+  playwriter/src/executor.ts
+  playwriter/src/aria-snapshot.ts
+  playwriter/src/a11y-client.ts
+  playwriter/src/cdp-session.ts
+  playwriter/src/playwright-import.ts
+  playwriter/src/clean-html.ts
+  playwriter/src/htmlrewrite.ts
+  playwriter/src/diff-utils.ts
+  playwriter/src/page-markdown.ts
+  playwriter/src/styles.ts
+  playwriter/src/wait-for-page-load.ts
+  playwriter/src/skill.md
+  playwriter/src/resource.md
+
+Playwriter is MIT licensed; its license accompanies this file as
+LICENSE-PLAYWRITER.
