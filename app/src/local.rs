@@ -18,7 +18,7 @@ use tauri::{AppHandle, State, Webview};
 use crate::desktop::Desktop;
 
 /// Control requests the settings pages may send (CONTROL.md).
-pub const ALLOWED: [&str; 31] = [
+pub const ALLOWED: [&str; 32] = [
     "hello",
     "status",
     "pause",
@@ -50,6 +50,7 @@ pub const ALLOWED: [&str; 31] = [
     "browser_ask_before_actions",
     "browser_blocked_site",
     "browser_changes",
+    "browser_scripts",
     "browser_stopped",
     "browser_bot",
 ];

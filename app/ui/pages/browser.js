@@ -99,7 +99,7 @@ export function render(app) {
   const view = app.view("browser");
   const page = h("div", { class: "page" }, pageHeader("Browser", "Use your browser through the extension, in its Chat with Work tab group."));
   if (!app.status) { append(page, agentMissing(app)); return page; }
-  const browser = { sites: [], blocked_sites: [], all_sites: false, ask_before_actions: true, bots: [], ...app.status.browser };
+  const browser = { sites: [], blocked_sites: [], all_sites: false, ask_before_actions: true, scripts: false, bots: [], ...app.status.browser };
   const stoppedByExtension = !!browser.extension?.stopped;
   const on = browser.enabled && !browser.stopped && !stoppedByExtension;
   append(page, group(
@@ -109,6 +109,9 @@ export function render(app) {
     browser.enabled ? setting("Allow actions", "Click, type and navigate on permitted sites.",
       switchInput(browser.changes, changes => change(app, { cmd: "browser_changes", changes }), { label: "Allow actions in the browser", key: "browser-actions", disabled: view.busy })) : null,
     browser.enabled ? uploads(browser) : null,
+    browser.enabled ? setting("Allow scripts", "Lets Chat with Work run a short program in the tab group’s pages, each one approved in Chat with Work. Payments still ask on their own.",
+      switchInput(!!browser.scripts, scripts => change(app, { cmd: "browser_scripts", scripts }),
+        { label: "Allow scripts in the browser", key: "browser-scripts", disabled: view.busy || (!browser.changes && !browser.scripts) })) : null,
     browser.enabled ? setting("Ask before browser actions", browser.ask_before_actions
       ? "Approve actions in Chat with Work."
       : "Actions run without asking, including sending, buying and deleting.",

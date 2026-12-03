@@ -108,3 +108,20 @@ test("uploads say how to turn on the browser's file access, only when it's off",
     {changes:true, extension:{browser:"Chrome"}},
   ]) assert.equal(byKey(render(fixture(overrides).app), "browser-uploads"), null);
 });
+
+test("scripts are off by default, need actions, and turn on through the guarded native request", async () => {
+  const {app,browser}=fixture();
+  let control=byKey(render(app),"browser-scripts");
+  assert.equal(control.checked,false);assert.equal(control.disabled,true);
+  assert.ok(render(app).textContent.includes("Lets Chat with Work run a short program in the tab group’s pages, each one approved in Chat with Work. Payments still ask on their own."));
+  browser.changes=true;control=byKey(render(app),"browser-scripts");
+  assert.equal(control.disabled,false);
+  control.checked=true;control.fire("change");await flush();
+  assert.deepEqual(calls.at(-1).args.request,{cmd:"browser_scripts",scripts:true});
+  browser.scripts=true;control=byKey(render(app),"browser-scripts");
+  assert.equal(control.checked,true);
+  control.checked=false;control.fire("change");await flush();
+  assert.deepEqual(calls.at(-1).args.request,{cmd:"browser_scripts",scripts:false});
+  // Turning actions off leaves a switch that's on still able to turn off.
+  forgetSaving();browser.changes=false;assert.equal(byKey(render(app),"browser-scripts").disabled,false);
+});
