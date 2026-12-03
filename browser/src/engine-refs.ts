@@ -20,6 +20,12 @@ export function rememberRefs(tab: number, document: DocumentIdentity, text: stri
   }
   for (const match of text.matchAll(/\[ref=e(\d+)\]/g)) if (entry.refs.size < 20_000) entry.refs.add(Number(match[1]));
 }
+// A ref the extension itself named in an answer (an overlay's close button),
+// so the next call may use it as if browser_read had shown it.
+export async function rememberRef(tab: number, ref: number): Promise<void> {
+  const document = await documentIdentity(tab);
+  rememberRefs(tab, document, `[ref=e${ref}]`);
+}
 export async function requireRef(tab: number, ref: number): Promise<DocumentIdentity> {
   const entry = seen.get(tab);
   const current = await documentIdentity(tab);

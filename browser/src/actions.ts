@@ -11,6 +11,7 @@ import { linkTarget } from "./links.js";
 import { hostOfUrl, siteAllowed } from "./sites.js";
 import { documentIdentity, rememberRefs, sameDocument } from "./engine-refs.js";
 import { page, snapshotText, type AXNode } from "./snapshot.js";
+import { SCROLL_TARGET } from "./pointer.js";
 import { uploadMarks, type DomNode, type UploadMark } from "./upload-marks.js";
 
 export interface Policy {
@@ -28,6 +29,23 @@ export type Params = Record<string, unknown>;
 export type Method = (params: Params, policy: Policy) => Promise<unknown>;
 
 const READ_MAX_CHARS = 32_000;
+// What a read may spend on its extras; Chat with Work waits 20 seconds for
+// the whole answer, the daemon 18.
+const READ_BUDGET_MS = 9_000;
+
+// `work`, or `fallback` once `ms` passed (the work isn't cancelled). Stop
+// still wins.
+async function bounded<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const SCREENSHOT_MAX_BYTES = 180_000;
 const SCREENSHOT_MAX_WIDTH = 1280;
 const WAIT_MAX_SECONDS = 15;
@@ -114,11 +132,20 @@ const read: Method = async (params, policy) => {
   const maxChars = integer(params.max_chars, "max_chars", 1, READ_MAX_CHARS, READ_MAX_CHARS);
   const tab = await tabFor(params, policy);
   const tabId = tab.id!;
+  const started = Date.now();
   const document = await documentIdentity(tabId);
   const { nodes, sensitive } = await sensitiveFields(tabId);
-  const { clickable, hrefs } = await clickableElements(tabId);
-  const uploads = await pageUploads(tabId);
-  const regions = await unreferenced(tabId);
+  // The extras (unlabelled controls, link targets, upload fields, drawn
+  // areas) come from heavier snapshots of the page. On a big page in a
+  // background tab they could take longer than Chat with Work waits for an
+  // answer ("didn't answer in time"): each gets what's left of the read's
+  // budget, and the read answers without what didn't come in time.
+  const remaining = () => Math.max(0, READ_BUDGET_MS - (Date.now() - started));
+  const [{ clickable, hrefs }, uploads, regions] = await Promise.all([
+    bounded(clickableElements(tabId), remaining(), { clickable: new Set<number>(), hrefs: new Map<number, string>() }),
+    bounded(pageUploads(tabId), remaining(), new Map<number, UploadMark>()),
+    bounded(unreferenced(tabId), remaining(), ""),
+  ]);
   const now = await still(tabId, policy);
   // Where links go, only as far as browser_open could go anyway (links.ts).
   const links = new Map<number, string>();
@@ -226,7 +253,8 @@ const scroll: Method = async (params, policy) => {
   const tab = await tabFor(params, policy);
   const tabId = tab.id!;
   if (backendNodeId !== undefined) {
-    await send(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+    // At once, never following the page's smooth scrolling (pointer.ts).
+    await callOn(tabId, backendNodeId, SCROLL_TARGET, [null]);
   } else {
     const direction = params.direction ?? "down";
     if (direction !== "up" && direction !== "down") {
@@ -255,14 +283,20 @@ const scroll: Method = async (params, policy) => {
 async function sensitiveFields(tabId: number): Promise<{ nodes: AXNode[]; sensitive: Set<number> }> {
   const { nodes } = await send<{ nodes: AXNode[] }>(tabId, "Accessibility.getFullAXTree");
   const sensitive = new Set<number>();
-  for (const node of nodes) {
-    const role = String(node.role?.value ?? "");
-    if (node.ignored || node.backendDOMNodeId === undefined || !EDITABLE_ROLES.has(role)) continue;
-    const facts = await elementFacts(tabId, node.backendDOMNodeId, role, String(node.name?.value ?? "")).catch(
-      () => null,
-    );
-    // A field the extension can't look at is treated as sensitive.
-    if (!facts || isSensitiveField(facts)) sensitive.add(node.backendDOMNodeId);
+  const fields = nodes.filter((node) => !node.ignored && node.backendDOMNodeId !== undefined && EDITABLE_ROLES.has(String(node.role?.value ?? "")));
+  // Looked at sixteen at a time: a form with hundreds of fields took one
+  // round trip each.
+  for (let i = 0; i < fields.length; i += 16) {
+    await Promise.all(fields.slice(i, i + 16).map(async (node) => {
+      const facts = await elementFacts(tabId, node.backendDOMNodeId!, String(node.role?.value ?? ""), String(node.name?.value ?? "")).catch(
+        (error) => {
+          if (error instanceof ToolError && error.code === "browser_stopped") throw error;
+          return null;
+        },
+      );
+      // A field the extension can't look at is treated as sensitive.
+      if (!facts || isSensitiveField(facts)) sensitive.add(node.backendDOMNodeId!);
+    }));
   }
   return { nodes, sensitive };
 }

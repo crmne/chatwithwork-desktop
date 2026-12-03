@@ -153,6 +153,28 @@ export function submitReason(el: ElementFacts): string | null {
   return null;
 }
 
+// Words that name paying or buying, apart from other actions: a click that
+// pays always asks on its own card, naming the amount the page shows.
+const PURCHASE_STEMS = [
+  "buy", "pay", "purchas", "order", "checkout", "check out", "book now", "booking", "reserv", "donat", "subscri",
+  "kauf", "bezahl", "bestell", "zahlungspflichtig", "buch",
+  "acquist", "compra", "paga", "ordina", "prenota",
+  "achet", "payer", "commander", "réserv",
+  "comprar", "pagar", "pedir",
+];
+const PURCHASE_RE = stemsRegex(PURCHASE_STEMS);
+
+// Why a click may pay or buy something, or null: its submit reason must be
+// a name, and that name must be one of paying or buying. A link named "Buy"
+// that only opens a shop is still a link; only a control that submits.
+export function purchaseReason(el: ElementFacts): string | null {
+  if (el.tag === "a" && el.attrs.href !== undefined) return null;
+  const reason = submitReason(el);
+  if (!reason) return null;
+  const label = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title].filter(Boolean).join(" ");
+  return PURCHASE_RE.test(label) ? reason : null;
+}
+
 function short(text: string): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length > 60 ? `${clean.slice(0, 59)}…` : clean;

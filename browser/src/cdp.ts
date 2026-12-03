@@ -13,6 +13,64 @@ const ATTACH_TIMEOUT_MS = 10_000;
 
 const responsiveness = new Responsiveness();
 
+// Another extension's frame in a tab (1Password's inline menu, a wallet's,
+// SurfingKeys', LastPass') stops the debugger: Chrome refuses to attach to a
+// tab holding one, refuses commands while one is there ("Cannot access a
+// chrome-extension:// URL of different extension"), and detaches the whole
+// tab when one starts loading. Chromium calls this intended
+// (https://issues.chromium.org/issues/498987209). As Playwriter does
+// (extension/src/background.ts, removeRestrictedIframes, and
+// session-reattach.ts, MIT, Copyright (c) 2026 Tommy D. Rossi), the frames
+// are taken out of the tab, in open and closed shadow roots too, and the
+// debugger attaches again; the owning extension puts its frame back on the
+// next page. Only frames of other extensions, only in tabs of the group.
+const RESTRICTED = /chrome-extension:\/\/ URL of different extension|Cannot access a chrome-extension:\/\//i;
+export function restrictedFrameError(error: unknown): boolean {
+  return RESTRICTED.test(String((error as Error)?.message ?? error));
+}
+const removals = new Map<number, number[]>();
+// At most five in five seconds a tab, so an extension that puts its frame
+// back at once can't keep the extension removing it.
+function mayRemove(tabId: number): boolean {
+  const now = Date.now();
+  const recent = (removals.get(tabId) ?? []).filter((time) => now - time < 5_000);
+  if (recent.length >= 5) return false;
+  recent.push(now);
+  removals.set(tabId, recent);
+  return true;
+}
+export async function removeRestrictedFrames(tabId: number): Promise<number> {
+  if (!mayRemove(tabId)) return 0;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      injectImmediately: true,
+      func: (own: string) => {
+        const removeFrom = (root: Document | ShadowRoot): number => {
+          let count = 0;
+          for (const frame of Array.from(root.querySelectorAll("iframe, frame, embed, object"))) {
+            const src = (frame as HTMLIFrameElement).src || frame.getAttribute("src") || frame.getAttribute("data") || "";
+            if (!src.startsWith("chrome-extension://") || src.startsWith(`chrome-extension://${own}/`)) continue;
+            frame.remove();
+            count++;
+          }
+          for (const element of Array.from(root.querySelectorAll("*"))) {
+            const shadow = element instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(element) : null;
+            if (shadow) count += removeFrom(shadow);
+          }
+          return count;
+        };
+        return removeFrom(document);
+      },
+      args: [chrome.runtime.id],
+    });
+    return results.reduce((sum, r) => sum + (Number(r.result) || 0), 0);
+  } catch {
+    // A page scripts can't run in (the Web Store, chrome://) has none.
+    return 0;
+  }
+}
+
 // `work`, or a timeout error after `ms`. The work itself isn't cancelled.
 async function within<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -149,9 +207,15 @@ async function attach(tabId: number, options: SendOptions = {}): Promise<void> {
   let abandoned = false;
   const work = (async () => {
     try {
-      await chrome.debugger.attach({ tabId }, "1.3");
+      await chrome.debugger.attach({ tabId }, "1.3").catch(async (error) => {
+        if (!restrictedFrameError(error) || !await removeRestrictedFrames(tabId)) throw error;
+        await chrome.debugger.attach({ tabId }, "1.3");
+      });
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
+      if (restrictedFrameError(error)) {
+        throw new ToolError("unavailable", "another extension keeps a frame of its own in this tab (a password manager's menu, say), so the browser won't let Chat with Work use it; close that menu or open the page again");
+      }
       if (/already attached/i.test(message)) {
         throw new ToolError(
           "busy",
@@ -245,16 +309,30 @@ export async function send<T = any>(
   if (!options.guard) await responding(tabId);
   else if (responsiveness.verdict(tabId) !== "send") throw new ToolError("timeout", NOT_RESPONDING);
   if (options.guard && !options.guard()) throw refused();
+  const command = () => within(
+    chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>,
+    COMMAND_TIMEOUT_MS,
+    `the page didn't answer ${method} in time: ${NOT_RESPONDING}`,
+  );
   try {
-    return (await within(
-      chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>,
-      COMMAND_TIMEOUT_MS,
-      `the page didn't answer ${method} in time: ${NOT_RESPONDING}`,
-    ));
+    try {
+      return await command();
+    } catch (error) {
+      // Refused because of another extension's frame: the command never ran,
+      // so after taking the frame out (and attaching again, if Chrome let go
+      // of the tab) it's sent once more. Cleanups and guarded checks never
+      // attach again.
+      if (!restrictedFrameError(error) || options.guard || options.existingOnly || !await removeRestrictedFrames(tabId)) throw error;
+      if (!sessions.has(tabId)) await attach(tabId, options);
+      return await command();
+    }
   } catch (error) {
     if (error instanceof ToolError) {
       if (error.code === "timeout") responsiveness.stalled(tabId);
       throw error;
+    }
+    if (restrictedFrameError(error)) {
+      throw new ToolError("page_error", "another extension's frame in this tab (a password manager's menu, say) stopped the browser from answering; read the page again");
     }
     throw new ToolError("page_error", `${method}: ${String((error as Error)?.message ?? error)}`);
   }

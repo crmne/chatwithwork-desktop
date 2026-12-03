@@ -52,15 +52,48 @@ export function candidatePoints(quads: number[][], width: number, height: number
   return points;
 }
 
+// Interactive by what they are: a click on one of these does what it does,
+// not what an element around it does.
+export const INTERACTIVE_SELECTOR = 'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [tabindex]';
+
+// Whether a click on `surface` activates `control`: the control itself; a
+// label that names that exact native radio or checkbox (its standard
+// activation surface when CSS hides the input); or the clickable element the
+// control is part of, such as a flight's card whose own parts (a duration
+// drawn over the card, an overlay that takes the card's clicks) cover the
+// control. That element must say it's clickable (an interactive tag or role,
+// `onclick`, or the start of a `cursor: pointer` region), contain the
+// control, and be no bigger than half the window, so a page-wide wrapper
+// never counts. A person's click on the control lands on it just the same.
+// Self-contained: serialized into the extension's isolated world.
+export function activates(surface: Element, control: Element): boolean {
+  if (surface === control) return true;
+  if (surface instanceof HTMLLabelElement) {
+    return surface.control === control && control instanceof HTMLInputElement && ["checkbox", "radio"].includes(control.type);
+  }
+  let inside = false;
+  for (let element: Element | null = control; element; element = element.assignedSlot ?? element.parentElement ?? (element.getRootNode() as ShadowRoot).host ?? null) {
+    if (element === surface) { inside = true; break; }
+  }
+  const document = surface.ownerDocument;
+  if (!inside || surface === document.documentElement || surface === document.body) return false;
+  const style = getComputedStyle(surface);
+  const parent = surface.parentElement;
+  const startsPointer = style.cursor === "pointer" && (!parent || getComputedStyle(parent).cursor !== "pointer");
+  const clickable = surface.matches('a[href], button, label, summary, [onclick], [role="button"], [role="link"], [role="option"], [role="radio"], [role="checkbox"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="treeitem"], [role="gridcell"], [role="row"]') || startsPointer;
+  if (!clickable) return false;
+  const box = surface.getBoundingClientRect();
+  return box.width > 0 && box.height > 0 && box.width * box.height <= innerWidth * innerHeight * 0.5;
+}
+
 // Self-contained: this function is serialized into the extension's isolated
 // world. Its arguments and source are extension-owned, never model-supplied.
 // Adapted from Playwright's expectHitTarget. Walk roots outside-in, including
 // closed roots reached from the target; CDP's hit node alone is retargeted and
 // is not evidence that a shadow/slotted/contents target is covered.
-function hitTarget(target: Element, point: Point, control: Element = target): string | null {
-  if (target !== control && (!(target instanceof HTMLLabelElement) || target.control !== control ||
-      !(control instanceof HTMLInputElement) || !["checkbox", "radio"].includes(control.type))) {
-    return "that label no longer belongs to the requested control; read the page again";
+function hitTarget(target: Element, point: Point, control: Element = target, activates: (surface: Element, control: Element) => boolean = () => false): string | null {
+  if (target !== control && !activates(target, control)) {
+    return "what the click would land on no longer belongs to the requested control; read the page again";
   }
   const parent = (element: Element): Element | null =>
     element.parentElement ?? (element.getRootNode() as ShadowRoot).host ?? null;
@@ -92,7 +125,7 @@ function hitTarget(target: Element, point: Point, control: Element = target): st
     if (target !== control && element !== control && element.matches(
       'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [tabindex]',
     )) {
-      return `a different interactive element <${element.localName}> is drawn over that control's label; read the page again`;
+      return `a different interactive element <${element.localName}> is drawn over that control; read the page again`;
     }
   }
   // No outerHTML, textContent, URLs, field values or arbitrary attributes.
@@ -118,7 +151,7 @@ function hitTarget(target: Element, point: Point, control: Element = target): st
   // Usually a cookie or consent banner, a sticky header, or an element still
   // off-screen: say what and how to clear it, so a model doesn't click the
   // same spot again (one chat in production retried ten times).
-  return `Something is drawn over that element: it's covered by <${tag}>${role ? ` role=${JSON.stringify(role)}` : ""}${label ? ` name=${JSON.stringify(label)}` : ""}${layer}. Close or dismiss that (read the page for its close control) or ask the person, then read the page again and try again`;
+  return `Something is drawn over that element: it's covered by <${tag}>${role ? ` role=${JSON.stringify(role)}` : ""}${label ? ` name=${JSON.stringify(label)}` : ""}${layer}. Close or dismiss that (read the page for its close control) or ask the person, then read the page again and try again; where nothing names it, look with browser_screenshot and use browser_click_at`;
 }
 
 export interface PointerState {
@@ -127,15 +160,14 @@ export interface PointerState {
   height: number;
 }
 
-function state(this: Element, surface: Element = this): PointerState {
+function state(this: Element, surface: Element = this, activates: (surface: Element, control: Element) => boolean = () => false): PointerState {
   let reason: string | null = null;
   if (!this.isConnected || !surface.isConnected) reason = "the target is detached; read the page again";
   // CDP content quads are in the main viewport. Do not mix them with a
   // different document's hit-test coordinates or bypass a covering iframe.
   else if (this.ownerDocument !== document) reason = "clicks inside this frame are not supported; open its page in a separate allowed tab";
-  else if (surface !== this && (!(surface instanceof HTMLLabelElement) || surface.control !== this ||
-      !(this instanceof HTMLInputElement) || !["checkbox", "radio"].includes(this.type))) {
-    reason = "that label no longer belongs to the requested control; read the page again";
+  else if (surface !== this && !activates(surface, this)) {
+    reason = "what the click would land on no longer belongs to the requested control; read the page again";
   }
   else if (getComputedStyle(surface).visibility !== "visible" || getComputedStyle(surface).display === "none") reason = "that element isn't visible on the page";
   else {
@@ -151,8 +183,77 @@ function state(this: Element, surface: Element = this): PointerState {
   return { reason, width: innerWidth, height: innerHeight };
 }
 
-export const POINTER_STATE = state.toString();
-export const HIT_TARGET = `function (surface, point) { return (${hitTarget.toString()})(surface, point, this); }`;
+export const POINTER_STATE = `function (surface) { return (${state.toString()}).call(this, surface, ${activates.toString()}); }`;
+export const HIT_TARGET = `function (surface, point) { return (${hitTarget.toString()})(surface, point, this, ${activates.toString()}); }`;
+
+// The clickable element `this` control is part of, when a click can't reach
+// the control itself: what covers it at `point` belongs to that element too
+// (a card's own overlay), or, with no point, the control has no size or no
+// visible part (a hidden input inside a styled option). Null when there is
+// none, or when what covers it is an interactive element of its own.
+function activationSurface(this: Element, point: Point | null, activates: (surface: Element, control: Element) => boolean): Element | null {
+  const parent = (element: Element): Element | null =>
+    element.assignedSlot ?? element.parentElement ?? (element.getRootNode() as ShadowRoot).host ?? null;
+  const mine = new Set<Element>();
+  for (let element: Element | null = this; element; element = parent(element)) mine.add(element);
+  let start: Element | null = parent(this);
+  if (point) {
+    let hit = (this.getRootNode() as Document | ShadowRoot).elementFromPoint(point.x, point.y);
+    while (hit?.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(point.x, point.y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    if (!hit) return null;
+    start = null;
+    for (let element: Element | null = hit; element; element = parent(element)) {
+      if (mine.has(element)) { start = element; break; }
+    }
+    if (!start || start === this) return null;
+  }
+  for (let element = start; element; element = parent(element)) {
+    if (activates(element, this) && element !== this) return element;
+  }
+  return null;
+}
+// The `index`-th control of the layer drawn over `this` at `point`: the
+// fixed or sticky layer, dialog or modal the covering element belongs to,
+// else the outermost element around it that doesn't hold `this` (as
+// Playwright names the root of what intercepts a click). Buttons and links
+// that show, in document order. Self-contained, serialized.
+function overlayControlAt(this: Element, point: Point, index: number): Element | null {
+  const parent = (element: Element): Element | null =>
+    element.assignedSlot ?? element.parentElement ?? (element.getRootNode() as ShadowRoot).host ?? null;
+  let hit = document.elementFromPoint(point.x, point.y);
+  while (hit?.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(point.x, point.y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!hit) return null;
+  let layer: Element | null = null;
+  let outer: Element = hit;
+  for (let element: Element | null = hit; element && element !== document.body && element !== document.documentElement; element = parent(element)) {
+    if (element.contains(this)) break;
+    outer = element;
+    const position = getComputedStyle(element).position;
+    if (!layer && (position === "fixed" || position === "sticky" || element.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]'))) layer = element;
+  }
+  const root = layer ?? outer;
+  const controls: Element[] = [];
+  const visit = (node: ParentNode) => {
+    for (const element of Array.from(node.querySelectorAll('button, a[href], [role="button"], [role="link"], input[type="button"], input[type="submit"], [onclick]'))) {
+      const box = element.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible") controls.push(element);
+    }
+    for (const element of Array.from(node.querySelectorAll("*"))) if (element.shadowRoot) visit(element.shadowRoot);
+  };
+  if (root.matches('button, a[href], [role="button"], [onclick]')) controls.push(root);
+  visit(root);
+  return controls[index] ?? null;
+}
+export const OVERLAY_CONTROL_AT = `function (point, index) { return (${overlayControlAt.toString()}).call(this, point, index); }`;
+export const ACTIVATION_SURFACE = `function (point) { return (${activationSurface.toString()}).call(this, point, ${activates.toString()}); }`;
 // Native label association, as used by Playwright's follow-label retargeting.
 // Reverse it only for radios/checkboxes: a visible label is their standard
 // activation surface when CSS hides the input. Never retarget a password,
@@ -176,8 +277,11 @@ export const LABEL_DESCENDANT_AT_POINT = `function (point) {
   }
   return null;
 }`;
+// Always instant: a page's `scroll-behavior: smooth` animates a scroll, and
+// a background tab may never run that animation, so the element stayed out
+// of view until the click timed out ("isn't visible in the viewport").
 export const SCROLL_TARGET = `function (alignment) {
-  this.scrollIntoView({block: alignment, inline: alignment, behavior: "instant"});
+  this.scrollIntoView({block: alignment || "nearest", inline: alignment || "nearest", behavior: "instant"});
 }`;
 
 // The guard lives only in our isolated world's global object. Page scripts
@@ -185,8 +289,8 @@ export const SCROLL_TARGET = `function (alignment) {
 // the last CDP check cannot deliver the click to an unrelated element. Like
 // Playwright, check the first press, then keep its result for the release:
 // handlers are allowed to intentionally change layout after mousedown.
-function installGuard(this: Element, surface: Element, key: string, point: Point, hit: typeof hitTarget, only?: string[]): string | null {
-  const initial = hit(surface, point, this);
+function installGuard(this: Element, surface: Element, key: string, point: Point, hit: typeof hitTarget, activates: (surface: Element, control: Element) => boolean, only?: string[]): string | null {
+  const initial = hit(surface, point, this, activates);
   if (initial) return initial;
   const control = this;
   let result: string | null | undefined;
@@ -196,13 +300,12 @@ function installGuard(this: Element, surface: Element, key: string, point: Point
     // A label may move after a press, but it must keep activating the same
     // native radio/checkbox. Rebinding `for` or changing type cannot redirect
     // the click after its first hit check has passed.
-    if (surface !== control && (!(surface instanceof HTMLLabelElement) || surface.control !== control ||
-        !(control instanceof HTMLInputElement) || !["checkbox", "radio"].includes(control.type))) {
-      result = "that label no longer belongs to the requested control; read the page again";
+    if (surface !== control && !activates(surface, control)) {
+      result = "what the click would land on no longer belongs to the requested control; read the page again";
     }
     if (result === undefined) {
       const mouse = event as MouseEvent;
-      result = hit(surface, { x: mouse.clientX, y: mouse.clientY }, control);
+      result = hit(surface, { x: mouse.clientX, y: mouse.clientY }, control, activates);
     }
     if (result) {
       event.preventDefault();
@@ -224,7 +327,7 @@ function installGuard(this: Element, surface: Element, key: string, point: Point
 }
 
 export const INSTALL_POINTER_GUARD = `function (surface, key, point, only) {
-  return (${installGuard.toString()}).call(this, surface, key, point, ${hitTarget.toString()}, only);
+  return (${installGuard.toString()}).call(this, surface, key, point, ${hitTarget.toString()}, ${activates.toString()}, only);
 }`;
 
 export function guardStatus(key: string, stop: boolean): string {

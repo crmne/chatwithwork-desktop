@@ -18,11 +18,12 @@ import {
   type Policy,
 } from "./actions.js";
 import { callOn, cleanUp, evaluateInContext, isolatedContext, relatedNode, send, type SendOptions } from "./cdp.js";
-import { isSensitiveField, plainClickable, submitReason, type ElementFacts } from "./classify.js";
+import { isSensitiveField, plainClickable, purchaseReason, submitReason, type ElementFacts } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { openInGroup, resolveTab } from "./group.js";
 import { indicate } from "./page.js";
-import { candidatePoints, guardStatus, HIT_TARGET, INSTALL_POINTER_GUARD, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT, POINTER_STATE, SCROLL_TARGET, visiblePoint, type Point, type PointerState } from "./pointer.js";
+import { ACTIVATION_SURFACE, candidatePoints, guardStatus, HIT_TARGET, INSTALL_POINTER_GUARD, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT, OVERLAY_CONTROL_AT, POINTER_STATE, SCROLL_TARGET, visiblePoint, type Point, type PointerState } from "./pointer.js";
+import { rememberRef } from "./engine-refs.js";
 import { fileName, hostOfUrl, siteAllowed } from "./sites.js";
 import { after, focused, sameAsShown, showed } from "./positional.js";
 
@@ -117,6 +118,13 @@ export async function target(params: Params, policy: Policy): Promise<Target> {
   const backendNodeId = refId(params.ref);
   const tab = await tabFor(params, policy);
   const tabId = tab.id!;
+  return { tabId, backendNodeId, facts: await surfaceFacts(tabId, backendNodeId) };
+}
+
+// What the extension judges an element by: its tag and attributes, its
+// accessible role and name, its form, and, for a control the page drew
+// without a role, the text it shows.
+export async function surfaceFacts(tabId: number, backendNodeId: number): Promise<ElementFacts> {
   const ax = await send<{ nodes: { backendDOMNodeId?: number; ignored?: boolean; role?: { value?: unknown }; name?: { value?: unknown } }[] }>(
     tabId,
     "Accessibility.getPartialAXTree",
@@ -131,8 +139,52 @@ export async function target(params: Params, policy: Policy): Promise<Target> {
   if (!facts.name.trim() && plainClickable(facts)) {
     facts.name = await callOn<string>(tabId, backendNodeId, SHOWN_TEXT).catch(() => "");
   }
-  return { tabId, backendNodeId, facts };
+  return facts;
 }
+
+// A click said not to submit that would: refused, saying how to ask for it.
+export function wouldSubmit(reason: string): never {
+  throw new ToolError(
+    "would_submit",
+    `this click may send, buy, post or delete something (${reason}), so it wasn't made. If that's what the person asked for, call browser_click again with submits: true: they approve it on a card with a screenshot first, unless they allow everything in this chat`,
+  );
+}
+
+// Whether a click pays or buys, and the amount the page shows for it: on
+// the control (or the card it lands on), else a total in its form or near
+// it. A payment is always asked about on its own card, naming the amount.
+const AMOUNT_NEAR = `function () {
+  const AMOUNT = /(?:[€$£¥₹]|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK)\\b)\\s?\\d[\\d.,\\u00a0\\u202f ]*\\d|\\d[\\d.,\\u00a0\\u202f ]*\\d?\\s?(?:€|£|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK|zł|kr|Kč)\\b)/;
+  const TOTAL = /(total|gesamt|summe|totale|importo|montant|importe|amount|to pay|zu zahlen|da pagare|à payer|a pagar|grand)/i;
+  const clean = (text) => String(text || "").replace(/[\\s\\u00a0\\u202f]+/g, " ").trim();
+  const own = clean(this.innerText || this.value || this.getAttribute("aria-label") || "").match(AMOUNT);
+  if (own) return clean(own[0]);
+  const scope = this.closest("form") || this.closest("[role=dialog], dialog, main, section, aside") || document.body;
+  const totals = Array.from(scope.querySelectorAll("*")).filter((e) => e.children.length <= 3 && TOTAL.test(e.textContent || "") && AMOUNT.test(e.textContent || ""));
+  const shown = totals.filter((e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; });
+  const best = shown[shown.length - 1];
+  const found = best && clean(best.textContent).match(AMOUNT);
+  return found ? clean(found[0]) : null;
+}`;
+
+export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts | null = null, surfaceId?: number): Promise<{ purchase?: true; amount?: string }> {
+  const formPays = await callOn<boolean>(tabId, t.backendNodeId, `function () {
+    const form = this.form || this.closest("form");
+    return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
+  }`).catch(() => false);
+  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts))) return {};
+  const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
+  return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
+}
+
+// Whether a field holds the text typed (all of it, or ending with it when
+// added to). Answers only yes or no, never what the field holds.
+export const VALUE_MATCHES = `function (text, clear) {
+  const norm = (v) => String(v ?? "").replace(/\\r\\n?/g, "\\n").replace(/[\\u00a0\\u202f]/g, " ");
+  const value = norm("value" in this && typeof this.value === "string" ? this.value : this.innerText);
+  const want = norm(text);
+  return clear ? value === want || value.trim() === want.trim() : value.endsWith(want) || value.trimEnd().endsWith(want.trimEnd());
+}`;
 
 export function described(facts: ElementFacts): object {
   return {
@@ -155,9 +207,16 @@ const OUTLINE = `function (on) {
   }
 }`;
 
+// Bring an element into view at once: never DOM.scrollIntoViewIfNeeded,
+// which follows a page's `scroll-behavior: smooth`, an animation a
+// background tab may never run (pointer.ts, SCROLL_TARGET).
+export async function scrollInstantly(tabId: number, backendNodeId: number, alignment: string | null = null): Promise<void> {
+  await callOn(tabId, backendNodeId, SCROLL_TARGET, [alignment]).catch(() => {});
+}
+
 // A screenshot with the target outlined, for the approval card.
 export async function preview(t: Target, scroll = true): Promise<object> {
-  if (scroll) await send(t.tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: t.backendNodeId }).catch(() => {});
+  if (scroll) await scrollInstantly(t.tabId, t.backendNodeId);
   await callOn(t.tabId, t.backendNodeId, OUTLINE, [true]).catch(() => {});
   try {
     return await capture(t.tabId, PREVIEW_MAX_BYTES);
@@ -181,7 +240,7 @@ async function surfaceObstruction(t: Target, surface: number, location: Point, o
     backendNodeId: hit, depth: 0,
   }, options);
   return node.shadowRoots?.length
-    ? "shadow content is drawn over that control's label; read the page again and target the control directly"
+    ? "shadow content is drawn over that control's label or card; read the page again and target the control directly"
     : null;
 }
 
@@ -201,6 +260,40 @@ async function uncoveredPoint(t: Target, surface: number, quads: number[][], wid
   return { reason: reason ?? "that element isn't visible in the viewport" };
 }
 
+const CLOSE_WORDS = /(close|dismiss|accept|agree|reject|decline|deny|necessary|essential|got it|ok\b|continue|no thanks|not now|schlie|akzept|ablehn|zustimm|chiudi|accett|rifiut|fermer|accepter|refuser|cerrar|aceptar|rechazar|^×$|^x$|^✕$)/i;
+
+// The controls of what covers `point` (a cookie banner, a dialog): its close,
+// accept and reject buttons first, at most three, each with a ref the next
+// call can use. Named as the reader names them; never the page's markup.
+async function overlayControls(t: Target, point: Point): Promise<string> {
+  const found: string[] = [];
+  const named: { line: string; close: boolean }[] = [];
+  for (let index = 0; index < 12 && named.length < 12; index++) {
+    const id = await relatedNode(t.tabId, t.backendNodeId, OVERLAY_CONTROL_AT, [point, index]).catch(() => undefined);
+    if (!id) break;
+    const ax = await send<{ nodes: { backendDOMNodeId?: number; role?: { value?: unknown }; name?: { value?: unknown } }[] }>(
+      t.tabId, "Accessibility.getPartialAXTree", { backendNodeId: id, fetchRelatives: false },
+    ).catch(() => ({ nodes: [] }));
+    const node = ax.nodes.find((n) => n.backendDOMNodeId === id) ?? ax.nodes[0];
+    const role = String(node?.role?.value ?? "button");
+    const name = String(node?.name?.value ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+    if (!name) continue;
+    await rememberRef(t.tabId, id);
+    named.push({ line: `${role} ${JSON.stringify(name)} [ref=e${id}]`, close: CLOSE_WORDS.test(name) });
+  }
+  for (const item of [...named.filter((n) => n.close), ...named.filter((n) => !n.close)].slice(0, 3)) found.push(item.line);
+  return found.length ? ` Its controls: ${found.join(", ")}.` : "";
+}
+
+// The element a click on `t` should land on when the control itself can't
+// be reached: the clickable card or option it's part of, whose own parts
+// cover it (a duration drawn over a flight's card), or around a control that
+// has no size of its own (a hidden radio in a styled option). Pointer.ts's
+// `activates` says what counts.
+async function activationSurfaceOf(t: Target, at: Point | null): Promise<number | undefined> {
+  return relatedNode(t.tabId, t.backendNodeId, ACTIVATION_SURFACE, [at]).catch(() => undefined);
+}
+
 // Why a click wouldn't reach `t` right now, in the extension's own words, or
 // null when it would or can't be told: the element's state (hidden, disabled,
 // inert, gone), then whether anything is drawn over all of it. `allowed` is
@@ -217,7 +310,13 @@ export async function whyNotClickable(t: Target, allowed: () => Promise<boolean>
   const quads = await send<{ quads: number[][] }>(t.tabId, "DOM.getContentQuads", { backendNodeId: t.backendNodeId }, options)
     .then((answer) => answer.quads, () => null);
   if (!quads) return null;
-  if (!visiblePoint(quads, state.width, state.height)) return await allowed() ? "that element isn't visible in the viewport" : null;
+  if (!visiblePoint(quads, state.width, state.height)) {
+    const sized = quads.some((quad) => quad.length === 8 && visiblePoint([quad], Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) !== undefined && Math.abs((quad[4] - quad[0]) * (quad[5] - quad[1])) > 0.99);
+    const why = sized
+      ? "that element is outside the window even after scrolling, perhaps in a closed panel or a carousel; look with browser_screenshot"
+      : "that element has no size on the page: it's hidden, or the page draws it with something else; click what shows instead";
+    return await allowed() ? why : null;
+  }
   const covered = await uncoveredPoint(t, t.backendNodeId, quads, state.width, state.height, allowed, options);
   if (covered.stopped || !covered.reason) return null;
   return await allowed() ? covered.reason : null;
@@ -230,26 +329,31 @@ export async function point(t: Target, policy: Policy): Promise<Point & { surfac
   const deadline = Date.now() + 4_000;
   const alignments = [null, "center", "end", "start"];
   let reason = "that element isn't visible on the page";
+  const surfaces = [t.backendNodeId];
+  const labelCount = await callOn<number>(t.tabId, t.backendNodeId, LABEL_COUNT);
+  for (let index = 0; index < labelCount; index++) {
+    const label = await relatedNode(t.tabId, t.backendNodeId, LABEL_AT, [index]);
+    if (label) surfaces.push(label);
+  }
+  // Where on an alternate surface (a card the control is part of) to press:
+  // over the control itself when it shows, so the click lands where a person
+  // would put it.
+  const over = new Map<number, number[][]>();
   for (let attempt = 0; Date.now() < deadline; attempt++) {
     allowedChanges(policy);
     await still(t.tabId, policy);
-    const surfaces = [t.backendNodeId];
-    const labelCount = await callOn<number>(t.tabId, t.backendNodeId, LABEL_COUNT);
-    for (let index = 0; index < labelCount; index++) {
-      const label = await relatedNode(t.tabId, t.backendNodeId, LABEL_AT, [index]);
-      if (label) surfaces.push(label);
-    }
-    for (const surface of surfaces) {
+    for (let i = 0; i < surfaces.length; i++) {
+      const surface = surfaces[i];
       allowedChanges(policy);
       await still(t.tabId, policy);
       const state = await callOn<PointerState>(t.tabId, t.backendNodeId, POINTER_STATE, [], [surface]);
       if (state.reason) {
         reason = state.reason;
+        if (surface === t.backendNodeId) await addSurface(t, null, surfaces, over, null);
         continue;
       }
       const alignment = alignments[attempt % alignments.length];
-      if (alignment) await callOn(t.tabId, surface, SCROLL_TARGET, [alignment]);
-      else await send(t.tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: surface }).catch(() => {});
+      await scrollInstantly(t.tabId, surface, alignment);
       const quads = async () => (await send<{ quads: number[][] }>(t.tabId, "DOM.getContentQuads", {
         backendNodeId: surface,
       })).quads;
@@ -257,16 +361,21 @@ export async function point(t: Target, policy: Policy): Promise<Point & { surfac
       await new Promise((resolve) => setTimeout(resolve, 50));
       const after = await quads();
       const candidate = visiblePoint(after, state.width, state.height);
-      if (!candidate) reason = "that element isn't visible in the viewport";
-      else if (JSON.stringify(before) !== JSON.stringify(after)) reason = "that element is still moving";
+      if (!candidate) {
+        reason = "that element isn't visible in the viewport";
+        if (surface === t.backendNodeId) await addSurface(t, null, surfaces, over, null);
+      } else if (JSON.stringify(before) !== JSON.stringify(after)) reason = "that element is still moving";
       else {
-        const found = await uncoveredPoint(t, surface, after, state.width, state.height);
+        const found = await uncoveredPoint(t, surface, over.get(surface) ?? after, state.width, state.height);
         if (found.point) {
           allowedChanges(policy);
           await still(t.tabId, policy);
           return { ...found.point, surface };
         }
         reason = found.reason!;
+        if (surface === t.backendNodeId && !await addSurface(t, candidate, surfaces, over, after)) {
+          reason += await overlayControls(t, candidate);
+        }
       }
     }
     await new Promise((resolve) => setTimeout(resolve, attempt < 2 ? 100 : 250));
@@ -274,31 +383,56 @@ export async function point(t: Target, policy: Policy): Promise<Point & { surfac
   throw new ToolError("page_error", `Nothing was clicked. ${reason}`);
 }
 
+// Add the clickable element `t` is part of as a surface to try, when there
+// is one and it's new. `at` is where the control is covered (null: it has no
+// visible part); `quads` the control's own, pressed through the surface.
+async function addSurface(t: Target, at: Point | null, surfaces: number[], over: Map<number, number[][]>, quads: number[][] | null): Promise<boolean> {
+  const surface = await activationSurfaceOf(t, at);
+  if (!surface) return false;
+  if (!surfaces.includes(surface)) {
+    if (surfaces.length >= 9) return false;
+    surfaces.push(surface);
+  }
+  if (quads) over.set(surface, quads);
+  return true;
+}
+
 // Before the bundled engine clicks: scroll the control, or one of its
 // labels, to where a click would actually reach it, clear of fixed and
 // sticky layers (a banner along the bottom of the window can cover a form's
 // last button), trying the middle of the window too. A control still
 // covered when `until` comes is refused here, before anything is sent, so
-// the answer is certain and names what covers it; the engine's own retries
-// would only end in an uncertain timeout. A control that isn't ready for
-// another reason (hidden, disabled, moving) is left to the engine's waits.
+// the answer is certain and names what covers it and that layer's own
+// controls; the engine's own retries would only end in an uncertain
+// timeout. A control covered by a part of the clickable card it belongs to,
+// or with no visible part inside one, gets that card as another surface
+// (added to `surfaces`), pressed over the control. A control that isn't
+// ready for another reason (disabled, moving) is left to the engine's waits.
 export async function clearOfOverlays(t: Target, policy: Policy, surfaces: number[], until: number): Promise<Record<number, Point>> {
   const alignments = [null, "center", "end", "start"];
+  const over = new Map<number, number[][]>();
   let covered: string | null = null;
   // At least one full check runs, however short the budget.
   for (let attempt = 0; attempt === 0 || Date.now() < until; attempt++) {
     let ready = false;
-    for (const surface of surfaces) {
+    for (let i = 0; i < surfaces.length; i++) {
+      const surface = surfaces[i];
       allowedChanges(policy);
       await still(t.tabId, policy);
       const state = await callOn<PointerState>(t.tabId, t.backendNodeId, POINTER_STATE, [], [surface]);
-      if (state.reason) continue;
+      if (state.reason) {
+        if (surface === t.backendNodeId) await addSurface(t, null, surfaces, over, null);
+        continue;
+      }
       const alignment = alignments[attempt % alignments.length];
-      if (alignment) await callOn(t.tabId, surface, SCROLL_TARGET, [alignment]);
-      else await send(t.tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: surface }).catch(() => {});
+      await scrollInstantly(t.tabId, surface, alignment);
       const quads = await send<{ quads: number[][] }>(t.tabId, "DOM.getContentQuads", { backendNodeId: surface })
         .then((answer) => answer.quads, () => []);
-      if (!visiblePoint(quads, state.width, state.height)) continue;
+      const centre = visiblePoint(quads, state.width, state.height);
+      if (!centre) {
+        if (surface === t.backendNodeId) await addSurface(t, null, surfaces, over, null);
+        continue;
+      }
       ready = true;
       // The padding box the engine measures a position from, read with the
       // quads and again after the search: a surface that moved meanwhile is
@@ -306,10 +440,11 @@ export async function clearOfOverlays(t: Target, policy: Policy, surfaces: numbe
       const padding = () => send<{ model: { padding: number[] } }>(t.tabId, "DOM.getBoxModel", { backendNodeId: surface })
         .then((answer) => answer.model.padding, () => null);
       const before = await padding();
-      const found = await uncoveredPoint(t, surface, quads, state.width, state.height);
+      const alternate = over.get(surface);
+      const found = await uncoveredPoint(t, surface, alternate ?? quads, state.width, state.height);
       if (found.point) {
         // The centre is clear: the engine clicks it, as upstream does.
-        if (found.centre) return {};
+        if (found.centre && !alternate) return {};
         const box = await padding();
         if (!box || !before || JSON.stringify(box) !== JSON.stringify(before)) { covered = "that element is still moving"; continue; }
         const x0 = Math.min(box[0], box[2], box[4], box[6]), y0 = Math.min(box[1], box[3], box[5], box[7]);
@@ -317,7 +452,9 @@ export async function clearOfOverlays(t: Target, policy: Policy, surfaces: numbe
         if (position.x < 0 || position.y < 0) { covered = "that element is still moving"; continue; }
         return { [surface]: position };
       }
-      covered = found.reason!;
+      if (surface === t.backendNodeId && !await addSurface(t, centre, surfaces, over, quads)) {
+        covered = found.reason! + await overlayControls(t, centre);
+      } else covered ??= found.reason!;
     }
     if (!ready) return {};
     await new Promise((resolve) => setTimeout(resolve, attempt < 2 ? 100 : 250));
@@ -378,21 +515,19 @@ const click: Method = async (params, policy) => {
   const dry = dryRun(params);
   const t = await target(params, policy);
   const reason = submitReason(t.facts);
-  if (!saysSubmits && reason) {
-    throw new ToolError(
-      "would_submit",
-      `this click may send, buy, post or delete something (${reason}); call again with submits: true so the person sees it first`,
-    );
-  }
+  if (!saysSubmits && reason) wouldSubmit(reason);
   const { surface, ...location } = await point(t, policy);
   // Re-read submission classification after waiting: a disabled/navigation
-  // control may have become a submit button meanwhile.
+  // control may have become a submit button meanwhile. A card the click
+  // lands on is judged too.
   const current = await target(params, policy);
-  const currentReason = submitReason(current.facts);
-  if (!saysSubmits && currentReason) {
-    throw new ToolError("would_submit", `this click may send, buy, post or delete something (${currentReason}); call again with submits: true so the person sees it first`);
-  }
-  const what = { target: described(current.facts), ...(surface !== t.backendNodeId ? { activation_surface: "associated label" } : {}), submits: currentReason !== null || saysSubmits, ...(currentReason ? { reason: currentReason } : {}) };
+  const surfaceOwn = surface !== t.backendNodeId ? await surfaceFacts(t.tabId, surface) : null;
+  const currentReason = submitReason(current.facts) ?? (surfaceOwn ? submitReason(surfaceOwn) : null);
+  if (!saysSubmits && currentReason) wouldSubmit(currentReason);
+  const what = { target: described(current.facts),
+    ...(surfaceOwn ? { activation_surface: surfaceOwn.tag === "label" ? "associated label" : `the ${surfaceOwn.role || surfaceOwn.tag} it's part of` } : {}),
+    submits: currentReason !== null || saysSubmits, ...(currentReason ? { reason: currentReason } : {}),
+    ...await purchaseOf(t.tabId, current, surfaceOwn, surfaceOwn ? surface : undefined) };
   if (dry) {
     const shot = await preview({ ...current, backendNodeId: surface }, false);
     const now = await still(t.tabId, policy);
@@ -562,15 +697,17 @@ const type: Method = async (params, policy) => {
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
   }
   if (text.length > 0) await send(t.tabId, "Input.insertText", { text });
+  const verified = await callOn<boolean>(t.tabId, t.backendNodeId, VALUE_MATCHES, [text, clear]).then((v) => v === true, () => undefined);
   const started = Date.now();
   if (submit) {
     const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter });
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
   }
+  // Checked by reading the field back (before Enter could clear it).
   // Typing into focus comes from acting by position: answer with a fresh
   // picture to point at next.
-  return { dry_run: false, target: what.target, submit, ...(await (intoFocus ? after(t.tabId, policy, started) : settle(t.tabId, policy, started))) };
+  return { dry_run: false, target: what.target, submit, ...(verified === undefined ? {} : { verified }), ...(await (intoFocus ? after(t.tabId, policy, started) : settle(t.tabId, policy, started))) };
 };
 
 export const CHOOSE = `function (values, apply) {
@@ -602,7 +739,7 @@ const select: Method = async (params, policy) => {
   const dry = dryRun(params);
   const t = await target(params, policy);
   const result = await callOn<any>(t.tabId, t.backendNodeId, CHOOSE, [values, !dry]);
-  if (result?.error === "not_select") throw new ToolError("invalid_argument", "that element isn't a list to choose from");
+  if (result?.error === "not_select") return chooseInDrawnList(t, values as string[], dry, policy);
   if (result?.error === "single") throw new ToolError("invalid_argument", "that list takes one choice");
   if (result?.missing !== undefined) {
     throw new ToolError(
@@ -620,6 +757,90 @@ const select: Method = async (params, policy) => {
   const now = await still(t.tabId, policy);
   return withDialog(t.tabId, { dry_run: false, ...about(now), ...what });
 };
+
+// A list the page drew itself: a combobox (a button or a field that opens a
+// list of options), a listbox, or a menu. Chosen in as a person would: open
+// it with a click (typing the value first into a field that filters its
+// list), then click each option, with every check a click has. Options are
+// matched by their accessible text, exactly first, then ignoring case, then
+// by how it starts.
+const OPTIONS_OF = `function (values) {
+  const own = (id) => id ? this.ownerDocument.getElementById(id) : null;
+  const ids = [this.getAttribute("aria-controls"), this.getAttribute("aria-owns"), this.getAttribute("list")].filter(Boolean).join(" ").split(/\\s+/);
+  const scopes = [this, ...ids.map(own).filter(Boolean)];
+  if (this.getAttribute("role") !== "listbox") {
+    for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
+      const r = box.getBoundingClientRect();
+      if (!scopes.includes(box) && r.width > 0 && r.height > 0) scopes.push(box);
+    }
+  }
+  const options = [];
+  for (const scope of scopes) for (const o of scope.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], [role="treeitem"], [role="gridcell"], option')) if (!options.includes(o)) options.push(o);
+  const text = (o) => String(o.getAttribute("aria-label") || o.innerText || o.textContent || o.value || "").replace(/\\s+/g, " ").trim();
+  const shown = (o) => { const r = o.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(o).visibility === "visible"; };
+  const index = Number(values[1] ?? -1);
+  const want = String(values[0]).replace(/\\s+/g, " ").trim();
+  const lower = want.toLowerCase();
+  const candidates = options.filter(shown);
+  const pick = candidates.find((o) => text(o) === want) || candidates.find((o) => text(o).toLowerCase() === lower) ||
+    candidates.find((o) => text(o).toLowerCase().startsWith(lower)) || candidates.find((o) => text(o).toLowerCase().includes(lower));
+  if (index >= 0) return pick ?? null;
+  return { found: !!pick, disabled: !!pick && (pick.getAttribute("aria-disabled") === "true" || pick.matches(":disabled")), shown: candidates.length, names: candidates.slice(0, 30).map(text) };
+}`;
+const LIST_KINDS = new Set(["combobox", "listbox", "menu", "button", "textbox", "searchbox"]);
+
+async function chooseInDrawnList(t: Target, values: string[], dry: boolean, policy: Policy): Promise<object> {
+  const kind = t.facts.role || (t.facts.attrs["aria-haspopup"] ? "button" : "");
+  if (!LIST_KINDS.has(kind) && !t.facts.attrs["aria-haspopup"] && t.facts.attrs.list === undefined) {
+    throw new ToolError("invalid_argument", "that element isn't a list to choose from: give the ref of a <select>, a combobox or a listbox, or click the list open and then its option");
+  }
+  if (isSensitiveField(t.facts)) throw new ToolError("sensitive_field", "Chat with Work never types into password, payment or one-time code fields");
+  const what = { target: described(t.facts), chosen: values, drawn_list: true };
+  if (dry) {
+    // Options of a closed list often don't exist yet: they're checked when
+    // it opens, and nothing is chosen unless each is found.
+    const shot = await preview(t);
+    const now = await still(t.tabId, policy);
+    return { dry_run: true, ...about(now), ...what, ...shot };
+  }
+  const started = Date.now();
+  const chosen: string[] = [];
+  for (const value of values) {
+    let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value]]);
+    if (!options.found) {
+      const field = t.facts.tag === "input" || t.facts.tag === "textarea" || (t.facts.attrs.contenteditable !== undefined && t.facts.attrs.contenteditable !== "false");
+      if (field) {
+        await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+        await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [true]);
+        await send(t.tabId, "Input.insertText", { text: value });
+      } else if (t.facts.attrs["aria-expanded"] !== "true" || options.shown === 0) {
+        const { surface, ...location } = await point(t, policy);
+        await pressAt(t, policy, surface, location);
+      }
+      for (const until = Date.now() + 3_000; Date.now() < until;) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        allowedChanges(policy);
+        await still(t.tabId, policy);
+        options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value]]);
+        if (options.found) break;
+      }
+    }
+    if (!options.found) {
+      throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” isn't one of the list's options${options.names?.length ? `: ${options.names.join(", ").slice(0, 1000)}` : " (no options showed when it opened)"}. Nothing was chosen for it; read the page again`);
+    }
+    if (options.disabled) throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” can't be chosen there`);
+    const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0]]);
+    if (!option) throw new ToolError("page_error", "the option went away before it could be chosen; read the page again");
+    const o: Target = { tabId: t.tabId, backendNodeId: option, facts: await surfaceFacts(t.tabId, option) };
+    const reason = submitReason(o.facts);
+    if (reason) wouldSubmit(reason);
+    const { surface, ...location } = await point(o, policy);
+    await pressAt(o, policy, surface, location);
+    chosen.push(o.facts.name.slice(0, 100) || value);
+  }
+  const now = await settle(t.tabId, policy, started);
+  return { dry_run: false, ...what, chosen, ...now };
+}
 
 const HREF = `function () { return this.href || this.src || this.currentSrc || this.getAttribute("href") || ""; }`;
 

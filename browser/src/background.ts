@@ -137,6 +137,8 @@ async function onMessage(message: any): Promise<void> {
   if (port === connection && generation === connectionGeneration) post({ id: message.id, ...reply });
 }
 
+const READS = new Set(["tabs", "read", "screenshot", "look", "wait"]);
+
 async function answer(method: string, params: unknown): Promise<{ result: unknown } | { error: { code: string; message: string } }> {
   await loaded;
   try {
@@ -149,7 +151,16 @@ async function answer(method: string, params: unknown): Promise<{ result: unknow
     state.busy++;
     void refreshBadge();
     try {
-      const result = await run(params as Record<string, unknown>, state.policy);
+      let result: unknown;
+      try {
+        result = await run(params as Record<string, unknown>, state.policy);
+      } catch (error) {
+        // A read that another extension's frame broke midway (the browser let
+        // go of the tab as the frame loaded) is read once more: it changes
+        // nothing, and the frame is out of the tab by then.
+        if (!READS.has(method) || !(error instanceof ToolError) || !/another extension's frame|attachment ended|not attached|Cannot find context|context was destroyed/i.test(error.message)) throw error;
+        result = await run(params as Record<string, unknown>, state.policy);
+      }
       // Stop pressed while the call ran: what it found doesn't go out.
       if ((state.stopped || state.policy.stopped) && method !== "engine_cancel") throw browserStopped();
       return { result };
