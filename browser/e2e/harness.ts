@@ -267,3 +267,41 @@ export async function engineAction(setup: Setup, action: string, params: Record<
   const finished = await setup.daemon.call('engine_finish',{lease:operation.lease,...result.result});
   return {...finished,methods};
 }
+
+// One browser_script run through the real runner, the way the daemon drives
+// it: script_begin, relay its commands and events, then script_finish.
+export async function scriptRun(setup: Setup, tab: number, script: string, options: { timeoutMs?: number; state?: object } = {}): Promise<any> {
+  const timeout = options.timeoutMs ?? 30_000;
+  const start = await setup.daemon.call('script_begin', { tab, timeout_ms: timeout });
+  if (start.error) return start;
+  const run = start.result;
+  const child = spawn(process.execPath, ['--permission', `--allow-fs-read=${resolve('engine')}`, '--no-addons', resolve('engine/script.mjs')], { stdio: ['pipe','pipe','pipe'], env: { PATH: process.env.PATH } });
+  let buffer = '', stderr = '', eventIndex = setup.daemon.events.length;
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.stdin.on('error',()=>{});
+  const methods: string[] = [];
+  const drain = () => {
+    for (const event of setup.daemon.events.slice(eventIndex)) if (event.event === 'engine' && event.lease === run.lease) { methods.push(`> ${event.message.method}`); child.stdin.write(JSON.stringify({type:'event',message:event.message})+'\n'); }
+    eventIndex = setup.daemon.events.length;
+  };
+  const timer = setInterval(drain, 5);
+  const result: any = await new Promise((done,reject)=>{
+    child.stdout.on('data',chunk=>{ buffer+=chunk; let newline; while((newline=buffer.indexOf('\n'))>=0) {
+      const message=JSON.parse(buffer.slice(0,newline));buffer=buffer.slice(newline+1);
+      if(message.type==='command') {
+        methods.push(`${message.id} ${message.command.sessionId ? 's ' : ''}${message.command.method}`);
+        void setup.daemon.call('script_command',{lease:run.lease,command:message.command}).then(reply=>{
+          methods.push(`< ${message.id}`);
+          if (reply.error || reply.result?.error) methods.push(`! ${message.command.method} ${JSON.stringify(reply.error ?? reply.result.error).slice(0, 200)}`);
+          drain(); child.stdin.write(JSON.stringify({type:'reply',id:message.id,...(reply.error?{error:reply.error}:reply.result)})+'\n');
+        }).catch(reject);
+      } else if(message.type==='result' || message.type==='error') done(message);
+    }});
+    child.once('error',reject); child.once('exit',code=>{if(code)reject(Error(`runner exited ${code}: ${stderr.slice(-2000)}`))});
+    child.stdin.write(JSON.stringify({type:'call',operation:{script,timeout_ms:timeout,state:options.state ?? {}, target_id: run.target_id}})+'\n');
+  }).finally(()=>{clearInterval(timer);child.stdin.end();});
+  const finished = await setup.daemon.call('script_finish',{lease:run.lease});
+  // As the daemon does: the extension's own verdict wins.
+  if (finished.result?.ended?.code === 'needs_approval' && result.result) result.result.ended = 'needs_approval';
+  return { ...result, finished: finished.result ?? finished, methods, stderr };
+}

@@ -20,7 +20,10 @@ import zipfile
 
 SOURCE = Path(__file__).resolve().parents[1]
 PLATFORMS = SOURCE / "runtime-platforms.json"
-REQUIRED = ("entry.mjs", "engine.mjs", "package.json", "package-lock.json")
+REQUIRED = ("entry.mjs", "engine.mjs", "script.mjs", "package.json", "package-lock.json")
+# browser_script's helpers (Playwriter's, ported): the modules alone, never
+# their tests or the model's guide, which the daemon carries.
+SCRIPT_HELPERS = "script"
 # Files in the npm tree that nothing loads at runtime: TypeScript declarations
 # and sources (`.ts`, `.mts`, `.cts`, `.d.ts` and friends), source maps, and
 # Markdown. Left out, they're 2,269 of the npm tree's 4,714 files, which a
@@ -211,6 +214,9 @@ def stage(target, output, app_version, cache, replace=False):
         staged.mkdir()
         for name in REQUIRED:
             shutil.copyfile(SOURCE / name, staged / name)
+        (staged / SCRIPT_HELPERS).mkdir()
+        for module in sorted((SOURCE / SCRIPT_HELPERS).glob("*.mjs")):
+            shutil.copyfile(module, staged / SCRIPT_HELPERS / module.name)
         if (SOURCE / "notices").exists():
             shutil.copytree(SOURCE / "notices", staged / "notices")
         else:

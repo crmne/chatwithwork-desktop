@@ -184,6 +184,33 @@ export async function capture(
   let data = "";
   let scale = Math.min(1, SCREENSHOT_MAX_WIDTH / Math.max(1, view.clientWidth));
   let quality = 70;
+  await blurredWhile(tabId, async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const shot = await send<{ data: string }>(tabId, "Page.captureScreenshot", {
+        format: "jpeg",
+        quality,
+        clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale },
+        captureBeyondViewport: false,
+      });
+      data = shot.data;
+      if (data.length <= maxBytes) break;
+      quality = Math.max(30, quality - 15);
+      scale *= 0.75;
+    }
+  });
+  if (data.length > maxBytes) {
+    throw new ToolError("too_large", "the screenshot doesn't fit in a tool result");
+  }
+  return {
+    width: Math.round(view.clientWidth * scale),
+    height: Math.round(view.clientHeight * scale),
+    image: { mime_type: "image/jpeg", data },
+  };
+}
+
+// Runs `work` (a capture) with every password and payment field blurred,
+// and puts them back after, even if Stop was pressed meanwhile.
+export async function blurredWhile<T>(tabId: number, work: () => Promise<T>): Promise<T> {
   // What this screenshot blurs carries its own token, so a stalled earlier
   // screenshot's late cleanup leaves this one's blur alone.
   const token = crypto.randomUUID();
@@ -209,18 +236,7 @@ export async function capture(
         "the page changed while hiding its password and payment fields; take the screenshot again",
       );
     }
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const shot = await send<{ data: string }>(tabId, "Page.captureScreenshot", {
-        format: "jpeg",
-        quality,
-        clip: { x: view.pageX, y: view.pageY, width: view.clientWidth, height: view.clientHeight, scale },
-        captureBeyondViewport: false,
-      });
-      data = shot.data;
-      if (data.length <= maxBytes) break;
-      quality = Math.max(30, quality - 15);
-      scale *= 0.75;
-    }
+    return await work();
   } finally {
     // Put the fields back even if Stop was pressed meanwhile.
     await cleanUp(tabId, async (options) => {
@@ -230,14 +246,6 @@ export async function capture(
       await afterCapture(tabId, SENSITIVE_PATTERNS, token, options);
     });
   }
-  if (data.length > maxBytes) {
-    throw new ToolError("too_large", "the screenshot doesn't fit in a tool result");
-  }
-  return {
-    width: Math.round(view.clientWidth * scale),
-    height: Math.round(view.clientHeight * scale),
-    image: { mime_type: "image/jpeg", data },
-  };
 }
 
 function scrollPage(direction: string, pages: number): { y: number; height: number; view: number } {

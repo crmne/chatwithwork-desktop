@@ -176,7 +176,7 @@ const SUBMITTER = `function () {
 }`;
 
 // Whether the element's form asks for card details.
-const PAYMENT_FORM = `function () {
+export const PAYMENT_FORM = `function () {
   const form = this.form || this.closest("form");
   return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
 }`;

@@ -206,5 +206,8 @@ export const CLASSIFY_IN_PAGE = `(() => {
  const plainClickable = ${plainClickable.toString()};
  const sensitive = ${isSensitiveField.toString()};
  const submits = ${submitReason.toString()};
- return facts => ({ sensitive: sensitive(facts), submits: submits(facts) });
+ const submitReason = submits;
+ const PURCHASE_RE = new RegExp(${JSON.stringify(PURCHASE_RE.source)}, 'iu');
+ const purchase = ${purchaseReason.toString()};
+ return facts => ({ sensitive: sensitive(facts), submits: submits(facts), purchase: purchase(facts) });
 })()`;

@@ -48,7 +48,7 @@ exit "${TEST_DAEMON_EXIT:-0}"
         self.env = dict(os.environ, TEST_CALLS=str(self.work / "calls"))
         self.engine = self.work / "browser-engine"
         self.engine.mkdir()
-        for name in ("entry.mjs", "engine.mjs", "package-lock.json"):
+        for name in ("entry.mjs", "engine.mjs", "script.mjs", "package-lock.json"):
             (self.engine / name).write_text("{}")
         (self.engine / "package.json").write_text(json.dumps({"dependencies": {"@xmorse/playwright-core": "1.59.13"}}))
         (self.engine / "node_modules/@xmorse/playwright-core").mkdir(parents=True)
