@@ -418,10 +418,14 @@ fn spreadsheet(
     let mut out = String::new();
     for name in workbook.sheet_names() {
         in_time(deadline)?;
+        out.push_str(&format!("## {name}\n"));
+        // A sheet calamine can't read (since 0.39, one whose cells are too
+        // far apart to hold in memory) is named as unread, never left out
+        // as if the workbook didn't have it.
         let Ok(range) = workbook.worksheet_range(&name) else {
+            out.push_str("(This sheet couldn't be read.)\n\n");
             continue;
         };
-        out.push_str(&format!("## {name}\n"));
         for row in range.rows() {
             in_time(deadline)?;
             let cells: Vec<String> = row
