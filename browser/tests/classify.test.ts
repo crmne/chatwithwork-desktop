@@ -92,4 +92,6 @@ test("a control that submits and is named for paying or buying is a purchase", (
   assert.equal(purchaseReason(button("Send message")), null, "sends, but doesn't pay");
   assert.equal(purchaseReason(button("Show details", { type: "button" })), null);
   assert.equal(purchaseReason(el({ tag: "a", role: "link", name: "Buy", attrs: { href: "/shop" } })), null, "a link only opens a shop");
+  assert.ok(purchaseReason(el({ tag: "a", role: "link", name: "Pay now", attrs: { href: "#", "data-method": "post" } })), "a link that posts pays");
+  assert.ok(purchaseReason(el({ tag: "a", role: "button", name: "Pay now", attrs: { href: "#" } })), "a link drawn as a button pays");
 });

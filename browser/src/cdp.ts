@@ -208,10 +208,13 @@ async function attach(tabId: number, options: SendOptions = {}): Promise<void> {
   const work = (async () => {
     try {
       await chrome.debugger.attach({ tabId }, "1.3").catch(async (error) => {
-        if (!restrictedFrameError(error) || !await removeRestrictedFrames(tabId)) throw error;
+        if (!restrictedFrameError(error) || options.cleanup || !await removeRestrictedFrames(tabId)) throw error;
+        // Stop while the frames were being removed: no new attachment.
+        if (halted && !options.cleanup) throw browserStopped();
         await chrome.debugger.attach({ tabId }, "1.3");
       });
     } catch (error) {
+      if (error instanceof ToolError) throw error;
       const message = String((error as Error)?.message ?? error);
       if (restrictedFrameError(error)) {
         throw new ToolError("unavailable", "another extension keeps a frame of its own in this tab (a password manager's menu, say), so the browser won't let Chat with Work use it; close that menu or open the page again");
@@ -322,7 +325,7 @@ export async function send<T = any>(
       // so after taking the frame out (and attaching again, if Chrome let go
       // of the tab) it's sent once more. Cleanups and guarded checks never
       // attach again.
-      if (!restrictedFrameError(error) || options.guard || options.existingOnly || !await removeRestrictedFrames(tabId)) throw error;
+      if (!restrictedFrameError(error) || options.guard || options.existingOnly || options.cleanup || !await removeRestrictedFrames(tabId)) throw error;
       if (!sessions.has(tabId)) await attach(tabId, options);
       return await command();
     }

@@ -166,9 +166,11 @@ const PURCHASE_RE = stemsRegex(PURCHASE_STEMS);
 
 // Why a click may pay or buy something, or null: its submit reason must be
 // a name, and that name must be one of paying or buying. A link named "Buy"
-// that only opens a shop is still a link; only a control that submits.
+// that only opens a shop is still a link; one that sends a request of its
+// own (data-method="post") or acts as a button is a control that submits.
 export function purchaseReason(el: ElementFacts): string | null {
-  if (el.tag === "a" && el.attrs.href !== undefined) return null;
+  const method = (el.attrs["data-method"] ?? el.attrs["data-turbo-method"] ?? "get").toLowerCase();
+  if (el.tag === "a" && el.attrs.href !== undefined && method === "get" && el.role === "link") return null;
   const reason = submitReason(el);
   if (!reason) return null;
   const label = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title].filter(Boolean).join(" ");

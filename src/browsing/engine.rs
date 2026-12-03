@@ -229,6 +229,7 @@ pub(crate) async fn call(
             tracing::debug!("using bundled browser engine");
             let session = bridge.engine_session().ok_or_else(failed)?;
             let fallback = (method == "select").then(|| params.clone());
+            let deadline = route.deadline;
             let result = execute(
                 bridge,
                 &route.installation,
@@ -243,8 +244,16 @@ pub(crate) async fn call(
                 // engine takes only native lists, and the extension refused it
                 // at admission, before any input left. The extension's own
                 // clicks choose in it, under the same checks.
+                // Within the same deadline as the engine's own call.
                 (Err(error), Some(params)) if refused_at_admission(&error) => {
-                    bridge.call(method, params).await
+                    tokio::time::timeout_at(deadline, bridge.call(method, params))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ToolError::new(
+                                ErrorCode::PageError,
+                                "the list didn't answer in time, and whether an option was chosen is unknown; read the page again",
+                            ))
+                        })
                 }
                 (result, _) => result,
             }

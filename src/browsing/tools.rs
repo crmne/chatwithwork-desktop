@@ -654,6 +654,15 @@ impl BrowserTools {
             self.limiter.check_change(0)?;
         }
         let mut params = args;
+        // An automatic click is refused by the extension, right before the
+        // press, if it pays: the page can rename a button after the dry run.
+        if automatic
+            && !dry_run
+            && matches!(method, "click" | "click_at")
+            && self.bridge.extension().is_some_and(|e| e.purchases)
+        {
+            params["unless_pays"] = Value::Bool(true);
+        }
         let uploading = if name == "browser_upload" {
             Some(self.upload_files(&mut params).await?)
         } else {

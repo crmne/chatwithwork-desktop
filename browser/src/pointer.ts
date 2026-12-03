@@ -120,6 +120,12 @@ function hitTarget(target: Element, point: Point, control: Element = target, act
   }
   for (let element: Element | null | undefined = hit; element; element = element.assignedSlot ?? parent(element)) {
     if (element === target) return null;
+    // A dialog, a modal or a fixed or sticky layer inside the card is a layer
+    // of its own, never part of what the card does.
+    if (target !== control && element !== control && (element.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]') ||
+      ["fixed", "sticky"].includes(getComputedStyle(element).position))) {
+      return `a layer of its own (<${element.localName}>) is drawn over that control; close it, then read the page again`;
+    }
     // HTML interactive content plus ARIA/focusable controls: label activation
     // must not borrow the painted surface of another independent action.
     if (target !== control && element !== control && element.matches(
@@ -208,6 +214,10 @@ function activationSurface(this: Element, point: Point | null, activates: (surfa
     start = null;
     for (let element: Element | null = hit; element; element = parent(element)) {
       if (mine.has(element)) { start = element; break; }
+      // A dialog, a modal or a fixed or sticky layer is drawn over the card,
+      // not by it (a card's own duration layer is neither).
+      if (element.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]') ||
+        ["fixed", "sticky"].includes(getComputedStyle(element).position)) return null;
     }
     if (!start || start === this) return null;
   }

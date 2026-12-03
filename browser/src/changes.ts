@@ -167,6 +167,8 @@ const AMOUNT_NEAR = `function () {
   return found ? clean(found[0]) : null;
 }`;
 
+export const PAYS = "this click pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice. Nothing was clicked";
+
 export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts | null = null, surfaceId?: number): Promise<{ purchase?: true; amount?: string }> {
   const formPays = await callOn<boolean>(tabId, t.backendNodeId, `function () {
     const form = this.form || this.closest("form");
@@ -509,9 +511,10 @@ const close: Method = async (params, policy) => {
 };
 
 const click: Method = async (params, policy) => {
-  only(params, ["tab", "ref", "submits", "dry_run"]);
+  only(params, ["tab", "ref", "submits", "dry_run", "unless_pays"]);
   allowedChanges(policy);
   const saysSubmits = flag(params, "submits", true);
+  const unlessPays = flag(params, "unless_pays", false);
   const dry = dryRun(params);
   const t = await target(params, policy);
   const reason = submitReason(t.facts);
@@ -528,6 +531,9 @@ const click: Method = async (params, policy) => {
     ...(surfaceOwn ? { activation_surface: surfaceOwn.tag === "label" ? "associated label" : `the ${surfaceOwn.role || surfaceOwn.tag} it's part of` } : {}),
     submits: currentReason !== null || saysSubmits, ...(currentReason ? { reason: currentReason } : {}),
     ...await purchaseOf(t.tabId, current, surfaceOwn, surfaceOwn ? surface : undefined) };
+  // An automatic click never pays, judged again right before the press: the
+  // page may have renamed the button since the dry run.
+  if (unlessPays && what.purchase) throw new ToolError("needs_approval", PAYS);
   if (dry) {
     const shot = await preview({ ...current, backendNodeId: surface }, false);
     const now = await still(t.tabId, policy);
@@ -768,7 +774,10 @@ const OPTIONS_OF = `function (values) {
   const own = (id) => id ? this.ownerDocument.getElementById(id) : null;
   const ids = [this.getAttribute("aria-controls"), this.getAttribute("aria-owns"), this.getAttribute("list")].filter(Boolean).join(" ").split(/\\s+/);
   const scopes = [this, ...ids.map(own).filter(Boolean)];
-  if (this.getAttribute("role") !== "listbox") {
+  // Lists anywhere on the page count only once this one was opened, and
+  // only when it names none of its own: otherwise another open list's
+  // option of the same name could be chosen in its place.
+  if (values[2] === true && scopes.length === 1 && this.getAttribute("role") !== "listbox") {
     for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
       const r = box.getBoundingClientRect();
       if (!scopes.includes(box) && r.width > 0 && r.height > 0) scopes.push(box);
@@ -806,22 +815,31 @@ async function chooseInDrawnList(t: Target, values: string[], dry: boolean, poli
   const started = Date.now();
   const chosen: string[] = [];
   for (const value of values) {
-    let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value]]);
+    let opened = false;
+    let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, false]]);
     if (!options.found) {
+      opened = true;
       const field = t.facts.tag === "input" || t.facts.tag === "textarea" || (t.facts.attrs.contenteditable !== undefined && t.facts.attrs.contenteditable !== "false");
       if (field) {
         await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
         await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [true]);
         await send(t.tabId, "Input.insertText", { text: value });
       } else if (t.facts.attrs["aria-expanded"] !== "true" || options.shown === 0) {
+        // The opener must not itself send something (a form's button).
+        const opens = submitReason(t.facts);
+        if (opens) wouldSubmit(opens);
         const { surface, ...location } = await point(t, policy);
+        if (surface !== t.backendNodeId) {
+          const own = submitReason(await surfaceFacts(t.tabId, surface));
+          if (own) wouldSubmit(own);
+        }
         await pressAt(t, policy, surface, location);
       }
       for (const until = Date.now() + 3_000; Date.now() < until;) {
         await new Promise((resolve) => setTimeout(resolve, 150));
         allowedChanges(policy);
         await still(t.tabId, policy);
-        options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value]]);
+        options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, true]]);
         if (options.found) break;
       }
     }
@@ -829,12 +847,17 @@ async function chooseInDrawnList(t: Target, values: string[], dry: boolean, poli
       throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” isn't one of the list's options${options.names?.length ? `: ${options.names.join(", ").slice(0, 1000)}` : " (no options showed when it opened)"}. Nothing was chosen for it; read the page again`);
     }
     if (options.disabled) throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” can't be chosen there`);
-    const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0]]);
+    const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0, opened]]);
     if (!option) throw new ToolError("page_error", "the option went away before it could be chosen; read the page again");
     const o: Target = { tabId: t.tabId, backendNodeId: option, facts: await surfaceFacts(t.tabId, option) };
     const reason = submitReason(o.facts);
     if (reason) wouldSubmit(reason);
     const { surface, ...location } = await point(o, policy);
+    // What the press lands on is judged too, as a click's card is.
+    if (surface !== o.backendNodeId) {
+      const own = submitReason(await surfaceFacts(t.tabId, surface));
+      if (own) wouldSubmit(own);
+    }
     await pressAt(o, policy, surface, location);
     chosen.push(o.facts.name.slice(0, 100) || value);
   }

@@ -83,6 +83,15 @@ const checkout = `<!doctype html><title>Checkout</title>
 </form>
 <p id="done">Not booked</p>`;
 
+// A dialog the page opens inside the card it's about: it's drawn over the
+// card's button, but it isn't the card.
+const cardDialog = `<!doctype html><title>Flights</title>
+<style>li { position: relative; list-style: none; margin: 12px; padding: 16px; border: 1px solid #999; cursor: pointer; height: 60px; }
+.backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 0.3); }</style>
+<p id="chosen">Chose nothing</p>
+<ul><li data-flight="EZY123" onclick="chosen.textContent = 'Chose ' + this.dataset.flight"><span>€45.99</span> <button type="button">Select</button>
+<div class="backdrop" role="dialog" aria-label="Fare rules"></div></li></ul>`;
+
 const airport = `<!doctype html><title>Airports</title>
 <label>From <input id="from" placeholder="From"></label>
 <div id="picker" hidden><input id="search" aria-label="Search airports"></div>
@@ -97,7 +106,7 @@ const frames = `<!doctype html><title>Frames</title>
 
 let setup: Setup, origin: string, server: { close(): void };
 test.beforeAll(async () => {
-  ({ origin, server } = await serve({ "/card": card, "/hidden-radio": hiddenRadio, "/below": below, "/consent": consent, "/lists": lists, "/checkout": checkout, "/airport": airport, "/frames": frames }));
+  ({ origin, server } = await serve({ "/card": card, "/hidden-radio": hiddenRadio, "/below": below, "/consent": consent, "/lists": lists, "/checkout": checkout, "/card-dialog": cardDialog, "/airport": airport, "/frames": frames }));
   setup = await launch([origin]);
   await setup.daemon.attached();
   setup.daemon.setPolicy({ changes: true });
@@ -137,6 +146,13 @@ for (const engine of [false, true]) {
     expect(clicked.error).toBeUndefined();
     expect(clicked.result.activation_surface).toContain("it's part of");
     await expect(page.locator("#chosen")).toHaveText("Chose EZY123");
+  });
+
+  test(`a dialog inside a card is never clicked through as the card, with ${label}`, async () => {
+    const { tab, page, ref } = await fixture("/card-dialog");
+    const covered = await run("click", { tab, ref: ref('button "Select"'), submits: false });
+    expect(covered.error, JSON.stringify(covered)).toBeDefined();
+    await expect(page.locator("#chosen")).toHaveText("Chose nothing");
   });
 
   test(`a radio with no size inside a styled option clicks the option, with ${label}`, async () => {
@@ -186,11 +202,22 @@ for (const engine of [false, true]) {
     expect(preview.result.purchase).toBe(true);
     expect(preview.result.amount).toBe("€123.45");
     await expect(page.locator("#done")).toHaveText("Not booked");
+    // An automatic click: refused by the extension right before the press.
+    const automatic = await run("click", { tab, ref: ref('button "Book now"'), unless_pays: true });
+    expect(automatic.error?.code, JSON.stringify(automatic)).toBe("needs_approval");
+    await expect(page.locator("#done")).toHaveText("Not booked");
     const booked = await run("click", { tab, ref: ref('button "Book now"') });
     expect(booked.error).toBeUndefined();
     await expect(page.locator("#done")).toHaveText("Booked");
   });
 }
+
+test("a list opener that would send its form is refused before it's pressed", async () => {
+  const { tab, page, ref } = await fixture("/checkout");
+  const chose = await setup.daemon.call("select", { tab, ref: ref('button "Book now"'), values: ["Milan"] });
+  expect(chose.error?.code, JSON.stringify(chose)).toBe("would_submit");
+  await expect(page.locator("#done")).toHaveText("Not booked");
+});
 
 test("typing goes into the search box a field hands focus to, and is checked by reading it back", async () => {
   const { tab, page, ref } = await fixture("/airport");

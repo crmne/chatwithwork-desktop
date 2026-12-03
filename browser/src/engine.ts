@@ -1,9 +1,9 @@
 // Private transport for the bundled, pinned engine. These are daemon methods,
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
-import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
+import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
 import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp.js";
-import { isSensitiveField, submitReason } from "./classify.js";
+import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
 import { activates, guardStatus, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT } from "./pointer.js";
@@ -21,6 +21,10 @@ interface Operation {
   // The field typing went into when the page moved focus from the target to
   // a field of its own on focusing it (an airport search box).
   typedInto?: number;
+  // What the click is part of and whether it pays, read before any input,
+  // from the document the operation owns, and kept for its answer.
+  surfaceOwn?: ElementFacts | null;
+  pays?: { purchase?: true; amount?: string };
   inputQueue: Promise<unknown>; deadline: number; interceptors: Set<string>; commands: number; bytes: number;
 }
 let active: Operation | undefined;
@@ -137,9 +141,15 @@ const NOOP = new Set(["Page.bringToFront", "Page.setFontFamilies", "Emulation.se
 async function semantic(op: Operation): Promise<Target> {
   const current = await target({ ...op.params, tab: op.tab }, op.policy);
   if (current.tabId !== op.tab || current.backendNodeId !== op.target.backendNodeId) fail("not_found");
-  if (op.action === "click" && !flag(op.params, "submits", true)) {
-    const reason = submitReason(current.facts) ?? (op.surface !== current.backendNodeId ? submitReason(await surfaceFacts(op.tab, op.surface)) : null);
-    if (reason) wouldSubmit(reason);
+  if (op.action === "click") {
+    const surface = op.surface !== current.backendNodeId ? await surfaceFacts(op.tab, op.surface) : null;
+    const reason = submitReason(current.facts) ?? (surface ? submitReason(surface) : null);
+    if (reason && !flag(op.params, "submits", true)) wouldSubmit(reason);
+    op.surfaceOwn = surface;
+    op.pays = await purchaseOf(op.tab, current, surface, surface ? op.surface : undefined);
+    // An automatic click never pays: checked again before every input, as the
+    // page can rename a button between the dry run and the press.
+    if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", PAYS);
   }
   if (op.action === "type" && isSensitiveField(current.facts)) fail("sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
   if (op.action === "type" && !editable(current.facts)) fail("invalid_argument", "that element isn't a field to type in; read the page for the field itself");
@@ -215,8 +225,9 @@ const begin: Method = async (params, policy) => {
     const args = params.params;
     if (!args || typeof args !== "object" || Array.isArray(args)) fail("invalid_argument");
     const input = args as Params;
-    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
+    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
     allowedChanges(policy); dryRun(input);
+    if (action === "click") flag(input, "unless_pays", false);
     if (action === "type") {
       flag(input, "clear", true); flag(input, "submit", false);
       if (typeof input.text !== "string" || [...input.text].length > 10_000) fail("invalid_argument");
@@ -372,7 +383,11 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
   if (dispatch && !op.phase) fail("invalid_argument");
   if (dispatch && !op.trial && dryRun(op.params)) fail("invalid_argument");
   if (op.action === "type" && (method === "Input.insertText" || method === "Input.dispatchKeyEvent")) {
-    const here = await callOn<boolean>(op.tab, op.target.backendNodeId, "function(){return this.getRootNode().activeElement === this;}");
+    // Once the text went into a field the page moved focus to, every later
+    // key goes there too, never back to the first field or anywhere else.
+    const destination = op.typedInto ?? op.target.backendNodeId;
+    const here = await callOn<boolean>(op.tab, destination, "function(){return this.getRootNode().activeElement === this;}");
+    if (!here && op.typedInto !== undefined) fail("page_error", "focus moved again while typing; read the page again");
     if (!here) await movedFocus(op);
   }
   // A policy update while the asynchronous checks ran wins before input.
@@ -433,7 +448,9 @@ const finish: Method = async (params) => {
     const blocked = op.navigated ? null : await evaluate<string | null>(op.tab, guardStatus(op.guard, false));
     if (blocked) fail("page_error", blocked);
     const t = op.target;
-    const surface = op.surface !== t.backendNodeId ? await surfaceFacts(op.tab, op.surface) : null;
+    // Read before the press, from the document the operation owned: after a
+    // navigation the old nodes mean nothing in the new page.
+    const surface = op.surfaceOwn ?? null;
     const reason = op.action === "click" ? submitReason(t.facts) ?? (surface ? submitReason(surface) : null) : null;
     const typedInto = op.typedInto !== undefined && op.typedInto !== t.backendNodeId ? await surfaceFacts(op.tab, op.typedInto).catch(() => null) : null;
     const verified = op.action === "type" && !dryRun(op.params) && !op.navigated
@@ -441,7 +458,7 @@ const finish: Method = async (params) => {
       : undefined;
     const what = { target: described(t.facts),
       ...(surface ? { activation_surface: surface.tag === "label" ? "associated label" : `the ${surface.role || surface.tag} it's part of` } : {}),
-      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...await purchaseOf(op.tab, t, surface, surface ? op.surface : undefined) } : {}),
+      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...(op.pays ?? {}) } : {}),
       ...(typedInto ? { typed_into: described(typedInto) } : {}),
       ...(verified !== undefined ? { verified } : {}),
       ...(op.action === "type" ? { submit: flag(op.params, "submit", false) } : {}) };

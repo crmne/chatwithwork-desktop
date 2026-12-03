@@ -83,6 +83,8 @@ function announceHello(): void {
     engine_protocol: 1,
     uploads: 1,
     pointer: 1,
+    // Refuses an automatic click that pays, right before the press (unless_pays).
+    purchases: 1,
     file_access: access,
     browser: navigator.userAgent,
     stopped: state.stopped,
