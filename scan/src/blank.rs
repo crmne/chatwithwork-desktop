@@ -191,7 +191,9 @@ fn drop_lines_and_specks(ink: &mut [bool], w: u32, h: u32) {
 
 fn small_gray(image: &DynamicImage, resolution: u32) -> GrayImage {
     // Scaled up too, from a lower resolution: every size here is 150 dpi's.
-    let scale = LOOK_DPI / f64::from(resolution.max(1));
+    // No scanner scans below 50 dpi; a resolution said to be lower (or 0)
+    // is taken as that, so a page is never scaled up more than three times.
+    let scale = LOOK_DPI / f64::from(resolution.max(50));
     let (w, h) = (
         ((f64::from(image.width()) * scale).round() as u32).max(1),
         ((f64::from(image.height()) * scale).round() as u32).max(1),
@@ -401,6 +403,11 @@ mod tests {
             img.put_pixel(x, 600, Luma([40]));
         }
         assert!(is_blank(&DynamicImage::ImageLuma8(img), 75));
+    }
+
+    #[test]
+    fn a_resolution_of_zero_is_judged_without_blowing_up_the_page() {
+        assert!(is_blank(&page(&[], 255), 0));
     }
 
     #[test]
