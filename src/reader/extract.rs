@@ -404,7 +404,7 @@ fn spreadsheet(
     max_chars: usize,
     deadline: Option<Instant>,
 ) -> Result<String, ToolError> {
-    use calamine::{Data, Reader};
+    use calamine::Reader;
 
     let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| {
         ToolError::new(
@@ -415,14 +415,33 @@ fn spreadsheet(
     if let calamine::Sheets::Xlsx(xlsx) = &mut workbook {
         return xlsx_text(xlsx, max_chars, deadline);
     }
+    let names = workbook.sheet_names();
+    sheets_text(
+        names.into_iter().map(|name| {
+            let range = workbook.worksheet_range(&name).ok();
+            (name, range)
+        }),
+        max_chars,
+        deadline,
+    )
+}
+
+/// The text of a workbook's sheets, each under its name. A sheet calamine
+/// couldn't read (`None`: since 0.39, one whose cells are too far apart to
+/// hold in memory) is named as unread, never left out as if the workbook
+/// didn't have it.
+fn sheets_text(
+    sheets: impl Iterator<Item = (String, Option<calamine::Range<calamine::Data>>)>,
+    max_chars: usize,
+    deadline: Option<Instant>,
+) -> Result<String, ToolError> {
+    use calamine::Data;
+
     let mut out = String::new();
-    for name in workbook.sheet_names() {
+    for (name, range) in sheets {
         in_time(deadline)?;
         out.push_str(&format!("## {name}\n"));
-        // A sheet calamine can't read (since 0.39, one whose cells are too
-        // far apart to hold in memory) is named as unread, never left out
-        // as if the workbook didn't have it.
-        let Ok(range) = workbook.worksheet_range(&name) else {
+        let Some(range) = range else {
             out.push_str("(This sheet couldn't be read.)\n\n");
             continue;
         };
@@ -687,5 +706,26 @@ mod tests {
     fn truncates_on_char_boundaries() {
         assert_eq!(truncate_chars("héllo", 2), "hé");
         assert_eq!(truncate_chars("hi", 10), "hi");
+    }
+
+    #[test]
+    fn an_unreadable_sheet_is_named_beside_the_readable_ones() {
+        let mut range = calamine::Range::new((0, 0), (0, 1));
+        range.set_value((0, 0), calamine::Data::String("Invoice".into()));
+        range.set_value((0, 1), calamine::Data::Float(42.0));
+        let text = sheets_text(
+            [
+                ("Totals".to_string(), Some(range)),
+                ("Huge".to_string(), None),
+            ]
+            .into_iter(),
+            10_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "## Totals\nInvoice\t42\n\n## Huge\n(This sheet couldn't be read.)"
+        );
     }
 }
