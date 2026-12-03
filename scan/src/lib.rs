@@ -23,6 +23,7 @@ pub mod edit;
 pub mod helper;
 pub mod languages;
 pub mod ocr;
+pub mod paper;
 pub mod pdf;
 pub mod sample;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

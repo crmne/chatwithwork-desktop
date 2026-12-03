@@ -514,7 +514,8 @@ impl Open<'_> {
         }
         self.set_number("resolution", f64::from(request.resolution));
         // The whole width and length the scanner takes: a feeder's page
-        // ends where the paper does (or the backend's own crop finds it).
+        // ends where the paper does, and padding past it (canon_dr fills a
+        // short sheet to the length asked for) is trimmed by `paper::trim`.
         self.set_extreme("page-width", true);
         self.set_extreme("page-height", true);
         self.set_extreme("tl-x", false);
@@ -522,8 +523,12 @@ impl Open<'_> {
         self.set_extreme("br-x", true);
         self.set_extreme("br-y", true);
         // Software options some backends offer for small scanners (canon_dr,
-        // fujitsu): find the paper's edges and straighten it.
-        self.set_bool("swcrop", true);
+        // fujitsu): straighten the paper. Never their crop (`swcrop`): it
+        // looks for the paper's edge against the scanner's background, and
+        // where that is light (Canon's P-208) it finds the writing instead
+        // and cuts into it. `paper::trim` takes away only what can't be the
+        // paper.
+        self.set_bool("swcrop", false);
         self.set_bool("swdeskew", true);
         self.option("source")
             .and_then(|opt| {
@@ -895,7 +900,10 @@ impl Backend for Sane {
                 match open.read_page(cancel, resolution) {
                     Ok(scanned) => {
                         pages += 1;
-                        page(scanned)?;
+                        page(Scanned {
+                            image: crate::paper::trim(scanned.image),
+                            ..scanned
+                        })?;
                     }
                     Err(CANCELLED) => return Ok(End::Cancelled),
                     Err(NO_DOCS) => return Ok(if pages == 0 { End::NoPaper } else { End::Done }),

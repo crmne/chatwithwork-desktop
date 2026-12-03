@@ -1,0 +1,178 @@
+//! A sheet-fed page cut down to its paper, and never into it.
+//!
+//! Feeders scan wider than the sheet, and some backends pad a sheet shorter
+//! than the length asked for: canon_dr fills the rest with its background
+//! grey, one value exactly. Backends' own crops (canon_dr's and fujitsu's
+//! `swcrop`) look for the paper's edge against the scanner's background;
+//! where that background is light, as on Canon's P-208, they can't see it,
+//! crop to the writing instead, and cut into it. So the app asks for no
+//! such crop, and takes away here only what can't be the paper: lines along
+//! the outside that are one grey exactly (the padding; a sensor never reads
+//! paper that evenly), or nearly all much darker than the paper (a dark
+//! background past its edge). It stops at the first line that's neither,
+//! so the writing and the paper's margins are always kept; a light
+//! background beside the sheet stays, a few millimetres of it.
+
+use image::{DynamicImage, GrayImage};
+
+/// Lines darker than the paper by this much are the scanner's background.
+const DARKER: i32 = 60;
+/// The share of a line's pixels that must be background.
+const BACKGROUND_SHARE: f64 = 0.97;
+/// A line within this many greys from end to end is padding.
+const EVEN: u8 = 2;
+
+/// The page without the padding and dark background around its paper.
+pub fn trim(image: DynamicImage) -> DynamicImage {
+    let gray = image.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w < 16 || h < 16 {
+        return image;
+    }
+    let paper = paper_grey(&gray);
+    let off_paper = |values: &mut dyn Iterator<Item = u8>| -> bool {
+        let (mut n, mut dark, mut min, mut max) = (0usize, 0usize, u8::MAX, u8::MIN);
+        for v in values {
+            n += 1;
+            min = min.min(v);
+            max = max.max(v);
+            if i32::from(v) < paper - DARKER {
+                dark += 1;
+            }
+        }
+        n > 0 && (max - min <= EVEN || dark as f64 >= n as f64 * BACKGROUND_SHARE)
+    };
+    let row = |y: u32, x0: u32, x1: u32| off_paper(&mut (x0..x1).map(|x| gray.get_pixel(x, y)[0]));
+    let col = |x: u32, y0: u32, y1: u32| off_paper(&mut (y0..y1).map(|y| gray.get_pixel(x, y)[0]));
+
+    let mut top = 0;
+    while top < h && row(top, 0, w) {
+        top += 1;
+    }
+    let mut bottom = h;
+    while bottom > top && row(bottom - 1, 0, w) {
+        bottom -= 1;
+    }
+    if bottom - top < h / 4 {
+        // Nearly all of it looks like background: a dark sheet, or none.
+        return image;
+    }
+    let mut left = 0;
+    while left < w && col(left, top, bottom) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > left && col(right - 1, top, bottom) {
+        right -= 1;
+    }
+    if right - left < w / 4 {
+        return image;
+    }
+    if (top, left, bottom, right) == (0, 0, h, w) {
+        return image;
+    }
+    image.crop_imm(left, top, right - left, bottom - top)
+}
+
+/// The paper's grey: the most common in the middle of the page.
+fn paper_grey(gray: &GrayImage) -> i32 {
+    let (w, h) = gray.dimensions();
+    let mut histogram = [0usize; 256];
+    for y in h / 4..h * 3 / 4 {
+        for x in w / 4..w * 3 / 4 {
+            histogram[gray.get_pixel(x, y)[0] as usize] += 1;
+        }
+    }
+    histogram
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, n)| **n)
+        .map_or(255, |(v, _)| v as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    /// A deterministic sensor's noise around `around`.
+    fn noise(seed: &mut u32, around: u8) -> u8 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        around.saturating_sub(4) + (*seed % 9) as u8
+    }
+
+    /// Canon's P-208 at 150 dpi: 216 mm across, its light background beside
+    /// a 210 mm sheet, a dense page whose writing starts 3 mm from the
+    /// sheet's top, and the rest of the length asked for padded with 0xee.
+    fn p208_page() -> (GrayImage, (u32, u32, u32, u32)) {
+        let (w, h) = (1276, 2100);
+        let (paper_x0, paper_x1, paper_y1) = (18, 1258, 1754);
+        let mut seed = 7;
+        let mut img = GrayImage::from_fn(w, h, |x, y| {
+            if y >= paper_y1 {
+                Luma([0xee])
+            } else if x < paper_x0 || x >= paper_x1 {
+                Luma([noise(&mut seed, 236)])
+            } else {
+                Luma([noise(&mut seed, 249)])
+            }
+        });
+        // Writing from 3 mm below the top to the bottom margin, lines of
+        // words right up to the sheet's sides.
+        for line in 0..85u32 {
+            for word in 0..16u32 {
+                for y in 18 + line * 20..18 + line * 20 + 10 {
+                    for x in paper_x0 + 10 + word * 77..paper_x0 + 10 + word * 77 + 60 {
+                        img.put_pixel(x, y, Luma([25]));
+                    }
+                }
+            }
+        }
+        (img, (paper_x0, 0, paper_x1, paper_y1))
+    }
+
+    #[test]
+    fn padding_goes_and_the_sheet_with_its_writing_stays() {
+        let (img, (_, _, _, paper_y1)) = p208_page();
+        let out = trim(DynamicImage::ImageLuma8(img.clone()));
+        // Only the padding below the sheet went: the full width (the light
+        // background beside it can't be told from paper, so it stays) and
+        // every row of the sheet, from its very top.
+        assert_eq!((out.width(), out.height()), (img.width(), paper_y1));
+        assert_eq!(
+            out.to_luma8().get_pixel(30, 20)[0],
+            25,
+            "the first line of writing"
+        );
+    }
+
+    #[test]
+    fn a_dark_background_past_the_paper_goes() {
+        // A fujitsu-style black background around the sheet, with its noise.
+        let (w, h) = (1300, 1850);
+        let mut seed = 11;
+        let img = GrayImage::from_fn(w, h, |x, y| {
+            let on_paper = (30..1270).contains(&x) && (40..1794).contains(&y);
+            Luma([noise(&mut seed, if on_paper { 248 } else { 20 })])
+        });
+        let out = trim(DynamicImage::ImageLuma8(img));
+        assert_eq!((out.width(), out.height()), (1240, 1754));
+    }
+
+    #[test]
+    fn a_page_with_nothing_to_take_away_is_unchanged() {
+        let mut seed = 3;
+        let img = GrayImage::from_fn(400, 560, |_, _| Luma([noise(&mut seed, 248)]));
+        let out = trim(DynamicImage::ImageLuma8(img.clone()));
+        assert_eq!(out.to_luma8(), img);
+    }
+
+    #[test]
+    fn a_dark_page_isnt_taken_for_background() {
+        let img = GrayImage::from_pixel(400, 560, Luma([30]));
+        let out = trim(DynamicImage::ImageLuma8(img.clone()));
+        assert_eq!(out.to_luma8(), img);
+    }
+}
