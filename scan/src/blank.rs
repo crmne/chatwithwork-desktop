@@ -42,9 +42,12 @@ const MIN_STROKE_PIXELS: usize = 6;
 const DASH_THICKNESS: f64 = 4.0;
 /// Dashes in a row along one straight line over this length (40 mm) ...
 const BROKEN_LINE_SPAN: f64 = 236.0;
-/// ... at least this many of them, are a broken line: a scanner's streak
-/// that fades in and out along the sheet.
-const BROKEN_LINE_DASHES: usize = 3;
+/// ... at least this many of them, covering at least this share of it,
+/// are a broken line: a scanner's streak that fades in and out along the
+/// sheet (the streaks measured had 12 and 23 dashes covering a quarter and
+/// a third of them). A column of a few digits is too few, too far apart.
+const BROKEN_LINE_DASHES: usize = 4;
+const BROKEN_LINE_COVER: f64 = 0.15;
 /// Dashes of one line lie this close to it (pixels) and this close to its
 /// slant (degrees).
 const DASH_OFF_LINE: f64 = 4.0;
@@ -210,81 +213,100 @@ struct Dash {
 
 /// Takes out the dashes that lie in a row along one straight line, over
 /// [`BROKEN_LINE_SPAN`]: a scanner's streak that fades in and out breaks
-/// into pieces each too short to be a line alone. A line is looked for as
-/// the most dashes' length voting for it (a Hough transform over the
-/// dashes, each voting only near its own slant), then checked: its dashes
-/// close to it and to its slant, enough of them, spread far enough.
+/// into pieces each too short to be a line alone. Each dash votes for the
+/// lines through it near its own slant (a Hough transform); every line with
+/// enough votes is then checked once, most votes first, against the dashes
+/// still there: close to it and to its slant, enough of them, spread far
+/// enough and covering enough of that spread. Returns how many lines went.
 /// Writing has few dashes, and they don't line up over 40 mm: the bars of
 /// a word's letters span a few millimetres.
 fn drop_broken_lines(ink: &mut [bool], dashes: Vec<Dash>, w: u32, h: u32) -> usize {
+    use std::f64::consts::{FRAC_PI_2, PI};
     const STEPS: usize = 360; // half a degree each
-    let step = std::f64::consts::PI / STEPS as f64;
+    const ROW: f64 = 2.0; // pixels a bin of distance spans
+    if dashes.len() < BROKEN_LINE_DASHES {
+        return 0;
+    }
+    let step = PI / STEPS as f64;
     let reach = f64::from(w).hypot(f64::from(h));
-    let bins = (2.0 * reach / 2.0).ceil() as usize + 1;
+    let bins = (2.0 * reach / ROW).ceil() as usize + 1;
     let slant = DASH_SLANT.to_radians();
-    let mut left: Vec<Dash> = dashes;
-    let mut found = 0;
-    // Each pass takes out one line, or gives up on the best candidate.
-    let mut given_up: Vec<(usize, usize)> = Vec::new();
-    for _ in 0..32 {
-        if left.len() < BROKEN_LINE_DASHES {
-            break;
-        }
-        let mut votes = vec![0.0f64; STEPS * bins];
-        for dash in &left {
-            // The line's normal is the dash's direction turned a quarter.
-            let normal = dash.shape.angle + std::f64::consts::FRAC_PI_2;
-            let around = (slant / step).round() as i64;
-            let at = (normal.rem_euclid(std::f64::consts::PI) / step).round() as i64;
-            for k in at - around..=at + around {
-                let t = k.rem_euclid(STEPS as i64) as usize;
-                let theta = t as f64 * step;
-                let rho = dash.shape.mx * theta.cos() + dash.shape.my * theta.sin();
-                let r = ((rho + reach) / 2.0).round() as usize;
-                if r < bins {
-                    votes[t * bins + r] += dash.shape.length;
-                }
+    let around = (slant / step).round() as i64;
+    // One vote per dash and line, so a long piece alone never outweighs
+    // many in a row.
+    let mut votes = vec![0u16; STEPS * bins];
+    for dash in &dashes {
+        // The line's normal is the dash's direction turned a quarter.
+        let at = ((dash.shape.angle + FRAC_PI_2).rem_euclid(PI) / step).round() as i64;
+        let mut last = usize::MAX;
+        for k in at - around..=at + around {
+            let t = k.rem_euclid(STEPS as i64) as usize;
+            let theta = t as f64 * step;
+            let rho = dash.shape.mx * theta.cos() + dash.shape.my * theta.sin();
+            let r = ((rho + reach) / ROW).round() as usize;
+            let bin = t * bins + r;
+            if r < bins && bin != last {
+                votes[bin] = votes[bin].saturating_add(1);
+                last = bin;
             }
         }
-        for &(t, r) in &given_up {
-            votes[t * bins + r] = 0.0;
-        }
-        let Some((best, &weight)) = votes.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))
-        else {
-            break;
-        };
-        if weight <= 0.0 {
-            break;
-        }
-        let (t, r) = (best / bins, best % bins);
+    }
+    let mut candidates: Vec<(u16, usize)> = votes
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| usize::from(**v) >= BROKEN_LINE_DASHES)
+        .map(|(bin, v)| (*v, bin))
+        .collect();
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut gone = vec![false; dashes.len()];
+    let mut found = 0;
+    for (_, bin) in candidates.into_iter().take(4096) {
+        let (t, r) = (bin / bins, bin % bins);
         let theta = t as f64 * step;
-        let rho = r as f64 * 2.0 - reach;
-        let direction = theta - std::f64::consts::FRAC_PI_2;
-        let (members, rest): (Vec<Dash>, Vec<Dash>) = left.into_iter().partition(|dash| {
-            let off = (dash.shape.mx * theta.cos() + dash.shape.my * theta.sin() - rho).abs();
-            let turn = (dash.shape.angle - direction).rem_euclid(std::f64::consts::PI);
-            off <= DASH_OFF_LINE && turn.min(std::f64::consts::PI - turn) <= slant
-        });
-        let along = |d: &Dash| d.shape.mx * direction.cos() + d.shape.my * direction.sin();
-        let (lo, hi) = members.iter().fold((f64::MAX, f64::MIN), |(lo, hi), d| {
-            let at = along(d);
-            (
-                lo.min(at - d.shape.length / 2.0),
-                hi.max(at + d.shape.length / 2.0),
-            )
-        });
-        if members.len() >= BROKEN_LINE_DASHES && hi - lo >= BROKEN_LINE_SPAN {
-            for dash in &members {
-                for &i in &dash.pixels {
-                    ink[i] = false;
+        let rho = r as f64 * ROW - reach;
+        let direction = theta - FRAC_PI_2;
+        let members: Vec<usize> = (0..dashes.len())
+            .filter(|&i| {
+                let s = &dashes[i].shape;
+                let off = (s.mx * theta.cos() + s.my * theta.sin() - rho).abs();
+                let turn = (s.angle - direction).rem_euclid(PI);
+                !gone[i] && off <= DASH_OFF_LINE && turn.min(PI - turn) <= slant
+            })
+            .collect();
+        if members.len() < BROKEN_LINE_DASHES {
+            continue;
+        }
+        // Where each dash lies along the line, to measure the spread and
+        // how much of it the dashes cover.
+        let mut spans: Vec<(f64, f64)> = members
+            .iter()
+            .map(|&i| {
+                let s = &dashes[i].shape;
+                let at = s.mx * direction.cos() + s.my * direction.sin();
+                (at - s.length / 2.0, at + s.length / 2.0)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (lo, hi) = (
+            spans[0].0,
+            spans.iter().map(|s| s.1).fold(f64::MIN, f64::max),
+        );
+        let (mut covered, mut end) = (0.0, f64::MIN);
+        for (a, b) in spans {
+            let a = a.max(end);
+            if b > a {
+                covered += b - a;
+                end = b;
+            }
+        }
+        if hi - lo >= BROKEN_LINE_SPAN && covered >= (hi - lo) * BROKEN_LINE_COVER {
+            for i in members {
+                gone[i] = true;
+                for &p in &dashes[i].pixels {
+                    ink[p] = false;
                 }
             }
             found += 1;
-            left = rest;
-        } else {
-            given_up.push((t, r));
-            left = rest;
-            left.extend(members);
         }
     }
     found
@@ -711,15 +733,27 @@ mod tests {
     }
 
     #[test]
-    fn three_short_dashes_of_a_streak_are_blank() {
-        // A streak faded to three 2 mm pieces in a row over 70 mm.
-        assert!(is_blank(
-            &page(
-                &[(300, 800, 10, 2), (500, 800, 10, 2), (700, 800, 10, 2)],
-                255
-            ),
-            150
-        ));
+    fn short_dashes_of_a_streak_are_blank() {
+        // A streak faded to 2 mm pieces every 7 mm over 45 mm, beside a
+        // longer piece of another streak elsewhere, too short to be a line
+        // alone: the pieces in a row still go.
+        let marks: Vec<_> = (0..7)
+            .map(|i| (300 + i * 40, 800, 10, 2))
+            .chain([(302, 1200, 50, 2)])
+            .collect();
+        assert!(
+            is_blank(&page(&marks, 255), 150),
+            "{}",
+            inked_cells(&page(&marks, 255), 150)
+        );
+    }
+
+    #[test]
+    fn a_column_of_digits_is_not_blank() {
+        // Three ones one above another, far apart: they line up, but are
+        // too few and cover too little of the way to be a streak.
+        let marks = [(500, 400, 2, 18), (500, 700, 2, 18), (500, 1000, 2, 18)];
+        assert!(!is_blank(&page(&marks, 255), 150));
     }
 
     #[test]
