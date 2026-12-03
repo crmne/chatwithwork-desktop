@@ -417,12 +417,13 @@ pub fn show_scan(app: &AppHandle) -> tauri::Result<()> {
     let closing = app.clone();
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            let desktop = closing.state::<std::sync::Arc<Desktop>>().inner().clone();
-            let scans = closing
+            // Forgotten here, at once: a window opened right after keeps
+            // its own pages, which the slow part never touches.
+            let finish = closing
                 .state::<std::sync::Arc<crate::scan::Scans>>()
                 .inner()
-                .clone();
-            std::thread::spawn(move || scans.close(&desktop.paths));
+                .close();
+            std::thread::spawn(finish);
         }
     });
     bring_forward(&app.get_window(SCAN).expect("scan window"));

@@ -40,7 +40,7 @@ const THUMB: u32 = 360;
 const PREVIEW: u32 = 1600;
 
 /// A page of the batch.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Page {
     id: u64,
     path: PathBuf,
@@ -212,18 +212,32 @@ impl Scans {
         }
     }
 
-    /// Deletes the pages and stops the helper: the window closed, or the
-    /// app starts (a crash may have left a session behind).
-    pub fn close(&self, paths: &crate::paths::Paths) {
-        // A composer still waiting gets nothing: the window closed.
+    /// The window closed: a composer still waiting gets nothing, the scan
+    /// running stops, and the pages are forgotten at once, so a window
+    /// opened right after starts with its own. Returns the slow part, for
+    /// another thread: stopping the helper (which waits for a scan to end)
+    /// and deleting the closed session's folder, only that one.
+    pub fn close(self: &Arc<Self>) -> impl FnOnce() + Send + 'static {
         if let Some(waiting) = self.attaching.lock().expect("attaching").take() {
             let _ = waiting.reply.send(None);
         }
         if let Some(canceller) = self.canceller.lock().expect("canceller").take() {
             canceller.cancel();
         }
-        *self.helper.lock().expect("helper") = None;
-        *self.session.lock().expect("session") = Session::default();
+        let dir = std::mem::take(&mut *self.session.lock().expect("session")).dir;
+        let scans = self.clone();
+        move || {
+            *scans.helper.lock().expect("helper") = None;
+            if let Some(dir) = dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Deletes every session's pages: the app starts, and a crash may have
+    /// left some behind.
+    pub fn clear_left_behind(self: &Arc<Self>, paths: &crate::paths::Paths) {
+        self.close()();
         let _ = std::fs::remove_dir_all(scans_root(paths));
     }
 
@@ -283,6 +297,29 @@ impl Scans {
         slot.as_ref()
             .filter(|attached| attached.label == label)
             .map(|attached| attached.answer.clone())
+    }
+
+    /// Deletes the page `id`, or moves it to `index` among all pages, and
+    /// returns the pages. A deleted page's file goes with it, unless another
+    /// page still holds that file.
+    fn arrange(&self, id: u64, index: Option<usize>, delete: bool) -> Result<Vec<Page>, Value> {
+        let mut session = self.session.lock().expect("session");
+        let at = session
+            .pages
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| refusal("not_found", "That page isn't in the scan any more."))?;
+        let page = session.pages.remove(at);
+        if delete {
+            if !session.pages.iter().any(|p| p.path == page.path) {
+                let _ = std::fs::remove_file(&page.path);
+            }
+        } else {
+            let index = index.unwrap_or(at).min(session.pages.len());
+            session.pages.insert(index, page);
+        }
+        session.scan_id = None;
+        Ok(session.pages.clone())
     }
 
     fn discard_pages(&self) {
@@ -446,7 +483,33 @@ fn default_language(languages: &[Language]) -> Option<String> {
 
 /// Loads a page as scanned, from the session's folder.
 fn load(page: &Page) -> Result<DynamicImage, Value> {
-    image::open(&page.path).map_err(|_| refusal("missing", "A page went missing. Scan it again."))
+    image::open(&page.path).map_err(|_| unreadable(None))
+}
+
+/// A page whose scan can't be read from this computer any more, in words:
+/// what happened and what to do.
+fn unreadable(number: Option<usize>) -> Value {
+    let which = number.map_or("This page".to_string(), |n| format!("Page {n}"));
+    refusal(
+        "missing",
+        format!(
+            "{which} can't be shown or sent: its scan is no longer on this computer. Delete the page, then scan it again with Scan More Pages."
+        ),
+    )
+}
+
+/// The page's picture, for a request that found it in the scan. When the
+/// page was deleted meanwhile (its file goes with it), the request is about
+/// a page that isn't there: `not_found`, which the scan window drops
+/// without a word.
+fn load_shown(scans: &Scans, page: &Page) -> Result<DynamicImage, Value> {
+    load(page).map_err(|missing| {
+        let session = scans.session.lock().expect("session");
+        match find(&session, page.id) {
+            Ok(_) => missing,
+            Err(gone) => gone,
+        }
+    })
 }
 
 fn data_url(image: &DynamicImage, longest: u32, quality: u8) -> String {
@@ -818,7 +881,9 @@ pub fn scan_start(
             helper.scan(&request, &dir, &mut |file: PageFile| match arrived(
                 &scans, &file, &settings,
             ) {
-                Ok(page) => {
+                // A page of a window that closed meanwhile.
+                Ok(None) => {}
+                Ok(Some(page)) => {
                     left_out += usize::from(page.blank);
                     tell(&app, json!({ "kind": "page", "page": page.json() }));
                 }
@@ -849,8 +914,10 @@ pub fn scan_start(
     Ok(json!({}))
 }
 
-/// A page the helper wrote: judged blank or not, and thumbnailed.
-fn arrived(scans: &Scans, file: &PageFile, settings: &Settings) -> Result<Page, String> {
+/// A page the helper wrote: judged blank or not, and thumbnailed. `None`
+/// for a page of a session that closed while it was scanned: its folder is
+/// about to go, and the next window's pages are its own.
+fn arrived(scans: &Scans, file: &PageFile, settings: &Settings) -> Result<Option<Page>, String> {
     let image = image::open(&file.path).map_err(|_| "A page couldn't be read.".to_string())?;
     let blank = settings.remove_blank_pages && cww_scan::blank::is_blank(&image, file.resolution);
     let mut page = Page {
@@ -865,13 +932,12 @@ fn arrived(scans: &Scans, file: &PageFile, settings: &Settings) -> Result<Page, 
         height: image.height(),
     };
     page.thumb = data_url(&as_sent(&page, &image), THUMB, 70);
-    scans
-        .session
-        .lock()
-        .expect("session")
-        .pages
-        .push(page.clone());
-    Ok(page)
+    let mut session = scans.session.lock().expect("session");
+    if session.dir.as_deref() != file.path.parent() {
+        return Ok(None);
+    }
+    session.pages.push(page.clone());
+    Ok(Some(page))
 }
 
 #[tauri::command]
@@ -898,8 +964,9 @@ fn find(session: &Session, id: u64) -> Result<Page, Value> {
 pub async fn scan_page(webview: Webview, scans: State<'_, Arc<Scans>>, id: u64) -> Answer {
     scan_page_only(&webview)?;
     let page = find(&scans.session.lock().expect("session"), id)?;
+    let scans = scans.inner().clone();
     blocking(move || {
-        let image = load(&page)?;
+        let image = load_shown(&scans, &page)?;
         let turned = Edits {
             turns: page.edits.turns,
             crop: None,
@@ -937,7 +1004,7 @@ pub async fn scan_edit(
     }
     let scans = scans.inner().clone();
     blocking(move || {
-        let image = load(&page)?;
+        let image = load_shown(&scans, &page)?;
         page.thumb = data_url(&as_sent(&page, &image), THUMB, 70);
         let mut session = scans.session.lock().expect("session");
         if let Some(slot) = session.pages.iter_mut().find(|p| p.id == page.id) {
@@ -959,21 +1026,8 @@ pub fn scan_arrange(
     delete: Option<bool>,
 ) -> Answer {
     scan_page_only(&webview)?;
-    let mut session = scans.session.lock().expect("session");
-    let at = session
-        .pages
-        .iter()
-        .position(|p| p.id == id)
-        .ok_or_else(|| refusal("not_found", "That page isn't in the scan any more."))?;
-    let page = session.pages.remove(at);
-    if delete == Some(true) {
-        let _ = std::fs::remove_file(&page.path);
-    } else {
-        let index = index.unwrap_or(at).min(session.pages.len());
-        session.pages.insert(index, page);
-    }
-    session.scan_id = None;
-    Ok(json!({ "pages": session.pages.iter().map(Page::json).collect::<Vec<_>>() }))
+    let pages = scans.arrange(id, index, delete == Some(true))?;
+    Ok(json!({ "pages": pages.iter().map(Page::json).collect::<Vec<_>>() }))
 }
 
 #[tauri::command]
@@ -1359,8 +1413,14 @@ fn build_pdf(
                     })
                     .collect()
             });
-        for (page, result) in chunk.iter().zip(done) {
-            let (image, words) = result?;
+        for (n, (page, result)) in chunk.iter().zip(done).enumerate() {
+            let (image, words) = result.map_err(|e| {
+                if e["code"] == "missing" {
+                    unreadable(Some(first + n))
+                } else {
+                    e
+                }
+            })?;
             builder
                 .page(&image, page.resolution, page.color, &words)
                 .map_err(|e| refusal("failed", format!("Couldn't make the PDF: {e}")))?;
@@ -1511,6 +1571,126 @@ mod tests {
         scans.cancel_attach(second);
         assert!(!scans.is_attaching());
         assert_eq!(second_answer.try_recv(), Ok(None));
+    }
+
+    /// A grey page kept as `name` in `dir`.
+    fn kept_page(dir: &std::path::Path, id: u64, name: &str) -> Page {
+        let path = dir.join(name);
+        image::GrayImage::from_pixel(80, 100, image::Luma([200]))
+            .save_with_format(&path, image::ImageFormat::Pnm)
+            .unwrap();
+        Page {
+            id,
+            path,
+            resolution: 100,
+            color: ColorMode::Grayscale,
+            blank: false,
+            edits: Edits::default(),
+            thumb: String::new(),
+            width: 80,
+            height: 100,
+        }
+    }
+
+    fn scans_with(dir: &std::path::Path, pages: Vec<Page>) -> Arc<Scans> {
+        let scans = Arc::new(Scans::default());
+        {
+            let mut session = scans.session.lock().unwrap();
+            session.dir = Some(dir.to_path_buf());
+            session.pages = pages;
+        }
+        scans
+    }
+
+    #[test]
+    fn deleting_a_page_leaves_the_others_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = kept_page(dir.path(), 1, "page-0001.pnm");
+        let second = kept_page(dir.path(), 2, "page-0002.pnm");
+        // A page that holds the same file as another, as two scans into one
+        // session made before the helper numbered on.
+        let shared = Page {
+            id: 3,
+            ..first.clone()
+        };
+        let scans = scans_with(dir.path(), vec![first.clone(), second.clone(), shared]);
+        let left = scans.arrange(3, None, true).unwrap();
+        assert_eq!(left.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            load_shown(&scans, &first).is_ok(),
+            "the other page's file stays"
+        );
+        scans.arrange(2, None, true).unwrap();
+        assert!(!second.path.exists(), "a page's own file goes with it");
+        assert!(load_shown(&scans, &first).is_ok());
+        // A second click on Delete: the page isn't there, which the window
+        // drops without a word.
+        assert_eq!(
+            scans.arrange(2, None, true).unwrap_err()["code"],
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn a_request_about_a_page_deleted_meanwhile_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = kept_page(dir.path(), 1, "page-0001.pnm");
+        let scans = scans_with(dir.path(), vec![page.clone()]);
+        // scan_edit found the page, then the page was deleted before its
+        // picture was read.
+        scans.arrange(1, None, true).unwrap();
+        assert_eq!(load_shown(&scans, &page).unwrap_err()["code"], "not_found");
+        // A page still in the scan whose file is gone says what happened and
+        // what to do.
+        let other = kept_page(dir.path(), 2, "page-0002.pnm");
+        scans.session.lock().unwrap().pages.push(other.clone());
+        std::fs::remove_file(&other.path).unwrap();
+        let missing = load_shown(&scans, &other).unwrap_err();
+        assert_eq!(missing["code"], "missing");
+        let words = missing["message"].as_str().unwrap();
+        assert!(
+            words.contains("no longer on this computer") && words.contains("scan it again"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn closing_the_window_forgets_its_pages_and_deletes_only_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        let page = kept_page(&old, 1, "page-0001.pnm");
+        let scans = scans_with(&old, vec![page]);
+        let finish = scans.close();
+        assert!(scans.session.lock().unwrap().pages.is_empty());
+        // The window opens again, and scans, before the old one's folder is
+        // deleted.
+        let new = root.path().join("new");
+        std::fs::create_dir(&new).unwrap();
+        let kept = kept_page(&new, 2, "page-0001.pnm");
+        {
+            let mut session = scans.session.lock().unwrap();
+            session.dir = Some(new.clone());
+            session.pages.push(kept.clone());
+        }
+        // A page the closed window's scan still brings in isn't the new one's.
+        let late = kept_page(&old, 9, "page-0002.pnm");
+        let file = PageFile {
+            path: late.path,
+            resolution: 100,
+        };
+        assert!(
+            arrived(&scans, &file, &Settings::default())
+                .unwrap()
+                .is_none()
+        );
+        finish();
+        assert!(!old.exists());
+        assert!(
+            load_shown(&scans, &kept).is_ok(),
+            "the new window's pages stay"
+        );
+        assert_eq!(scans.session.lock().unwrap().pages.len(), 1);
     }
 
     #[test]
