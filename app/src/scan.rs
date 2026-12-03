@@ -916,7 +916,10 @@ pub fn scan_start(
 /// about to go, and the next window's pages are its own.
 fn arrived(scans: &Scans, file: &PageFile, settings: &Settings) -> Result<Option<Page>, String> {
     let image = image::open(&file.path).map_err(|_| "A page couldn't be read.".to_string())?;
-    let blank = settings.remove_blank_pages && cww_scan::blank::is_blank(&image, file.resolution);
+    let judged = settings
+        .remove_blank_pages
+        .then(|| cww_scan::blank::judge(&image, file.resolution));
+    let blank = judged.is_some_and(|j| j.blank());
     let mut page = Page {
         id: scans.next_id.fetch_add(1, Ordering::SeqCst),
         path: file.path.clone(),
@@ -932,6 +935,19 @@ fn arrived(scans: &Scans, file: &PageFile, settings: &Settings) -> Result<Option
     let mut session = scans.session.lock().expect("session");
     if session.dir.as_deref() != file.path.parent() {
         return Ok(None);
+    }
+    // Numbers only, so a page judged wrong can be understood from the log
+    // without its picture.
+    if let Some(j) = judged {
+        log::info!(
+            "scan page {}: {}x{} at {} dpi, {} ({:?})",
+            page.id,
+            page.width,
+            page.height,
+            page.resolution,
+            if blank { "blank" } else { "kept" },
+            j
+        );
     }
     session.pages.push(page.clone());
     Ok(Some(page))

@@ -9,14 +9,10 @@ fn main() -> anyhow::Result<()> {
     let dpi: u32 = dpi.parse()?;
     for path in pages {
         let image = image::open(path)?;
-        let cells = cww_scan::blank::inked_cells(&image, dpi);
+        let j = cww_scan::blank::judge(&image, dpi);
         println!(
-            "{path}: {cells} inked cells, {}",
-            if cww_scan::blank::is_blank(&image, dpi) {
-                "blank"
-            } else {
-                "kept"
-            }
+            "{path}: {}, {j:?}",
+            if j.blank() { "blank" } else { "kept" }
         );
     }
     Ok(())
