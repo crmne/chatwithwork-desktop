@@ -1441,16 +1441,14 @@ impl Demo {
                         let Some(steer) = request["steer"].as_bool() else {
                             return json!({ "ok": false, "code": "chat_busy", "error": "An answer is being written in this chat." });
                         };
-                        // The server checks files before they go, so they
-                        // wait for the answer to finish.
-                        if !attachments.is_empty() {
-                            return json!({ "ok": false, "code": "attachment_refused",
-                                           "error": "Files can go once this answer finishes, so they can be checked first. Send them then." });
-                        }
-                        let queued = json!({
+                        // Files go with the message, as the server queues them.
+                        let mut queued = json!({
                             "id": id, "content": text, "steer": steer, "queued_at": ago(0),
                             "unqueue_path": format!("/desktop/chats/{number}/queued_messages/{id}"),
                         });
+                        if !attachments.is_empty() {
+                            queued["attachments"] = json!(attachments.len());
+                        }
                         chat.queued.push(queued.clone());
                         let summary = chat.summary.clone();
                         drop(state);

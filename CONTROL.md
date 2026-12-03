@@ -552,7 +552,7 @@ One chat: `chat`, `locked_reason`, `entries`, `approvals`, `questions` and, from
 
 Asks in chat 42, or in a new chat without `chat` (`project` puts a new chat in a project). `model` picks the model by its ID from `models` (an existing chat switches to it), and `attachments` lists files from `chat_upload` by `signed_id`; with files, `text` may be empty. Answers `{"chat": {...}}`. The optional boolean `web_search` turns web search on or off for the next question and keeps that choice on the chat; omit it to keep the existing choice. Follow the chat to see the answer. A model that can't be used fails with `model_unavailable`, and a file the server won't take with `attachment_refused`.
 
-While chat 42's answer runs, the message waits in its queue and the answer also carries `queued` (the entry, as in `chat`'s `queued`). The optional boolean `steer` (true unless given) says whether it steers that answer or waits for it to end; `model` and `web_search` are ignored then, and files may be refused with `attachment_refused` until the answer finishes. A server from before the queue fails with `chat_busy`.
+While chat 42's answer runs, the message waits in its queue and the answer also carries `queued` (the entry, as in `chat`'s `queued`). The optional boolean `steer` (true unless given) says whether it steers that answer or waits for it to end; `model` and `web_search` are ignored then. Files go with the message: a server that scans files checks them while it waits, and the answer takes it in once they've passed (servers before December 3, 2026 refused them with `attachment_refused` until the answer finished). A server from before the queue fails with `chat_busy`.
 
 ```json
 {"cmd": "models"}
