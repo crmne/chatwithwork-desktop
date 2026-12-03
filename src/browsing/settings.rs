@@ -104,6 +104,7 @@ pub fn status(browser: &BrowserConfig, extension: Option<Extension>) -> Value {
         "enabled": browser.enabled,
         "changes": browser.changes,
         "ask_before_actions": browser.ask_before_actions,
+        "scripts": browser.scripts,
         "stopped": browser.stopped,
         "sites": browser.sites,
         "all_sites": browser.all_sites,

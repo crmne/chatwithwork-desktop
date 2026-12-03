@@ -124,7 +124,7 @@ async fn each_tool_reaches_its_method_and_a_fresh_look_comes_back_as_a_picture()
         .await
         .unwrap();
     assert_eq!(shot.value["capture"], "c1");
-    assert!(shot.image.is_some());
+    assert!(!shot.images.is_empty());
     let clicked = tools
         .call(
             "browser_click_at",
@@ -139,7 +139,7 @@ async fn each_tool_reaches_its_method_and_a_fresh_look_comes_back_as_a_picture()
         clicked.value["look"].get("image").is_none(),
         "the picture is the result's image, not text"
     );
-    assert_eq!(clicked.image.as_ref().unwrap().data, PICTURE);
+    assert_eq!(clicked.images[0].data, PICTURE);
     tools
         .call(
             "browser_hover",

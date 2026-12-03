@@ -70,6 +70,9 @@ pub struct Extension {
     /// The extension refuses an automatic click that pays right before the
     /// press (`unless_pays`).
     pub purchases: bool,
+    /// The extension relays a `browser_script`'s CDP through its filter
+    /// (`script_begin`, `script_command`, ...).
+    pub scripts: bool,
     /// Its "Allow access to file URLs" switch, which uploads need.
     pub file_access: bool,
     pub browser: String,
@@ -100,6 +103,8 @@ pub struct Bridge {
     changed: Box<dyn Fn() + Send + Sync>,
     engine_events: broadcast::Sender<EngineEvent>,
     revision: watch::Sender<u64>,
+    /// What each chat's browser scripts keep between runs.
+    scripts: super::script::States,
 }
 
 #[derive(Clone, Debug)]
@@ -159,8 +164,11 @@ impl Bridge {
             origins: Mutex::new(origins),
             lent: Mutex::default(),
             changed: Box::new(changed),
-            engine_events: broadcast::channel(128).0,
+            // A script's page can send hundreds of events at once (a load's
+            // requests); a relay that falls behind them fails its run.
+            engine_events: broadcast::channel(4096).0,
             revision: watch::Sender::new(0),
+            scripts: super::script::States::default(),
         }
     }
 
@@ -186,6 +194,10 @@ impl Bridge {
         if origins_changed || lent_changed || policy_changed {
             self.invalidate_engine();
         }
+    }
+
+    pub(crate) fn script_states(&self) -> &super::script::States {
+        &self.scripts
     }
 
     pub fn lent_to(&self, bot: &str) -> bool {
@@ -238,8 +250,44 @@ impl Bridge {
         self.call_to(Some(session), method, params).await
     }
 
+    /// Send `method` to the extension of `session` now, in the order of
+    /// these calls, and wait for its answer only when the returned future
+    /// is polled: a script's commands reach the extension in the order the
+    /// script sent them, while several are in flight.
+    pub(crate) fn request_in_session(
+        &self,
+        session: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<impl std::future::Future<Output = Reply> + Send + 'static, ToolError> {
+        let (pending, receiver) = self.enqueue(Some(session), method, params)?;
+        Ok(async move {
+            let _pending = pending;
+            receiver.await.unwrap_or_else(|_| Err(gone()))
+        })
+    }
+
     async fn call_to(&self, expected: Option<u64>, method: &str, params: Value) -> Reply {
-        let (_pending, receiver) = {
+        let (_pending, receiver) = self.enqueue(expected, method, params)?;
+        match tokio::time::timeout(CALL_TIMEOUT, receiver).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(gone()),
+            Err(_) => Err(ToolError::new(
+                ErrorCode::PageError,
+                "the browser didn't answer in time; the page may still be loading",
+            )),
+        }
+    }
+
+    fn enqueue(
+        &self,
+        expected: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> Result<(PendingRequest, oneshot::Receiver<Reply>), ToolError> {
+        // Cleanup is safe even after Stop. It cannot reattach or dispatch.
+        let cleanup = matches!(method, "engine_cancel" | "script_cancel");
+        {
             let session = self.session.lock().unwrap();
             let Some(session) = session.as_ref() else {
                 return Err(ToolError::new(
@@ -251,7 +299,7 @@ impl Bridge {
             if expected.is_some_and(|id| id != session.id) {
                 return Err(gone());
             }
-            if method != "engine_cancel"
+            if !cleanup
                 && !self
                     .origins
                     .lock()
@@ -260,11 +308,10 @@ impl Bridge {
             {
                 return Err(gone());
             }
-            // Cleanup is safe even after Stop. It cannot reattach or dispatch.
-            if method != "engine_cancel" && session.extension.stopped {
+            if !cleanup && session.extension.stopped {
                 return Err(stopped());
             }
-            if method != "engine_cancel"
+            if !cleanup
                 && self.policy.borrow().needs_site_policy_v2()
                 && session.extension.site_policy_version < 2
             {
@@ -281,21 +328,13 @@ impl Bridge {
                 session.pending.lock().unwrap().remove(&id);
                 return Err(gone());
             }
-            (
+            Ok((
                 PendingRequest {
                     id,
                     pending: Arc::clone(&session.pending),
                 },
                 receiver,
-            )
-        };
-        match tokio::time::timeout(CALL_TIMEOUT, receiver).await {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => Err(gone()),
-            Err(_) => Err(ToolError::new(
-                ErrorCode::PageError,
-                "the browser didn't answer in time; the page may still be loading",
-            )),
+            ))
         }
     }
 
@@ -477,6 +516,8 @@ impl Bridge {
                     message.get("pointer").and_then(Value::as_u64) >= Some(1);
                 session.extension.purchases =
                     message.get("purchases").and_then(Value::as_u64) >= Some(1);
+                session.extension.scripts =
+                    message.get("scripts").and_then(Value::as_u64) >= Some(1);
                 session.extension.file_access =
                     message.get("file_access") == Some(&Value::Bool(true));
                 session.extension.browser = browser_name(&text("browser"));

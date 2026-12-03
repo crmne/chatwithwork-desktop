@@ -48,6 +48,10 @@ pub struct Installation {
     pub root: PathBuf,
     pub executable: PathBuf,
     entry: PathBuf,
+    /// `browser_script`'s runner, when the engine ships one; the folder
+    /// Node may read is its parent, the engine's root, named as Node takes
+    /// it (no Windows `\\?\` prefix).
+    script: Option<PathBuf>,
     // 0 unstarted, 1 warming, 2 ready, 3 unavailable until daemon restart.
     readiness: AtomicU8,
 }
@@ -58,13 +62,13 @@ pub(crate) struct Route {
     deadline: tokio::time::Instant,
 }
 
-struct ReadyChild {
-    _child: ChildGuard,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+pub(crate) struct ReadyChild {
+    pub(crate) _child: ChildGuard,
+    pub(crate) input: ChildStdin,
+    pub(crate) output: BufReader<ChildStdout>,
 }
 
-struct ChildGuard {
+pub(crate) struct ChildGuard {
     child: Child,
     stderr: tokio::task::JoinHandle<()>,
 }
@@ -361,6 +365,14 @@ impl Installation {
             !entry.to_string_lossy().starts_with(r"\\?\"),
             "runtime on a network share"
         );
+        // Scripts only where the engine ships their runner: an engine without
+        // it still clicks, types and chooses, and just offers no scripts.
+        let script = if manifest.files.contains_key("script.mjs") {
+            let script = crate::roots::canonical(&root.join("script.mjs"))?;
+            (!script.to_string_lossy().starts_with(r"\\?\")).then_some(script)
+        } else {
+            None
+        };
         for required in [
             executable.file_name().unwrap().to_str().unwrap(),
             "entry.mjs",
@@ -414,6 +426,7 @@ impl Installation {
             root,
             executable,
             entry,
+            script,
             readiness: AtomicU8::new(0),
         })
     }
@@ -454,36 +467,70 @@ impl Installation {
             .args(["--no-addons", "--no-global-search-paths"])
             .arg(&self.entry)
             .stdin(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| {
-            tracing::debug!(kind = ?error.kind(), code = error.raw_os_error(), "browser engine process could not start");
-            self.unavailable()
-        })?;
-        let input = child.stdin.take().ok_or_else(|| self.unavailable())?;
-        let mut output = BufReader::new(child.stdout.take().ok_or_else(|| self.unavailable())?);
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| self.unavailable())?
-            .take(64 * 1024);
-        let stderr = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        });
-        let mut child = ChildGuard { child, stderr };
-        let mut ready = Vec::new();
-        read_frame(&mut output, &mut ready).await.map_err(|_| {
-            tracing::debug!(status = ?child.child.try_wait().ok().flatten(), "browser engine ended before ready");
-            self.unavailable()
-        })?;
-        let handshake: Value = serde_json::from_slice(&ready).map_err(|_| self.unavailable())?;
-        if handshake != json!({"type":"ready","protocol":1}) {
-            return Err(self.unavailable());
-        }
-        Ok(ReadyChild {
-            _child: child,
-            input,
-            output,
-        })
+        spawn_ready(command, &json!({"type":"ready","protocol":1}))
+            .await
+            .map_err(|()| self.unavailable())
     }
+
+    /// Whether this engine ships `browser_script`'s runner, and didn't fail
+    /// to start under this computer's confinement.
+    pub(crate) fn runs_scripts(&self) -> bool {
+        self.script.is_some() && self.readiness.load(Ordering::Acquire) != 3
+    }
+
+    /// `browser_script`'s runner, under Node's permission model: it may read
+    /// only the engine's own files, and reach no network, process, worker,
+    /// addon or file to write. Its only way out is its pipes.
+    pub(crate) async fn start_script(&self) -> Result<ReadyChild, ToolError> {
+        let script = self.script.as_ref().ok_or_else(startup_failed)?;
+        let root = script.parent().ok_or_else(startup_failed)?;
+        let mut command = self.command();
+        let mut read = std::ffi::OsString::from("--allow-fs-read=");
+        read.push(root);
+        command
+            .arg("--permission")
+            .arg(read)
+            .args([
+                "--no-addons",
+                "--no-global-search-paths",
+                "--max-old-space-size=512",
+            ])
+            .arg(script)
+            .stdin(Stdio::piped());
+        spawn_ready(
+            command,
+            &json!({"type":"ready","protocol":1,"runner":"script"}),
+        )
+        .await
+        .map_err(|()| startup_failed())
+    }
+}
+
+/// Start `command` and wait for its first frame, which must be `ready`.
+async fn spawn_ready(mut command: Command, ready: &Value) -> Result<ReadyChild, ()> {
+    let mut child = command.spawn().map_err(|error| {
+        tracing::debug!(kind = ?error.kind(), code = error.raw_os_error(), "browser engine process could not start");
+    })?;
+    let input = child.stdin.take().ok_or(())?;
+    let mut output = BufReader::new(child.stdout.take().ok_or(())?);
+    let mut stderr = child.stderr.take().ok_or(())?.take(64 * 1024);
+    let stderr = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+    let mut child = ChildGuard { child, stderr };
+    let mut frame = Vec::new();
+    read_frame(&mut output, &mut frame, MAX_FRAME).await.map_err(|_| {
+        tracing::debug!(status = ?child.child.try_wait().ok().flatten(), "browser engine ended before ready");
+    })?;
+    let handshake: Value = serde_json::from_slice(&frame).map_err(drop)?;
+    if &handshake != ready {
+        return Err(());
+    }
+    Ok(ReadyChild {
+        _child: child,
+        input,
+        output,
+    })
 }
 
 fn target_matches(target: &str) -> bool {
@@ -543,18 +590,20 @@ fn failed() -> ToolError {
     )
 }
 
-fn startup_failed() -> ToolError {
+pub(crate) fn startup_failed() -> ToolError {
     ToolError::new(
         ErrorCode::BrowserUnavailable,
         "The browser engine could not start. No browser action was sent.",
     )
 }
 
-struct Lease {
-    bridge: Arc<Bridge>,
-    session: u64,
-    lease: String,
-    finished: bool,
+pub(crate) struct Lease {
+    pub(crate) bridge: Arc<Bridge>,
+    pub(crate) session: u64,
+    pub(crate) lease: String,
+    /// What ends it: `engine_cancel`, or `script_cancel` for a script.
+    pub(crate) cancel: &'static str,
+    pub(crate) finished: bool,
 }
 
 impl Drop for Lease {
@@ -568,10 +617,11 @@ impl Drop for Lease {
         let bridge = Arc::clone(&self.bridge);
         let session = self.session;
         let lease = self.lease.clone();
+        let cancel = self.cancel;
         runtime.spawn(async move {
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
-                bridge.call_in_session(session, "engine_cancel", json!({"lease":lease})),
+                bridge.call_in_session(session, cancel, json!({"lease":lease})),
             )
             .await;
         });
@@ -639,6 +689,7 @@ pub(crate) async fn execute(
         bridge: Arc::clone(bridge),
         session: session.id,
         lease: lease.clone(),
+        cancel: "engine_cancel",
         finished: false,
     };
     let result = tokio::time::timeout_at(deadline, async {
@@ -653,7 +704,7 @@ pub(crate) async fn execute(
         let mut total = 0;
         let call = json!({"type":"call","operation":begin});
         charge_frame(&mut total, &call)?;
-        write_frame(&mut input, &call).await?;
+        write_frame(&mut input, &call, MAX_FRAME).await?;
         let mut ids = BTreeSet::new();
         let mut replies: FuturesUnordered<futures_util::future::BoxFuture<'_, (u64, Result<Value, ToolError>)>> = FuturesUnordered::new();
         let mut frame = Vec::new();
@@ -662,7 +713,7 @@ pub(crate) async fn execute(
                 biased;
                 _ = session.revision.changed() => {
                     tracing::debug!("browser engine operation revoked");
-                    let _ = write_frame(&mut input, &json!({"type":"cancel"})).await;
+                    let _ = write_frame(&mut input, &json!({"type":"cancel"}), MAX_FRAME).await;
                     return Err(failed());
                 }
                 event = session.events.recv() => {
@@ -670,7 +721,7 @@ pub(crate) async fn execute(
                     if event.session == session.id && event.lease == lease {
                         let frame = json!({"type":"event","message":event.message});
                         charge_frame(&mut total, &frame)?;
-                        write_frame(&mut input, &frame).await?;
+                        write_frame(&mut input, &frame, MAX_FRAME).await?;
                     }
                 }
                 Some((id, reply)) = replies.next(), if !replies.is_empty() => {
@@ -687,9 +738,9 @@ pub(crate) async fn execute(
                         }
                     }
                     charge_frame(&mut total, &response)?;
-                    write_frame(&mut input, &response).await?;
+                    write_frame(&mut input, &response, MAX_FRAME).await?;
                 }
-                line = read_frame(&mut output, &mut frame) => {
+                line = read_frame(&mut output, &mut frame, MAX_FRAME) => {
                     line?;
                     total = total.saturating_add(frame.len());
                     if total > MAX_TOTAL { return Err(failed()); }
@@ -875,9 +926,10 @@ fn charge_frame(total: &mut usize, value: &Value) -> Result<(), ToolError> {
 async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
+    max: usize,
 ) -> Result<(), ToolError> {
     let mut bytes = serde_json::to_vec(value).map_err(|_| failed())?;
-    if bytes.len() > MAX_FRAME {
+    if bytes.len() > max {
         return Err(failed());
     }
     bytes.push(b'\n');
@@ -885,9 +937,10 @@ async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.map_err(|_| failed())
 }
 
-async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     frame: &mut Vec<u8>,
+    max: usize,
 ) -> Result<(), ToolError> {
     loop {
         let bytes = reader.fill_buf().await.map_err(|_| failed())?;
@@ -899,7 +952,7 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
             .position(|b| *b == b'\n')
             .map(|n| n + 1)
             .unwrap_or(bytes.len());
-        if frame.len().saturating_add(count) > MAX_FRAME {
+        if frame.len().saturating_add(count) > max {
             return Err(failed());
         }
         let ended = bytes[count - 1] == b'\n';

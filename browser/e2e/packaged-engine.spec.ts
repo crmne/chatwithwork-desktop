@@ -2,7 +2,7 @@
 // unchanged registry engine, real native messaging host and extension.
 import { expect, test, type BrowserContext } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { cwwBinary, inWorker, launchBrowser, repo, serve } from "./harness.js";
@@ -114,6 +114,56 @@ test("packaged click, type and select use the confined full engine without focus
     const refused = await browserCall("browser_type", { tab, ref: ref("Password"), text: "blocked" }, true);
     expect(refused.structuredContent.error.code).toBe("sensitive_field");
   } finally { fixture.server.close(); }
+});
+
+test("an approved browser_script runs real Playwright through the confined daemon and keeps the chat's state", async () => {
+  const fixture = await serve({ "/": `<!doctype html><title>Script fixture</title>
+    <label>Name <input id="name"></label>
+    <button type="button" onclick="document.querySelector('#out').textContent = 'Hello ' + document.querySelector('#name').value">Greet</button>
+    <p id="out">Nobody</p>` });
+  const listed = () => JSON.parse(cww("browser", "tools")).tools.find((t: any) => t.name === "browser_script");
+  try {
+    cww("browser", "allow", fixture.origin);
+    expect(listed(), "off by default").toBeUndefined();
+    cww("browser", "allow-scripts");
+    await expect.poll(() => listed()?.annotations?.destructiveHint, { timeout: 10_000 }).toBe(true);
+    expect(JSON.parse(cww("browser", "status", "--json")).scripts).toBe(true);
+    const opened = await browserCall("browser_open", { url: fixture.origin }, true);
+    expect(opened.exitCode).toBe(0);
+    const tab = opened.structuredContent.tab;
+    const script = `await page.getByLabel('Name').fill('Ada');
+      await page.getByRole('button', { name: 'Greet' }).click();
+      state.runs = (state.runs ?? 0) + 1;
+      await screenshot();
+      console.log('greeted');
+      return { text: await page.locator('#out').textContent(), runs: state.runs };`;
+    const args = { tab, purpose: "Greet Ada on the fixture page.", steps: ["Type Ada as the name", "Press Greet"], script, timeout_s: 30 };
+
+    const unapproved = await browserCall("browser_script", args);
+    expect(unapproved.structuredContent.error.code).toBe("needs_approval");
+    const preview = await browserCall("browser_script", { ...args, dry_run: true });
+    expect(preview.structuredContent, diagnostics).toMatchObject({ dry_run: true, tab, url: `${fixture.origin}/` });
+    expect(preview.content.some((item: any) => item.type === "image")).toBe(true);
+
+    const ran = await browserCall("browser_script", args, true);
+    expect(ran.structuredContent.error, diagnostics).toBeUndefined();
+    expect(ran.structuredContent).toMatchObject({
+      dry_run: false, tab, ended: "returned", value: { text: "Hello Ada", runs: 1 }, console: ["greeted"], images: 1,
+    });
+    expect(ran.content.filter((item: any) => item.type === "image")).toHaveLength(1);
+    const again = await browserCall("browser_script", args, true);
+    expect(again.structuredContent.value, diagnostics).toEqual({ text: "Hello Ada", runs: 2 });
+
+    const audit = readFileSync(join(home, "state", "audit.jsonl"), "utf8");
+    const entries = audit.split("\n").filter(Boolean).map(line => JSON.parse(line)).filter(entry => entry.tool === "browser_script");
+    expect(entries.some(entry => /\d+ characters, \d+ lines, returned, \d+ commands/.test(entry.detail ?? ""))).toBe(true);
+    expect(audit).not.toContain("getByLabel");
+    expect(audit).not.toContain("Hello Ada");
+    expect(audit).not.toContain("greeted");
+  } finally {
+    cww("browser", "deny-scripts");
+    fixture.server.close();
+  }
 });
 
 // Staging leaves out of the npm tree what nothing loads (declarations, TypeScript

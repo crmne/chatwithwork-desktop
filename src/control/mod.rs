@@ -426,6 +426,10 @@ pub enum ControlRequest {
     BrowserAskBeforeActions {
         ask: bool,
     },
+    /// Also offer `browser_script`, or stop offering it.
+    BrowserScripts {
+        scripts: bool,
+    },
     BrowserAllSites {
         all_sites: bool,
     },

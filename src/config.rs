@@ -196,6 +196,11 @@ pub struct BrowserConfig {
     pub changes: bool,
     /// Ask before browser actions. Only an explicit local opt-out changes this.
     pub ask_before_actions: bool,
+    /// Also offer `browser_script`: a short program run in the tab group's
+    /// pages, each one approved in Chat with Work. Off unless the person
+    /// turns it on here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scripts: bool,
     /// Stopped from the tray, `cww browser stop` or the extension: the
     /// tools stay listed and every call is refused until resumed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -227,6 +232,7 @@ impl Default for BrowserConfig {
             enabled: false,
             changes: false,
             ask_before_actions: true,
+            scripts: false,
             stopped: false,
             sites: Vec::new(),
             all_sites: false,
