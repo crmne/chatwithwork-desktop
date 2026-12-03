@@ -7,9 +7,10 @@
 //! where that background is light, as on Canon's P-208, they can't see it,
 //! crop to the writing instead, and cut into it. So the app asks for no
 //! such crop, and takes away here only what can't be the paper: lines along
-//! the outside that are one grey exactly (the padding; a sensor never reads
-//! paper that evenly), or nearly all much darker than the paper (a dark
-//! background past its edge). It stops at the first line that's neither,
+//! the outside that are one grey exactly and not the paper's (the padding;
+//! a sensor never reads paper that evenly), or nearly all much darker than
+//! the paper with next to nothing as light as it (a dark background past
+//! its edge; a dark band printed on the sheet has its writing in it). It stops at the first line that's neither,
 //! so the writing and the paper's margins are always kept; a light
 //! background beside the sheet stays, a few millimetres of it.
 
@@ -19,8 +20,13 @@ use image::{DynamicImage, GrayImage};
 const DARKER: i32 = 60;
 /// The share of a line's pixels that must be background.
 const BACKGROUND_SHARE: f64 = 0.97;
-/// A line within this many greys from end to end is padding.
+/// A line within this many greys from end to end is padding ...
 const EVEN: u8 = 2;
+/// ... when its grey is further than this from the paper's.
+const PAPER_SPREAD: i32 = 4;
+/// The share of a dark background's line that may be as light as the
+/// paper: dust on it, never writing.
+const LIGHT_SHARE: f64 = 0.003;
 
 /// The page without the padding and dark background around its paper.
 pub fn trim(image: DynamicImage) -> DynamicImage {
@@ -31,16 +37,25 @@ pub fn trim(image: DynamicImage) -> DynamicImage {
     }
     let paper = paper_grey(&gray);
     let off_paper = |values: &mut dyn Iterator<Item = u8>| -> bool {
-        let (mut n, mut dark, mut min, mut max) = (0usize, 0usize, u8::MAX, u8::MIN);
+        let (mut n, mut dark, mut light, mut min, mut max) = (0usize, 0, 0, u8::MAX, u8::MIN);
         for v in values {
             n += 1;
             min = min.min(v);
             max = max.max(v);
             if i32::from(v) < paper - DARKER {
                 dark += 1;
+            } else if i32::from(v) > paper - DARKER / 2 {
+                light += 1;
             }
         }
-        n > 0 && (max - min <= EVEN || dark as f64 >= n as f64 * BACKGROUND_SHARE)
+        // Padding is one grey that isn't the paper's: a margin of the
+        // paper's own grey, however even, stays.
+        let padding = max - min <= EVEN && (i32::from(min) - paper).abs() > PAPER_SPREAD;
+        // A dark background has next to nothing as light as the paper: a
+        // dark band printed on the sheet, with light writing in it, has more.
+        let background =
+            dark as f64 >= n as f64 * BACKGROUND_SHARE && light as f64 <= n as f64 * LIGHT_SHARE;
+        n > 0 && (padding || background)
     };
     let row = |y: u32, x0: u32, x1: u32| off_paper(&mut (x0..x1).map(|x| gray.get_pixel(x, y)[0]));
     let col = |x: u32, y0: u32, y1: u32| off_paper(&mut (y0..y1).map(|y| gray.get_pixel(x, y)[0]));
@@ -167,6 +182,44 @@ mod tests {
         let img = GrayImage::from_fn(400, 560, |_, _| Luma([noise(&mut seed, 248)]));
         let out = trim(DynamicImage::ImageLuma8(img.clone()));
         assert_eq!(out.to_luma8(), img);
+    }
+
+    #[test]
+    fn margins_of_the_papers_own_grey_stay() {
+        // A page thresholded to black and white: its margins are exactly
+        // white, like padding, but they are the paper.
+        let mut img = GrayImage::from_pixel(400, 560, Luma([255]));
+        for y in 100..460 {
+            for x in 50..350 {
+                if (y / 6) % 2 == 0 && (x / 7) % 3 != 0 {
+                    img.put_pixel(x, y, Luma([0]));
+                }
+            }
+        }
+        let out = trim(DynamicImage::ImageLuma8(img.clone()));
+        assert_eq!((out.width(), out.height()), (400, 560));
+    }
+
+    #[test]
+    fn a_dark_header_with_light_writing_stays() {
+        // A header printed dark to the sheet's top, with white numerals in it.
+        let mut seed = 5;
+        let mut img = GrayImage::from_fn(400, 560, |_, y| {
+            Luma([noise(&mut seed, if y < 40 { 30 } else { 248 })])
+        });
+        for y in 10..30 {
+            for x in (100..140).chain(200..240) {
+                if x % 5 < 2 {
+                    img.put_pixel(x, y, Luma([250]));
+                }
+            }
+        }
+        let out = trim(DynamicImage::ImageLuma8(img.clone()));
+        assert_eq!(
+            out.height(),
+            560 - 10,
+            "only the header's rows above its numerals go"
+        );
     }
 
     #[test]
