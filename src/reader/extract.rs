@@ -443,6 +443,9 @@ fn sheets_text(
         out.push_str(&format!("## {name}\n"));
         let Some(range) = range else {
             out.push_str("(This sheet couldn't be read.)\n\n");
+            if out.len() > max_chars * 4 {
+                break;
+            }
             continue;
         };
         for row in range.rows() {
@@ -727,5 +730,9 @@ mod tests {
             text,
             "## Totals\nInvoice\t42\n\n## Huge\n(This sheet couldn't be read.)"
         );
+        // Unread sheets stop at the same cutoff as read ones.
+        let unread = (0..).map(|n| (format!("Sheet{n}"), None));
+        let text = sheets_text(unread, 100, None).unwrap();
+        assert_eq!(text.chars().count(), 100);
     }
 }
