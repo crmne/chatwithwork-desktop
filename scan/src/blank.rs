@@ -235,20 +235,30 @@ fn drop_broken_lines(ink: &mut [bool], dashes: Vec<Dash>, w: u32, h: u32) -> usi
     // One vote per dash and line, so a long piece alone never outweighs
     // many in a row.
     let mut votes = vec![0u16; STEPS * bins];
+    // Each dash votes for every line it would count as on: within
+    // DASH_OFF_LINE of it, not only the nearest bin, so dashes along a
+    // slant whose distances fall in neighbouring bins still add up.
+    let off = (DASH_OFF_LINE / ROW).ceil() as i64;
+    let mut voted = Vec::new();
     for dash in &dashes {
         // The line's normal is the dash's direction turned a quarter.
         let at = ((dash.shape.angle + FRAC_PI_2).rem_euclid(PI) / step).round() as i64;
-        let mut last = usize::MAX;
+        voted.clear();
         for k in at - around..=at + around {
             let t = k.rem_euclid(STEPS as i64) as usize;
             let theta = t as f64 * step;
             let rho = dash.shape.mx * theta.cos() + dash.shape.my * theta.sin();
-            let r = ((rho + reach) / ROW).round() as usize;
-            let bin = t * bins + r;
-            if r < bins && bin != last {
-                votes[bin] = votes[bin].saturating_add(1);
-                last = bin;
+            let r = ((rho + reach) / ROW).round() as i64;
+            for r in r - off..=r + off {
+                if (0..bins as i64).contains(&r) {
+                    voted.push(t * bins + r as usize);
+                }
             }
+        }
+        voted.sort_unstable();
+        voted.dedup();
+        for &bin in &voted {
+            votes[bin] = votes[bin].saturating_add(1);
         }
     }
     let mut candidates: Vec<(u16, usize)> = votes
@@ -746,6 +756,19 @@ mod tests {
             "{}",
             inked_cells(&page(&marks, 255), 150)
         );
+    }
+
+    #[test]
+    fn dashes_of_a_slanted_streak_are_blank() {
+        // Four pieces rising a pixel each 200: their distances from the line
+        // fall in neighbouring bins at every angle.
+        let marks = [
+            (300, 800, 50, 2),
+            (500, 801, 50, 2),
+            (700, 802, 50, 2),
+            (900, 803, 50, 2),
+        ];
+        assert!(is_blank(&page(&marks, 255), 150));
     }
 
     #[test]
