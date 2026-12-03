@@ -169,6 +169,12 @@ const AMOUNT_NEAR = `function () {
 
 export const PAYS = "this click pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice. Nothing was clicked";
 
+// The submit button an element sits inside, if it isn't that button itself.
+const SUBMITTER = `function () {
+  const button = this.parentElement && this.parentElement.closest("button, input[type=submit], input[type=image]");
+  return button && button.form && (button.type === "submit" || button.type === "image") ? button : null;
+}`;
+
 // Whether the element's form asks for card details.
 const PAYMENT_FORM = `function () {
   const form = this.form || this.closest("form");
@@ -180,7 +186,12 @@ export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts
   // The surface the press lands on counts as much as the element: a radio
   // inside a submit button sends the button's form.
   const surfacePays = surface && surfaceId !== undefined && submitReason(surface) ? await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM).catch(() => false) : false;
-  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts)) && !surfacePays) return {};
+  // A press on something inside a submit button (a span with its own click
+  // handler) still sends the button's form.
+  const submitterId = await relatedNode(tabId, t.backendNodeId, SUBMITTER).catch(() => undefined);
+  const submitter = submitterId !== undefined && submitterId !== surfaceId ? await surfaceFacts(tabId, submitterId).catch(() => null) : null;
+  const submitterPays = !!submitter && (!!purchaseReason(submitter) || (!!submitReason(submitter) && await callOn<boolean>(tabId, submitterId!, PAYMENT_FORM).catch(() => false)));
+  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts)) && !surfacePays && !submitterPays) return {};
   const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
   return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
 }
@@ -559,7 +570,7 @@ const click: Method = async (params, policy) => {
 // guard against a layout change during dispatch, a hover, then a recheck
 // that nothing now covers the point and the control is still ready before
 // the press. Never retried after the press is sent.
-export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, afterHover?: () => Promise<void>): Promise<void> {
+export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>): Promise<void> {
   const key = `__cwwPointer_${crypto.randomUUID()}`;
   const document = await mainDocument(t.tabId);
   const contextId = await isolatedContext(t.tabId);
@@ -578,7 +589,7 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
     const state = await callOn<PointerState>(t.tabId, t.backendNodeId, POINTER_STATE, [], [surface]);
     if (state.reason) throw new ToolError("page_error", state.reason);
     // A hover can rename what's under the pointer ("Continue" to "Pay now").
-    await afterHover?.();
+    await beforePress?.(1);
     for (let count = 1; count <= clicks; count++) {
       if (count > 1) {
         // A double click's first press may have opened another page: the
@@ -588,6 +599,8 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
           throw new ToolError("page_error", "the first click of the double click opened another page, so the second wasn't sent; look again");
         }
         await still(t.tabId, policy);
+        // And so can the first press.
+        await beforePress?.(count);
       }
       await mouse("mousePressed", { buttons: 1, clickCount: count });
       await mouse("mouseReleased", { buttons: 0, clickCount: count });

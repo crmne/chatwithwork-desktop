@@ -81,7 +81,12 @@ const checkout = `<!doctype html><title>Checkout</title>
   <p class="total">Total: €123.45</p>
   <button type="submit">Book now</button>
 </form>
-<p id="done">Not booked</p>`;
+<p id="done">Not booked</p>
+<form id="card" onsubmit="event.preventDefault(); paid.textContent = 'Paid'">
+  <input autocomplete="cc-number" aria-label="Card number">
+  <button type="submit"><span onclick="void 0">Continue</span></button>
+</form>
+<p id="paid">Not paid</p>`;
 
 // A dialog the page opens inside the card it's about: it's drawn over the
 // card's button, but it isn't the card.
@@ -211,6 +216,14 @@ for (const engine of [false, true]) {
     await expect(page.locator("#done")).toHaveText("Booked");
   });
 }
+
+test("a press inside a submit button of a card form counts as paying", async () => {
+  const { tab, page, ref } = await fixture("/checkout");
+  const inner = /(?:generic|clickable)[^\n]*"Continue" \[ref=(e\d+)\]/.exec((await setup.daemon.call("read", { tab })).result.text)?.[1] ?? ref('button "Continue"');
+  const automatic = await setup.daemon.call("click", { tab, ref: inner, unless_pays: true });
+  expect(automatic.error?.code, JSON.stringify(automatic)).toBe("needs_approval");
+  await expect(page.locator("#paid")).toHaveText("Not paid");
+});
 
 test("a list opener that would send its form is refused before it's pressed", async () => {
   const { tab, page, ref } = await fixture("/checkout");
