@@ -264,8 +264,9 @@ behind click, type and select. The daemon verifies a private Node runtime and
 module tree, then uses the full upstream action pipeline through the existing
 extension. No separate runtime installation is required. The fixed tools,
 local permissions, protected fields, own tab group, Stop and approval checks
-remain the same. This does not expose Playwriter's arbitrary-code executor or
-a remote CDP service.
+remain the same. The fixed operations take no code; scripts (below) are a tool
+of their own with their own relay and approval, and neither is a remote CDP
+service.
 
 Route selection happens before an operation. Older extension capabilities and
 platforms without a supported bundled runtime retain the released implementation
@@ -339,6 +340,17 @@ extension itself recorded and checked (`engine_cancel`'s `outcome`, extension
 Every answer asks the assistant to read the page before deciding what to do
 next, never to repeat a possibly completed action blindly.
 
+## Scripts
+
+Where the organization and the person allowed them, `browser_script` runs a
+short Playwright script the model writes against the tab group: Playwriter's
+`execute`, kept inside the group, the allowed sites, protected fields and
+approvals. Each script asks with its steps and the whole script on its card,
+except under the driver's Allow everything; a press that pays always stops it
+and asks on its own card. The relay's filter, what a script can and can't
+reach, what was ported from Playwriter and what was left out are in
+[browser-scripts.md](browser-scripts.md).
+
 ## Why its own extension
 
 Ours, open source in this repository, is intended for the Chrome Web Store as
@@ -347,10 +359,13 @@ reference for driving tabs through `chrome.debugger`, and its Playwright
 engine supplies both the legacy adapted click algorithms and the bundled full action pipeline. Those portions retain their
 Microsoft/Puppeteer Apache-2.0 attribution; both extension ZIPs include the
 license and [third-party notices](../browser/static/THIRD-PARTY-NOTICES.txt).
-Playwriter itself is MIT licensed. We reuse the click mechanics, and its way
+Playwriter itself is MIT licensed. We reuse the click mechanics, its way
 of getting past other extensions' frames (`cdp.ts`, from its
-`extension/src/background.ts` and `session-reattach.ts`), without its
-general DevTools relay: Chat with Work exposes fixed operations, runs no code
-it is sent, and enforces its own tab, site, field and approval rules.
+`extension/src/background.ts` and `session-reattach.ts`), and for scripts its
+executor's shape, its relay's target emulation, its helpers and its guide for
+models ([browser-scripts.md](browser-scripts.md#what-came-from-playwriter)),
+without its general DevTools relay: the fixed operations run no code they are
+sent, a script's CDP passes a filter written for scripts, and the extension
+enforces its own tab, site, field, payment and approval rules for both.
 
 It lives in this repository rather than one of its own because the extension, the native messaging host and the daemon's tools are one protocol that changes in one pull request, the end-to-end tests need the `cww` binary, and the security model is one document. It has its own build (TypeScript, no runtime dependencies) and its own Web Store release tags (`browser-v*`).
