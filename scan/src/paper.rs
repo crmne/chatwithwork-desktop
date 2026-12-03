@@ -53,7 +53,18 @@ pub fn trim(image: DynamicImage) -> DynamicImage {
         .iter()
         .filter(|&&y| even(&mut (w / 4..w * 3 / 4).map(|x| gray.get_pixel(x, y)[0])).is_some())
         .count();
-    let noisy = (even_rows as f64) < middle.len() as f64 * NOISY;
+    // A page thresholded to black and white has no noise, however few of
+    // its rows are even (a halftone has none): nearly every pixel there is
+    // black or white.
+    let (mut between, mut all) = (0usize, 0usize);
+    for &y in &middle {
+        for x in w / 4..w * 3 / 4 {
+            all += 1;
+            between += usize::from((3..=252).contains(&gray.get_pixel(x, y)[0]));
+        }
+    }
+    let thresholded = (between as f64) < all as f64 * NOISY;
+    let noisy = !thresholded && (even_rows as f64) < middle.len() as f64 * NOISY;
     let off_paper = |values: &mut dyn Iterator<Item = u8>| -> bool {
         let values: Vec<u8> = values.collect();
         let n = values.len();
@@ -67,8 +78,14 @@ pub fn trim(image: DynamicImage) -> DynamicImage {
         }
         // Padding is one grey; on a page without noise, one that isn't the
         // paper's, so a margin of the paper's own grey stays.
-        let padding = even(&mut values.iter().copied())
-            .is_some_and(|grey| noisy || (i32::from(grey) - paper).abs() > PAPER_SPREAD);
+        // A dark one, like a dark background, has next to nothing as light
+        // as the paper in it: a dark band printed on the sheet has its
+        // writing.
+        let padding = even(&mut values.iter().copied()).is_some_and(|grey| {
+            let grey = i32::from(grey);
+            (noisy || (grey - paper).abs() > PAPER_SPREAD)
+                && (grey >= paper - DARKER / 2 || light as f64 <= n as f64 * LIGHT_SHARE)
+        });
         // A dark background has next to nothing as light as the paper: a
         // dark band printed on the sheet, with light writing in it, has more.
         let background =
@@ -236,6 +253,35 @@ mod tests {
             "trimmed to {} rows; the paper ends at {end}",
             out.height()
         );
+    }
+
+    #[test]
+    fn a_halftone_on_a_black_and_white_page_keeps_its_margins() {
+        // Thresholded: white margins exactly, and a halftone with no even
+        // row in the middle of the page.
+        let img = GrayImage::from_fn(400, 560, |x, y| {
+            let inside = (50..350).contains(&x) && (100..460).contains(&y);
+            Luma([if inside && (x + y) % 4 == 0 { 0 } else { 255 }])
+        });
+        let out = trim(DynamicImage::ImageLuma8(img));
+        assert_eq!((out.width(), out.height()), (400, 560));
+    }
+
+    #[test]
+    fn a_dark_header_with_thin_light_writing_stays() {
+        // An even dark header, one grey, with a glyph 4 pixels wide in it:
+        // 1% of each of its rows.
+        let mut seed = 9;
+        let mut img = GrayImage::from_fn(400, 560, |_, y| {
+            Luma([if y < 40 { 30 } else { noise(&mut seed, 248) }])
+        });
+        for y in 10..30 {
+            for x in 200..204 {
+                img.put_pixel(x, y, Luma([250]));
+            }
+        }
+        let out = trim(DynamicImage::ImageLuma8(img));
+        assert_eq!(out.height(), 560 - 10, "only the rows above the glyph go");
     }
 
     #[test]

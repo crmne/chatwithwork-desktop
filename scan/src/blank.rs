@@ -116,11 +116,12 @@ pub fn judge(image: &DynamicImage, resolution: u32) -> Judgement {
     let mut ink = vec![false; (bw * bh) as usize];
     for y in y0..y1 {
         for x in x0..x1 {
+            let is_dark = dark(x, y);
+            judgement.dark_pixels += usize::from(is_dark);
             ink[((y - y0) * bw + (x - x0)) as usize] =
-                !rows[y as usize] && !cols[x as usize] && dark(x, y);
+                !rows[y as usize] && !cols[x as usize] && is_dark;
         }
     }
-    judgement.dark_pixels = ink.iter().filter(|&&i| i).count();
     drop_lines_and_specks(&mut ink, bw, bh, &mut judgement);
     let mut inked = 0;
     let mut y = 0;
@@ -252,7 +253,7 @@ fn drop_broken_lines(ink: &mut [bool], dashes: Vec<Dash>, w: u32, h: u32) -> usi
         else {
             break;
         };
-        if weight < LINE_LENGTH {
+        if weight <= 0.0 {
             break;
         }
         let (t, r) = (best / bins, best % bins);
@@ -707,6 +708,18 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn three_short_dashes_of_a_streak_are_blank() {
+        // A streak faded to three 2 mm pieces in a row over 70 mm.
+        assert!(is_blank(
+            &page(
+                &[(300, 800, 10, 2), (500, 800, 10, 2), (700, 800, 10, 2)],
+                255
+            ),
+            150
+        ));
     }
 
     #[test]
