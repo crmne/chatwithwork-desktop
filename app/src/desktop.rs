@@ -814,7 +814,7 @@ pub fn run(
             // Pages a scan left behind when the app last stopped are deleted,
             // here, where only the instance that keeps running gets: a second
             // launch hands its arguments over without touching them.
-            startup_scans.close(&desktop.paths);
+            startup_scans.clear_left_behind(&desktop.paths);
             // An update an earlier run downloaded installs now, before any
             // window opens (update.rs, fastframe-update's policy), and the
             // new version starts in its place. Only this instance gets here,

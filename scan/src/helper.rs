@@ -47,6 +47,44 @@ fn error_line(e: &ScanError) -> Value {
     json!({ "error": { "code": e.code, "message": e.message } })
 }
 
+/// Writes a page into `dir` as `page-NNNN.pnm`, numbered on from the
+/// highest page already there: a scan added to a session's pages ("Scan More
+/// Pages") never writes over one, and a deleted page's name isn't taken
+/// again, so two pages never share a file and deleting one never takes
+/// another's image.
+fn keep_page(dir: &Path, image: &image::DynamicImage) -> std::io::Result<PathBuf> {
+    let highest = std::fs::read_dir(dir)?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name();
+            name.to_str()?
+                .strip_prefix("page-")?
+                .strip_suffix(".pnm")?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    for n in highest + 1.. {
+        let path = dir.join(format!("page-{n:04}.pnm"));
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let mut out = BufWriter::new(file);
+        image
+            .write_to(&mut out, image::ImageFormat::Pnm)
+            .map_err(std::io::Error::other)?;
+        out.flush()?;
+        return Ok(path);
+    }
+    unreachable!("a free name is found")
+}
+
 /// The helper's main loop, in the child process. Returns its exit code.
 pub fn run(backend: impl FnOnce() -> Result<Box<dyn Backend>, ScanError>) -> i32 {
     let out = std::io::stdout();
@@ -106,17 +144,11 @@ pub fn run(backend: impl FnOnce() -> Result<Box<dyn Backend>, ScanError>) -> i32
                 Err(e) => error_line(&e),
             }),
             Op::Scan { request, dir } => {
-                let mut n = 0;
                 let mut alive = true;
                 let result = backend.scan(&request, &cancel, &mut |scanned| {
-                    n += 1;
-                    let path = dir.join(format!("page-{n:04}.pnm"));
-                    scanned
-                        .image
-                        .save_with_format(&path, image::ImageFormat::Pnm)
-                        .map_err(|e| {
-                            ScanError::new("disk", format!("Couldn't keep the page: {e}"))
-                        })?;
+                    let path = keep_page(&dir, &scanned.image).map_err(|e| {
+                        ScanError::new("disk", format!("Couldn't keep the page: {e}"))
+                    })?;
                     alive =
                         say(json!({ "page": PageFile { path, resolution: scanned.resolution } }));
                     if alive {
@@ -302,5 +334,39 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, GrayImage, Luma};
+
+    fn grey(value: u8) -> DynamicImage {
+        DynamicImage::ImageLuma8(GrayImage::from_pixel(4, 4, Luma([value])))
+    }
+
+    #[test]
+    fn a_second_scan_into_a_session_never_writes_over_its_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = keep_page(dir.path(), &grey(10)).unwrap();
+        let second = keep_page(dir.path(), &grey(20)).unwrap();
+        // "Scan More Pages": a new scan, into the same folder.
+        let added = keep_page(dir.path(), &grey(30)).unwrap();
+        assert_eq!(first.file_name().unwrap(), "page-0001.pnm");
+        assert_eq!(second.file_name().unwrap(), "page-0002.pnm");
+        assert_eq!(added.file_name().unwrap(), "page-0003.pnm");
+        assert_eq!(
+            image::open(&first).unwrap().to_luma8().get_pixel(0, 0)[0],
+            10
+        );
+        // A deleted page's name isn't given to a later one.
+        std::fs::remove_file(&second).unwrap();
+        let later = keep_page(dir.path(), &grey(40)).unwrap();
+        assert_eq!(later.file_name().unwrap(), "page-0004.pnm");
+        assert_eq!(
+            image::open(&added).unwrap().to_luma8().get_pixel(0, 0)[0],
+            30
+        );
     }
 }

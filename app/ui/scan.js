@@ -314,12 +314,20 @@ function addingLanguage(busy) {
       h("button", { type: "button", class: "btn", "data-key": "cancel-adding", onclick: () => { state.adding = false; render(); } }, "Cancel")));
 }
 
+// A request about a page deleted meanwhile (a second click on Delete, a
+// turn still on its way) is dropped without a word: the page is gone, as
+// the person asked.
+function failed(page, error) {
+  if (error.code === "not_found") state.pages = state.pages.filter((p) => p.id !== page.id);
+  else state.error = error.message;
+}
+
 async function edit(page, change) {
   try {
     const { page: changed } = await call("scan_edit", { id: page.id, ...change });
     state.pages = state.pages.map((p) => (p.id === changed.id ? changed : p));
   } catch (error) {
-    state.error = error.message;
+    failed(page, error);
   }
   render();
 }
@@ -329,7 +337,7 @@ async function arrange(page, change) {
     const { pages } = await call("scan_arrange", { id: page.id, ...change });
     state.pages = pages;
   } catch (error) {
-    state.error = error.message;
+    failed(page, error);
   }
   render();
 }
@@ -736,7 +744,7 @@ async function openCrop(page) {
   try {
     picture = await call("scan_page", { id: page.id });
   } catch (error) {
-    state.error = error.message;
+    failed(page, error);
     render();
     return;
   }
