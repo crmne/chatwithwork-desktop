@@ -286,6 +286,10 @@ export async function scriptRun(setup: Setup, tab: number, script: string, optio
     eventIndex = setup.daemon.events.length;
   };
   const timer = setInterval(drain, 5);
+  // The lease is finished whatever the runner did, so a failed run never
+  // leaves the next test waiting on a busy extension.
+  let finished: any;
+  try {
   const result: any = await new Promise((done,reject)=>{
     child.stdout.on('data',chunk=>{ buffer+=chunk; let newline; while((newline=buffer.indexOf('\n'))>=0) {
       const message=JSON.parse(buffer.slice(0,newline));buffer=buffer.slice(newline+1);
@@ -301,8 +305,12 @@ export async function scriptRun(setup: Setup, tab: number, script: string, optio
     child.once('error',reject); child.once('exit',code=>{if(code)reject(Error(`runner exited ${code}: ${stderr.slice(-2000)}`))});
     child.stdin.write(JSON.stringify({type:'call',operation:{script,timeout_ms:timeout,state:options.state ?? {}, target_id: run.target_id}})+'\n');
   }).finally(()=>{clearInterval(timer);child.stdin.end();});
-  const finished = await setup.daemon.call('script_finish',{lease:run.lease});
+  finished = await setup.daemon.call('script_finish',{lease:run.lease});
   // As the daemon does: the extension's own verdict wins.
   if (finished.result?.ended?.code === 'needs_approval' && result.result) result.result.ended = 'needs_approval';
   return { ...result, finished: finished.result ?? finished, methods, stderr };
+  } finally {
+    if (!finished) await setup.daemon.call('script_cancel',{lease:run.lease}).catch(()=>{});
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
 }

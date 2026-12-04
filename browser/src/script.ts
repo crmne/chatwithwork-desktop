@@ -49,8 +49,15 @@ interface Run {
   guards: Map<number, string>;
   // The guard's world in each tab, to turn it off at the end.
   worlds: Map<number, Set<number>>;
-  world: string;
+  // The binding the guard reports this run's verdicts through.
   binding: string;
+  // Tabs being adopted, so two notices of one popup share one adoption.
+  adopting: Map<number, Promise<void>>;
+  // Commands not yet answered: finishing waits for them.
+  inflight: Set<Promise<unknown>>;
+  // Set once the run started to finish: its lease stays taken, refusing
+  // commands and new starts, until its cleanup is done.
+  closing?: Promise<{ ended?: object }>;
   autoAttach: boolean;
   // Sessions a script opened itself (context.newCDPSession), each on a tab.
   aliases: Map<string, number>;
@@ -83,6 +90,24 @@ interface Run {
 const MAX_COMMANDS = 50_000;
 const MAX_TIMEOUT_MS = 125_000;
 let running: Run | undefined;
+// A start in progress, before its run exists: cancelled when the daemon
+// goes away or the person stops, so it never takes the tabs afterwards.
+let starting: { cancelled: boolean } | undefined;
+
+// Whether `run` is still the running script: a start or adoption that
+// waited past a cancellation stops before it holds a tab or installs a guard.
+function owned(run: Run): void {
+  if (running !== run || run.closing || run.ended?.code === "browser_stopped") throw new ToolError("browser_stopped", "the script ended");
+}
+
+// A tab the script may still reach right now: in the group and on an
+// allowed site, never only because the run once adopted it.
+async function liveTab(run: Run, tabId: number): Promise<chrome.tabs.Tab> {
+  const tab = run.tabs.has(tabId) ? await chrome.tabs.get(tabId).catch(() => undefined) : undefined;
+  const groups = await ourGroupIds();
+  if (!tab || !groups.has(tab.groupId) || !allowed(run, tab.url ?? "")) refused("that tab isn't one the script can use");
+  return tab;
+}
 let emit: (event: unknown) => void = () => {};
 export function scriptEvents(callback: (event: unknown) => void): void { emit = callback; }
 
@@ -124,13 +149,18 @@ async function targetInfo(tabId: number): Promise<object> {
 // says. Untrusted clicks and submits stay guarded for the document's life,
 // since timers the script left in the page can fire after it ended; the
 // person's own presses are judged only while the script runs.
+// One guard per document, in one world for every run (GUARD_WORLD): a
+// guard left by an earlier run would stop an event before a later run's
+// own could see it, so each run only points the one guard's report at
+// itself (`__cwwScriptReport`), and a verdict goes to the run going on.
+const GUARD_WORLD = "cww-script-guard";
 function guardSource(binding: string, until: number): string {
   return `(() => {
+  globalThis.__cwwScriptReport = { binding: ${JSON.stringify(binding)}, until: ${until}, over: false, stopped: null };
   if (globalThis.__cwwScriptGuardOn) return;
   globalThis.__cwwScriptGuardOn = true;
   const classify = ${CLASSIFY_IN_PAGE};
   const paymentForm = function () { return (${PAYMENT_FORM}).call(this); };
-  const until = ${until};
   const facts = (el) => {
     const attrs = Object.fromEntries(Array.from(el.attributes, (a) => [a.name, a.value]));
     const form = el.form || el.closest("form");
@@ -142,11 +172,12 @@ function guardSource(binding: string, until: number): string {
     event.preventDefault(); event.stopImmediatePropagation();
     const detail = { why, name: String(el && (el.getAttribute("aria-label") || el.textContent) || "").replace(/\\s+/g, " ").trim().slice(0, 80) };
     if (!running()) return;
-    globalThis.__cwwScriptStopped = detail;
-    try { globalThis[${JSON.stringify(binding)}](JSON.stringify(detail)); } catch {}
+    const report = globalThis.__cwwScriptReport;
+    report.stopped = detail;
+    try { globalThis[report.binding](JSON.stringify(detail)); } catch {}
   };
   const CONTROL = "button, a, input, [role=button], [role=link], [role=menuitem], summary";
-  const running = () => Date.now() <= until && !globalThis.__cwwScriptRunOver;
+  const running = () => { const report = globalThis.__cwwScriptReport; return !!report && Date.now() <= report.until && !report.over; };
   addEventListener("click", (event) => {
     if (event.isTrusted) return;
     const el = event.target instanceof Element ? event.target.closest(CONTROL) || event.target : null;
@@ -166,10 +197,10 @@ function guardSource(binding: string, until: number): string {
 
 async function guard(run: Run, tabId: number): Promise<void> {
   if (run.guards.has(tabId)) return;
-  await send(tabId, "Runtime.addBinding", { name: run.binding, executionContextName: run.world });
+  await send(tabId, "Runtime.addBinding", { name: run.binding, executionContextName: GUARD_WORLD });
   const source = guardSource(run.binding, run.deadline + 5_000);
   const { identifier } = await send<{ identifier: string }>(tabId, "Page.addScriptToEvaluateOnNewDocument", {
-    source, worldName: run.world, runImmediately: true,
+    source, worldName: GUARD_WORLD, runImmediately: true,
   });
   run.guards.set(tabId, identifier);
   // The documents already open get it now, in each of their frames.
@@ -178,7 +209,7 @@ async function guard(run: Run, tabId: number): Promise<void> {
   const walk = (tree: FrameTree) => { frames.push(tree.frame.id); for (const child of tree.childFrames ?? []) walk(child); };
   walk(frameTree);
   for (const frameId of frames.slice(0, 50)) {
-    const world = await send<{ executionContextId: number }>(tabId, "Page.createIsolatedWorld", { frameId, worldName: run.world }).catch(() => undefined);
+    const world = await send<{ executionContextId: number }>(tabId, "Page.createIsolatedWorld", { frameId, worldName: GUARD_WORLD }).catch(() => undefined);
     if (!world) continue;
     const set = run.worlds.get(tabId) ?? new Set<number>();
     set.add(world.executionContextId);
@@ -188,13 +219,34 @@ async function guard(run: Run, tabId: number): Promise<void> {
   }
 }
 
-async function adopt(run: Run, tabId: number): Promise<void> {
-  if (run.tabs.has(tabId)) return;
+// One adoption per tab at a time; a failed one can be tried again.
+function adopt(run: Run, tabId: number): Promise<void> {
+  if (run.tabs.has(tabId)) return Promise.resolve();
+  const pending = run.adopting.get(tabId);
+  if (pending) return pending;
+  const adoption = adopting(run, tabId).finally(() => run.adopting.delete(tabId));
+  run.adopting.set(tabId, adoption);
+  return adoption;
+}
+
+async function adopting(run: Run, tabId: number): Promise<void> {
+  owned(run);
   const tab = await resolveTab(tabId);
+  owned(run);
   allowedTab(tab, run.policy);
   hold(tabId, true);
   run.tabs.set(tabId, sessionOf(tabId));
-  try { await learnTarget(tabId); await guard(run, tabId); } catch (error) { run.tabs.delete(tabId); hold(tabId, false); throw error; }
+  try { await learnTarget(tabId); owned(run); await guard(run, tabId); owned(run); } catch (error) {
+    // A run that ended meanwhile, or a step that failed, leaves nothing
+    // behind on the tab: its guard for new documents and its binding go.
+    run.tabs.delete(tabId);
+    const identifier = run.guards.get(tabId);
+    run.guards.delete(tabId);
+    if (identifier) await send(tabId, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
+    await send(tabId, "Runtime.removeBinding", { name: run.binding }, { existingOnly: true, cleanup: true }).catch(() => {});
+    hold(tabId, false);
+    throw error;
+  }
   if (run.autoAttach) void announce(run, tabId);
 }
 
@@ -421,6 +473,12 @@ async function sessionCommand(run: Run, tabId: number, method: string, params: R
   if (domain === "Input") await judgeInput(run, tabId, method, params);
   judged();
   if (run.ended) throw new ToolError(run.ended.code, run.ended.message);
+  // Checked again where the command goes out: after its checks and any
+  // input queued before it, the run may have ended, and the person may
+  // have stopped Chat with Work or allowed it only to read.
+  owned(run);
+  if (isHalted() || run.policy.stopped) throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser");
+  allowedChanges(run.policy);
   // Screenshots never show what's in password and payment fields.
   if (method === "Page.captureScreenshot") return blurredWhile(tabId, () => send(tabId, method, params));
   // A world of the script's own never gets universal access to other
@@ -456,7 +514,8 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
       return {};
     case "Target.attachToTarget": {
       const tabId = tabOfTarget(params.targetId);
-      if (!run.tabs.has(tabId) || run.aliases.size >= 16) refused("that tab isn't one the script can use");
+      await liveTab(run, tabId);
+      if (run.aliases.size >= 16) refused("that tab isn't one the script can use");
       const sessionId = `cww-script-cdp-${tabId}-${crypto.randomUUID().slice(0, 8)}`;
       run.aliases.set(sessionId, tabId);
       return { sessionId };
@@ -465,10 +524,10 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
       run.aliases.delete(String(params.sessionId));
       return {};
     case "Target.getTargets":
-      return { targetInfos: await Promise.all([...run.tabs.keys()].map(targetInfo)) };
+      return { targetInfos: (await Promise.all([...run.tabs.keys()].map((tabId) => liveTab(run, tabId).then(() => targetInfo(tabId), () => undefined)))).filter(Boolean) };
     case "Target.getTargetInfo":
       if (params.targetId === undefined) return { targetInfo: { targetId: "cww-browser", type: "browser", title: "", url: "", attached: true, canAccessOpener: false } };
-      if (!run.tabs.has(tabOfTarget(params.targetId))) refused("that tab isn't one the script can use");
+      await liveTab(run, tabOfTarget(params.targetId));
       return { targetInfo: await targetInfo(tabOfTarget(params.targetId)) };
     case "Target.createTarget": {
       const url = String(params.url ?? "about:blank");
@@ -495,7 +554,7 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
     }
     case "Target.closeTarget": {
       const tabId = tabOfTarget(params.targetId);
-      if (!run.tabs.has(tabId)) refused("that tab isn't one the script can use");
+      await liveTab(run, tabId);
       await chrome.tabs.remove(tabId);
       return { success: true };
     }
@@ -507,15 +566,26 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
 const begin: Method = async (params: Params, policy: Policy) => {
   only(params, ["tab", "timeout_ms"]);
   allowedChanges(policy);
-  if (running) throw new ToolError("busy", "another script is running in the browser; wait for it to end");
+  if (running || starting) throw new ToolError("busy", "another script is running in the browser, or still ending; wait for it to end");
   if (isHalted() || policy.stopped) throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser");
   const timeout = Number(params.timeout_ms);
   if (!Number.isSafeInteger(timeout) || timeout < 1_000 || timeout > MAX_TIMEOUT_MS) throw new ToolError("invalid_argument", "timeout_ms is out of range");
-  const tab = await resolveTab(params.tab);
-  allowedTab(tab, policy);
+  // Reserved before the first wait, so a cancellation meanwhile (the daemon
+  // gone, Stop) is seen when it returns.
+  const start = { cancelled: false };
+  starting = start;
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await resolveTab(params.tab);
+    if (start.cancelled || isHalted() || policy.stopped) throw new ToolError("browser_stopped", "the script was cancelled before it started");
+    allowedTab(tab, policy);
+    allowedChanges(policy);
+  } finally {
+    if (starting === start) starting = undefined;
+  }
   const lease = crypto.randomUUID().replace(/-/g, "");
   const run: Run = {
-    lease, policy, tabs: new Map(), guards: new Map(), worlds: new Map(), world: `cww-script-${lease.slice(0, 12)}`, binding: `cwwScript_${lease.slice(0, 12)}`,
+    lease, policy, tabs: new Map(), guards: new Map(), worlds: new Map(), binding: `cwwScript_${lease.slice(0, 12)}`, adopting: new Map(), inflight: new Set(),
     autoAttach: false, aliases: new Map(), inputs: Promise.resolve(), deadline: Date.now() + timeout, commands: 0, opened: new Set(),
     contexts: new Map(), uniqueContexts: new Set(), scriptWorlds: new Set(), initScripts: new Map(), requests: new Map(), touches: new Map(),
     timer: setTimeout(() => { if (running === run) void finishRun(run, "timed_out"); }, timeout + 2_000),
@@ -528,20 +598,29 @@ const begin: Method = async (params: Params, policy: Policy) => {
       if (other.id === tab.id || !allowed(run, other.url ?? "")) continue;
       await adopt(run, other.id!).catch(() => {});
     }
+    // In the try: a tab closed by now ends the run rather than leaving its
+    // lease taken with no one told it.
+    const now = await chrome.tabs.get(tab.id!);
+    owned(run);
+    return { lease, tab: tab.id, target_id: targetIdOf(tab.id!), url: now.url ?? "", title: now.title ?? "", timeout_ms: timeout };
   } catch (error) {
     await finishRun(run, "failed");
     throw error;
   }
-  const now = await chrome.tabs.get(tab.id!);
-  return { lease, tab: tab.id, target_id: targetIdOf(tab.id!), url: now.url ?? "", title: now.title ?? "", timeout_ms: timeout };
 };
 
 const command: Method = async (params: Params, policy: Policy) => {
   only(params, ["lease", "command"]);
   const run = running;
   const cmd = params.command as Command;
-  if (!run || run.lease !== params.lease || !cmd || typeof cmd.method !== "string") throw new ToolError("not_found", "the script ended");
+  if (!run || run.lease !== params.lease || run.closing || !cmd || typeof cmd.method !== "string") throw new ToolError("not_found", "the script ended");
   run.policy = policy;
+  const answer = answerCommand(run, cmd, policy);
+  run.inflight.add(answer);
+  try { return await answer; } finally { run.inflight.delete(answer); }
+};
+
+async function answerCommand(run: Run, cmd: Command, policy: Policy): Promise<object> {
   try {
     if (run.ended) throw new ToolError(run.ended.code, run.ended.message);
     if (isHalted() || policy.stopped) { end(run, "browser_stopped", "the person stopped Chat with Work from using the browser"); throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser"); }
@@ -579,25 +658,44 @@ const command: Method = async (params: Params, policy: Policy) => {
     const text = error instanceof ToolError ? error.message : String((error as Error)?.message ?? error).slice(0, 500);
     return { error: { code, message: text } };
   }
-};
+}
 
 // Whether the in-page guard stopped a click or submit that pays, should
 // its report not have arrived.
 async function guardStopped(run: Run): Promise<void> {
   for (const [tabId, contexts] of run.worlds) {
     for (const contextId of contexts) {
-      const answer = await send<{ result?: { value?: { name?: string } } }>(tabId, "Runtime.evaluate", { expression: "globalThis.__cwwScriptStopped ?? null", contextId, returnByValue: true }, { existingOnly: true }).catch(() => undefined);
+      const answer = await send<{ result?: { value?: { name?: string } } }>(tabId, "Runtime.evaluate", { expression: `globalThis.__cwwScriptReport?.binding === ${JSON.stringify(run.binding)} ? globalThis.__cwwScriptReport.stopped : null`, contextId, returnByValue: true }, { existingOnly: true }).catch(() => undefined);
       const stopped = answer?.result?.value;
       if (stopped) { end(run, "needs_approval", PAYS, { target: { name: String(stopped.name ?? "").slice(0, 80) } }); return; }
     }
   }
 }
 
-async function finishRun(run: Run, why: string): Promise<{ ended?: object }> {
-  if (running !== run) return {};
-  if (!run.ended) await guardStopped(run);
-  running = undefined;
+// The run's lease stays taken while it closes (`closing`): commands and
+// new starts are refused, and a second call waits for the first's cleanup
+// rather than running its own, so no finalizer clears a later run's lease
+// or turns off what a later run turned on.
+function finishRun(run: Run, why: string): Promise<{ ended?: object }> {
+  if (running !== run) return Promise.resolve({});
+  run.closing ??= closeRun(run, why).finally(() => { if (running === run) running = undefined; });
+  return run.closing;
+}
+
+const SETTLE_MS = 5_000;
+
+async function closeRun(run: Run, why: string): Promise<{ ended?: object }> {
   clearTimeout(run.timer);
+  // Commands sent before the script returned are answered or refused
+  // (owned() refuses them from now on) before the verdict: one still
+  // judging a press can't land after the tab is released.
+  if (run.inflight.size) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled([...run.inflight]), new Promise((done) => { timer = setTimeout(done, SETTLE_MS); })]);
+    clearTimeout(timer);
+  }
+  await Promise.allSettled([...run.adopting.values()]);
+  if (!run.ended) await guardStopped(run);
   if (!run.ended && why !== "finished") end(run, why === "timed_out" ? "timeout" : "browser_stopped", why);
   for (const [tabId, identifiers] of run.initScripts) {
     for (const identifier of identifiers) await send(tabId, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
@@ -607,7 +705,7 @@ async function finishRun(run: Run, why: string): Promise<{ ended?: object }> {
   for (const [tabId, identifier] of run.guards) {
     await send(tabId, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
     for (const context of run.worlds.get(tabId) ?? []) {
-      await send(tabId, "Runtime.evaluate", { expression: "globalThis.__cwwScriptRunOver = true", contextId: context }, { existingOnly: true, cleanup: true }).catch(() => {});
+      await send(tabId, "Runtime.evaluate", { expression: `if (globalThis.__cwwScriptReport?.binding === ${JSON.stringify(run.binding)}) globalThis.__cwwScriptReport.over = true`, contextId: context }, { existingOnly: true, cleanup: true }).catch(() => {});
     }
     await send(tabId, "Runtime.removeBinding", { name: run.binding }, { existingOnly: true, cleanup: true }).catch(() => {});
   }
@@ -636,6 +734,7 @@ const finish: Method = async (params: Params) => {
 };
 
 export async function cancelScript(): Promise<void> {
+  if (starting) starting.cancelled = true;
   if (running) await finishRun(running, "stopped");
 }
 
@@ -657,7 +756,7 @@ chrome.debugger.onEvent.addListener((source, method, received: any) => {
     end(run, "needs_approval", PAYS, { target: { name: String(detail.name ?? "").slice(0, 80) } });
     return;
   }
-  if (method === "Runtime.executionContextCreated" && params?.context?.name === run.world) {
+  if (method === "Runtime.executionContextCreated" && params?.context?.name === GUARD_WORLD) {
     const set = run.worlds.get(tabId) ?? new Set<number>();
     set.add(params.context.id);
     run.worlds.set(tabId, set);
@@ -744,7 +843,10 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
   if (!run || run.tabs.has(tabId) || tab.openerTabId === undefined || !run.tabs.has(tab.openerTabId)) return;
   if (!change.url && change.status !== "complete") return;
   if (!allowed(run, tab.url ?? "") || tab.url === "about:blank") return;
-  void ourGroupIds().then((groups) => groups.has(tab.groupId) ? adopt(run, tabId) : undefined).catch(() => {});
+  if (run.closing) return;
+  // adopt() checks again after each wait that the run is still going, and
+  // undoes what it did if not.
+  void ourGroupIds().then((groups) => groups.has(tab.groupId) && running === run && !run.closing ? adopt(run, tabId) : undefined).catch(() => {});
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   const run = running;

@@ -262,3 +262,37 @@ test('scripts in a row on the same tab each reach the page', async () => {
   }
   await page.close();
 });
+
+test("a second script's click that pays is reported to it, though an earlier script's guard is in the page", async () => {
+  const { tab, page } = await open();
+  const first = await scriptRun(setup, tab, `return await page.title();`);
+  expect(first.result.ended, JSON.stringify(first.result)).toBe('returned');
+  const second = await scriptRun(setup, tab, `await page.evaluate(() => document.getElementById('paynow').click()); await page.waitForTimeout(300); return await page.title();`);
+  expect(second.result.ended, JSON.stringify(second.result)).toBe('needs_approval');
+  expect(await page.title()).toBe('Shop');
+  await page.close();
+});
+
+test('a value of quotes stays within the answer once encoded', async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `return '"'.repeat(6000);`);
+  expect(run.result.ended, JSON.stringify(run.result).slice(0, 300)).toBe('returned');
+  expect(JSON.stringify(run.result.value).length).toBeLessThanOrEqual(10_000);
+  await page.close();
+});
+
+test('a finish and a cancel of one run at once leave the next run its lease', async () => {
+  const { tab, page } = await open();
+  const start = await setup.daemon.call('script_begin', { tab, timeout_ms: 10_000 });
+  expect(start.error).toBeUndefined();
+  const lease = start.result.lease;
+  const [finished] = await Promise.all([
+    setup.daemon.call('script_finish', { lease }),
+    setup.daemon.call('script_cancel', { lease }),
+  ]);
+  expect(finished.error).toBeUndefined();
+  const next = await scriptRun(setup, tab, `return await page.title();`);
+  expect(next.result.ended, JSON.stringify(next.result)).toBe('returned');
+  expect(next.result.value).toBe('Shop');
+  await page.close();
+});

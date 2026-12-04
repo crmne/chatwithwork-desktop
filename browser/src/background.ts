@@ -132,7 +132,11 @@ async function onMessage(message: any): Promise<void> {
       changes: params.changes === true,
     });
     if (state.stopped || state.policy.stopped) await halt(true, stopAll);
-    else { const cancellation = cancelEngine(); await halt(false); await cancellation; }
+    else {
+      // A script runs only while actions are allowed.
+      const cancellation = Promise.all([cancelEngine(), state.policy.changes ? undefined : cancelScript()]);
+      await halt(false); await cancellation;
+    }
     void refreshBadge();
     return;
   }
