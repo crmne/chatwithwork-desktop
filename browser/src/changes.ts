@@ -877,9 +877,10 @@ const OPTIONS_OF = `function (values) {
   const scopes = [this, ...ids.map(own).filter(Boolean)];
   // Lists anywhere on the page count only once this one was opened, only
   // when it names none of its own, and only those that showed after it was
-  // opened (LISTS_OPEN_BEFORE): a list already open beside it is another
+  // opened (LISTS_OPEN_BEFORE, this choice's own baseline by its key in
+  // values[3]): a list already open beside it is another
   // field's, whose option of the same name must never be chosen in its place.
-  const before = globalThis.__cwwListsOpenBefore;
+  const before = globalThis.__cwwListsOpenBefore?.get(values[3]);
   if (values[2] === true && before instanceof WeakSet && scopes.length === 1 && this.getAttribute("role") !== "listbox") {
     for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
       const r = box.getBoundingClientRect();
@@ -901,14 +902,17 @@ const OPTIONS_OF = `function (values) {
 }`;
 // The lists showing before this element is opened, kept in the extension's
 // own world, so only one that shows after counts as the one it opened.
-const LISTS_OPEN_BEFORE = `function () {
+const LISTS_OPEN_BEFORE = `function (key) {
   const open = new WeakSet();
   for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
     const r = box.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) open.add(box);
+    if (r.width > 0 && r.height > 0 && getComputedStyle(box).visibility === "visible") open.add(box);
   }
-  globalThis.__cwwListsOpenBefore = open;
+  // Each choice keeps its own, so two at once never read each other's.
+  globalThis.__cwwListsOpenBefore ??= new Map();
+  globalThis.__cwwListsOpenBefore.set(key, open);
 }`;
+const FORGET_LISTS_OPEN_BEFORE = `function (key) { globalThis.__cwwListsOpenBefore?.delete(key); }`;
 const LIST_KINDS = new Set(["combobox", "listbox", "menu", "button", "textbox", "searchbox"]);
 
 async function chooseInDrawnList(t: Target, values: string[], dry: boolean, policy: Policy): Promise<object> {
@@ -928,7 +932,14 @@ async function chooseInDrawnList(t: Target, values: string[], dry: boolean, poli
   const started = Date.now();
   const chosen: string[] = [];
   try {
-    for (const value of values) chosen.push(await chooseOne(t, value, policy));
+    // The lists showing before this choice first opened anything, taken
+    // once: a list it opened itself stays its own for the later values.
+    const baseline = { key: crypto.randomUUID(), taken: false };
+    try {
+      for (const value of values) chosen.push(await chooseOne(t, value, policy, baseline));
+    } finally {
+      if (baseline.taken) await callOn(t.tabId, t.backendNodeId, FORGET_LISTS_OPEN_BEFORE, [baseline.key]).catch(() => {});
+    }
   } catch (error) {
     // Choices already clicked stay chosen; asking again could undo them in a
     // list where a click toggles, so the answer names them.
@@ -943,12 +954,16 @@ async function chooseInDrawnList(t: Target, values: string[], dry: boolean, poli
 
 // Open the list if `value` isn't showing, then click its option. Answers the
 // option's name as chosen.
-async function chooseOne(t: Target, value: string, policy: Policy): Promise<string> {
-  let opened = false;
-  let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, false]]);
+async function chooseOne(t: Target, value: string, policy: Policy, baseline: { key: string; taken: boolean }): Promise<string> {
+  // Once this choice opened a list, it looks there first for later values.
+  let opened = baseline.taken;
+  let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, opened, baseline.key]]);
   if (!options.found) {
     opened = true;
-    await callOn(t.tabId, t.backendNodeId, LISTS_OPEN_BEFORE);
+    if (!baseline.taken) {
+      await callOn(t.tabId, t.backendNodeId, LISTS_OPEN_BEFORE, [baseline.key]);
+      baseline.taken = true;
+    }
     const field = t.facts.tag === "input" || t.facts.tag === "textarea" || (t.facts.attrs.contenteditable !== undefined && t.facts.attrs.contenteditable !== "false");
     if (field) {
       await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
@@ -969,7 +984,7 @@ async function chooseOne(t: Target, value: string, policy: Policy): Promise<stri
       await new Promise((resolve) => setTimeout(resolve, 150));
       allowedChanges(policy);
       await still(t.tabId, policy);
-      options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, true]]);
+      options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, true, baseline.key]]);
       if (options.found) break;
     }
   }
@@ -977,7 +992,7 @@ async function chooseOne(t: Target, value: string, policy: Policy): Promise<stri
     throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” isn't one of the list's options${options.names?.length ? `: ${options.names.join(", ").slice(0, 1000)}` : " (no options showed when it opened)"}. Nothing was chosen for it; read the page again`);
   }
   if (options.disabled) throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” can't be chosen there`);
-  const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0, opened]]);
+  const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0, opened, baseline.key]]);
   if (!option) throw new ToolError("page_error", "the option went away before it could be chosen; read the page again");
   const o: Target = { tabId: t.tabId, backendNodeId: option, facts: await surfaceFacts(t.tabId, option) };
   const reason = submitReason(o.facts);

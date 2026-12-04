@@ -114,6 +114,27 @@ const strayList = `<!doctype html><title>Lists</title>
 <ul id="recent" role="listbox" aria-label="Recent searches"><li role="option" onclick="picked.textContent = 'Picked recent'">London</li></ul>
 <p id="picked">Picked nothing</p>`;
 
+// Lists that name no field: one kept in the page hidden by visibility
+// until typing shows it, and one a button opens that stays open while
+// several are chosen.
+const looseLists = `<!doctype html><title>Lists</title>
+<input id="town" role="combobox" aria-label="Town" autocomplete="off">
+<ul id="towns" role="listbox" style="visibility:hidden"><li role="option" onclick="town.value = 'Rome'">Rome</li></ul>
+<button id="extras" type="button" aria-haspopup="listbox">Extras</button>
+<ul id="extraList" role="listbox" aria-multiselectable="true" hidden>
+  <li role="option" aria-selected="false">Bag</li><li role="option" aria-selected="false">Seat</li>
+</ul>
+<p id="picked">none</p>
+<script>
+town.addEventListener("input", () => { towns.style.visibility = town.value ? "visible" : "hidden"; });
+extras.addEventListener("click", () => { extraList.hidden = false; });
+extraList.addEventListener("click", (e) => {
+  const o = e.target.closest("[role=option]"); if (!o) return;
+  o.setAttribute("aria-selected", String(o.getAttribute("aria-selected") !== "true"));
+  picked.textContent = [...extraList.querySelectorAll("[aria-selected=true]")].map((x) => x.textContent).join(", ") || "none";
+});
+</script>`;
+
 const airport = `<!doctype html><title>Airports</title>
 <label>From <input id="from" placeholder="From"></label>
 <div id="picker" hidden><input id="search" aria-label="Search airports"></div>
@@ -128,7 +149,7 @@ const frames = `<!doctype html><title>Frames</title>
 
 let setup: Setup, origin: string, server: { close(): void };
 test.beforeAll(async () => {
-  ({ origin, server } = await serve({ "/card": card, "/hidden-radio": hiddenRadio, "/below": below, "/consent": consent, "/lists": lists, "/checkout": checkout, "/card-dialog": cardDialog, "/card-details": cardDetails, "/stray-list": strayList, "/airport": airport, "/frames": frames }));
+  ({ origin, server } = await serve({ "/card": card, "/hidden-radio": hiddenRadio, "/below": below, "/consent": consent, "/lists": lists, "/checkout": checkout, "/card-dialog": cardDialog, "/card-details": cardDetails, "/stray-list": strayList, "/loose-lists": looseLists, "/airport": airport, "/frames": frames }));
   setup = await launch([origin]);
   await setup.daemon.attached();
   setup.daemon.setPolicy({ changes: true });
@@ -335,4 +356,18 @@ test.describe("another extension's frames in the page", () => {
     expect(read.error).toBeUndefined();
     expect(read.result.text).toContain("Go");
   });
+});
+
+test("a list hidden by visibility until typing shows it is the field's own", async () => {
+  const { tab, page, ref } = await fixture("/loose-lists");
+  const town = await setup.daemon.call("select", { tab, ref: ref('combobox "Town"'), values: ["Rome"] });
+  expect(town.error, JSON.stringify(town)).toBeUndefined();
+  await expect(page.locator("#town")).toHaveValue("Rome");
+});
+
+test("a list a choice opened stays its own for the later values", async () => {
+  const { tab, page, ref } = await fixture("/loose-lists");
+  const extras = await setup.daemon.call("select", { tab, ref: ref('button "Extras"'), values: ["Bag", "Seat"] });
+  expect(extras.error, JSON.stringify(extras)).toBeUndefined();
+  await expect(page.locator("#picked")).toHaveText("Bag, Seat");
 });
