@@ -20,50 +20,57 @@ const FILTERED_DOMAINS = [
 ];
 const FILTERED_EXTENSIONS = ['.gif', '.ico', '.cur', '.woff', '.woff2', '.ttf', '.otf', '.eot'];
 
-// Runs in the page.
-function checkPageReady({ filteredDomains, filteredExtensions, stuckThreshold, slowResourceThreshold }) {
+// Runs in the page: the document's state and the requests it lists as
+// still loading, filtered here (`stillLoading`).
+function checkPageReady() {
   const readyState = document.readyState;
-  if (readyState !== 'complete') return { ready: false, readyState, pendingRequests: [`document.readyState: ${readyState}`] };
+  if (readyState !== 'complete') return { ready: false, readyState, pending: [] };
   const now = performance.now();
-  const pendingRequests = performance.getEntriesByType('resource')
-    .filter(r => {
-      if (r.responseEnd > 0) return false;
-      const elapsed = now - r.startTime;
-      const url = r.name.toLowerCase();
-      if (url.startsWith('data:')) return false;
-      if (filteredDomains.some(domain => url.includes(domain))) return false;
-      if (elapsed > stuckThreshold) return false;
-      if (elapsed > slowResourceThreshold && filteredExtensions.some(ext => url.includes(ext))) return false;
-      return true;
-    })
-    .map(r => r.name);
-  return { ready: pendingRequests.length === 0, readyState, pendingRequests };
+  const pending = performance.getEntriesByType('resource')
+    .filter(r => !(r.responseEnd > 0))
+    .map(r => ({ url: r.name, elapsed: now - r.startTime }));
+  return { ready: true, readyState, pending };
 }
 
 const STUCK_THRESHOLD = 10000;
 const SLOW_RESOURCE_THRESHOLD = 3000;
 
-function stillLoading(inflight) {
-  return inflight().filter(({ url, elapsed }) => {
-    const lower = url.toLowerCase();
-    if (lower.startsWith('data:') || FILTERED_DOMAINS.some(domain => lower.includes(domain))) return false;
+// Whether `url` goes to one of the filtered services: matched on its host
+// (`ads.` as the start of a host or one of its labels, `bing.com/bat` as a
+// host and the start of its path), never anywhere in the address, so a
+// site's own /api/uploads.json still counts.
+function filteredService(url) {
+  const host = url.hostname.toLowerCase();
+  const path = url.pathname.toLowerCase();
+  return FILTERED_DOMAINS.some(entry => {
+    const slash = entry.indexOf('/');
+    if (slash >= 0) {
+      const domain = entry.slice(0, slash);
+      return (host === domain || host.endsWith(`.${domain}`)) && path.startsWith(entry.slice(slash));
+    }
+    if (entry.endsWith('.')) return host.startsWith(entry) || host.includes(`.${entry}`);
+    return host === entry || host.endsWith(`.${entry}`) || host.includes(entry);
+  });
+}
+
+function stillLoading(requests) {
+  return requests.filter(({ url: address, elapsed }) => {
+    if (address.toLowerCase().startsWith('data:')) return false;
     if (elapsed > STUCK_THRESHOLD) return false;
-    return !(elapsed > SLOW_RESOURCE_THRESHOLD && FILTERED_EXTENSIONS.some(ext => lower.includes(ext)));
+    let url;
+    try { url = new URL(address); } catch { return true; }
+    if (filteredService(url)) return false;
+    return !(elapsed > SLOW_RESOURCE_THRESHOLD && FILTERED_EXTENSIONS.some(ext => url.pathname.toLowerCase().endsWith(ext)));
   }).map(({ url }) => url);
 }
 
 export async function waitForPageLoad({ context, page, inflight = () => [], timeout = 30000, pollInterval = 100, minWait = 500 }) {
   const startTime = Date.now();
   const check = async () => {
-    const result = await evaluateIsolated({
-      context,
-      page,
-      fn: checkPageReady,
-      arg: { filteredDomains: FILTERED_DOMAINS, filteredExtensions: FILTERED_EXTENSIONS, stuckThreshold: STUCK_THRESHOLD, slowResourceThreshold: SLOW_RESOURCE_THRESHOLD },
-    });
-    if (!result.ready) return result;
-    const pendingRequests = stillLoading(inflight);
-    return { ...result, ready: pendingRequests.length === 0, pendingRequests };
+    const result = await evaluateIsolated({ context, page, fn: checkPageReady });
+    if (!result.ready) return { ready: false, readyState: result.readyState, pendingRequests: [`document.readyState: ${result.readyState}`] };
+    const pendingRequests = [...new Set([...stillLoading(result.pending), ...stillLoading(inflight())])];
+    return { ready: pendingRequests.length === 0, readyState: result.readyState, pendingRequests };
   };
   let lastReadyState = '';
   let lastPendingRequests = [];
@@ -85,13 +92,18 @@ export async function waitForPageLoad({ context, page, inflight = () => [], time
       lastPendingRequests = pendingRequests;
       if (ready) return { success: true, readyState, pendingRequests: [], waitTimeMs: Date.now() - startTime, timedOut: false };
     } catch {
-      return {
-        success: false,
-        readyState: 'error',
-        pendingRequests: ['The page could not be read: it may have closed or navigated'],
-        waitTimeMs: Date.now() - startTime,
-        timedOut: false,
-      };
+      // A navigation can destroy the context between checks: the next page
+      // may still load in time. A closed page never will.
+      if (page.isClosed()) {
+        return {
+          success: false,
+          readyState: 'error',
+          pendingRequests: ['The page closed'],
+          waitTimeMs: Date.now() - startTime,
+          timedOut: false,
+        };
+      }
+      lastPendingRequests = ['The page was navigating'];
     }
     await sleep(pollInterval);
   }

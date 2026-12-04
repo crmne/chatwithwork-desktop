@@ -215,7 +215,8 @@ export function createHelpers({ context, images = [], logs } = {}) {
     }
     const isPage = typeof locator.mainFrame === 'function';
     const page = resolvePage('getCleanHTML', isPage ? { page: locator } : { locator });
-    const html = isPage ? await page.content() : await locator.innerHTML();
+    // The element itself too: an input's name and type are its whole content.
+    const html = isPage ? await page.content() : await locator.evaluate(element => element.outerHTML);
     const tree = await evaluateIsolated({ context, page, fn: parseHtmlInPage, arg: { html, fragment: !isPage } });
     let text = formatHtmlTree(tree, { keepStyles: includeStyles, maxAttrLen, maxContentLen });
     text = text.toWellFormed?.() ?? text;

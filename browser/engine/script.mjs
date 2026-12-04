@@ -155,9 +155,21 @@ function plain(value) {
   if (value === undefined) return undefined;
   try {
     const text = JSON.stringify(value);
-    if (text === undefined) return inspect(value, { depth: 2 });
-    return text.length > MAX_OUTPUT ? bound(text) : JSON.parse(text);
-  } catch { return bound(inspect(value, { depth: 2 })); }
+    if (text === undefined) return fitted(inspect(value, { depth: 2 }));
+    return text.length > MAX_OUTPUT ? fitted(text) : JSON.parse(text);
+  } catch { return fitted(inspect(value, { depth: 2 })); }
+}
+
+// A string cut so that, as the JSON the answer carries it in, it stays
+// within MAX_OUTPUT: quotes and backslashes count twice there.
+function fitted(text) {
+  let limit = MAX_OUTPUT;
+  let out = bound(text, limit);
+  for (let size = JSON.stringify(out).length; size > MAX_OUTPUT && limit > 100; size = JSON.stringify(out).length) {
+    limit = Math.max(100, Math.floor(limit * MAX_OUTPUT / size) - 2);
+    out = bound(text, limit);
+  }
+  return out;
 }
 
 async function run(call) {
@@ -217,6 +229,9 @@ async function run(call) {
 // Console lines up to `budget` characters in all, the last one cut, and a
 // line saying how many were left out.
 function boundLines(lines, budget) {
+  if (lines.reduce((sum, line) => sum + line.length, 0) <= budget) return [...lines];
+  // Room for the line saying how many were left out, inside the budget.
+  budget -= 60;
   const kept = [];
   let used = 0;
   for (const line of lines) {

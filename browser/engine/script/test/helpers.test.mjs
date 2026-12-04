@@ -45,6 +45,12 @@ const PAGES = {
     fetch('/missing');
     throw new Error('boom');
   </script></body></html>`,
+  '/panel': `<!doctype html><html><body><button>Delete</button><div id="panel"><button>Delete</button><button>Delete</button></div>
+    <table><tr><th>A</th></tr><tr><td>Shown</td></tr><tr hidden><td>Hidden text</td></tr></table>
+    <input name="city" placeholder="City"></body></html>`,
+  '/uploads': `<!doctype html><html><body><p>Uploads</p><script>
+    window.addEventListener('load', () => fetch('/api/uploads.json').then(r => r.text()).then(t => { document.body.dataset.done = t; }));
+  </script></body></html>`,
   '/wide': `<!doctype html><html><body style="margin:0"><button style="margin:40px">Wide</button></body></html>`,
 };
 
@@ -55,6 +61,10 @@ let context;
 
 before(async () => {
   server = createServer((request, response) => {
+    if (request.url === '/api/uploads.json') {
+      setTimeout(() => response.end('uploads done'), 1200);
+      return;
+    }
     if (request.url === '/slow') {
       setTimeout(() => response.end('slow done'), 800);
       return;
@@ -380,4 +390,49 @@ test('helpers need a page and stop listening after dispose', async () => {
   await cdpPage.evaluate(() => console.log('unheard'));
   assert.deepEqual(await helpers.getLatestLogs({ page: cdpPage }), []);
   await cdpPage.close();
+});
+
+test('a part of the page gets locators that find its own elements on the whole page', async () => {
+  const page = await open('/panel');
+  const helpers = createHelpers({ context });
+  try {
+    const scoped = await helpers.snapshot({ page, locator: page.locator('#panel'), showDiffSinceLastCall: false });
+    const refs = [...scoped.matchAll(/\[ref=(e\d+)\]/g)].map(match => match[1]);
+    assert.equal(refs.length, 2, scoped);
+    for (const [index, ref] of refs.entries()) {
+      const inside = await page.locator(helpers.refToLocator({ page, ref })).evaluate((element, i) => element === document.querySelectorAll('#panel button')[i], index);
+      assert.equal(inside, true, helpers.refToLocator({ page, ref }));
+    }
+  } finally {
+    helpers.dispose();
+    await page.close();
+  }
+});
+
+test('getCleanHTML of a field keeps the field, and Markdown leaves hidden rows out', async () => {
+  const page = await open('/panel');
+  const helpers = createHelpers({ context });
+  try {
+    assert.match(await helpers.getCleanHTML({ locator: page.locator('input') }), /<input name="city" placeholder="City">/);
+    const markdown = await helpers.getPageMarkdown({ page });
+    assert.match(markdown, /Shown/);
+    assert.doesNotMatch(markdown, /Hidden text/);
+  } finally {
+    helpers.dispose();
+    await page.close();
+  }
+});
+
+test('waitForPageLoad waits for a site\'s own request whose address has ads. in it', async () => {
+  const page = await context.newPage();
+  const helpers = createHelpers({ context });
+  try {
+    await page.goto(`${origin}/uploads`);
+    const result = await helpers.waitForPageLoad({ page, timeout: 5000 });
+    assert.equal(result.success, true);
+    assert.equal(await page.evaluate(() => document.body.dataset.done), 'uploads done');
+  } finally {
+    helpers.dispose();
+    await page.close();
+  }
 });

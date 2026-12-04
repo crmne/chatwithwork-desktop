@@ -94,11 +94,11 @@ export function getAxState(node) {
   return parts.length ? parts.join(' ') : undefined;
 }
 
-function buildSnapshotLine({ role, name, state, baseLocator, ref, indent, hasChildren }) {
+function buildSnapshotLine({ role, name, state, baseLocator, ref, indent, hasChildren, backendNodeId }) {
   let text = `${'  '.repeat(indent)}- ${role}`;
   if (name) text += ` "${name.replace(/"/g, '\\"')}"`;
   if (state) text += ` ${state}`;
-  return { text, baseLocator, ref, hasChildren, role, name, state, indent };
+  return { text, baseLocator, ref, hasChildren, role, name, state, indent, backendNodeId };
 }
 
 function buildTextLine(text, indent) {
@@ -222,23 +222,39 @@ function locatorIdentity(locator) {
 }
 
 // Adds `>> nth=N` to locators that repeat, so every line's locator is unique.
-function finalizeSnapshotOutput(lines, shortRefMap) {
+// The locators are used on the whole page (page.locator), so repeats are
+// counted across `pageLines`, the whole page's lines, even when `lines` are
+// only a part of it: a same-named control before the part shifts the index.
+function uniqueLocators(lines) {
   const counts = new Map();
   for (const line of lines) {
     if (line.baseLocator) counts.set(locatorIdentity(line.baseLocator), (counts.get(locatorIdentity(line.baseLocator)) ?? 0) + 1);
   }
   const seen = new Map();
+  return lines.map(line => {
+    if (!line.baseLocator) return undefined;
+    const key = locatorIdentity(line.baseLocator);
+    const index = seen.get(key) ?? 0;
+    seen.set(key, index + 1);
+    return (counts.get(key) ?? 0) > 1 ? `${line.baseLocator} >> nth=${index}` : line.baseLocator;
+  });
+}
+
+function finalizeSnapshotOutput(lines, shortRefMap, pageLines) {
+  const own = uniqueLocators(lines);
+  const onPage = new Map();
+  if (pageLines) {
+    const locators = uniqueLocators(pageLines);
+    pageLines.forEach((line, index) => { if (line.backendNodeId && locators[index]) onPage.set(line.backendNodeId, locators[index]); });
+  }
   const locatorByRef = new Map();
-  const snapshot = lines.map(line => {
+  const snapshot = lines.map((line, index) => {
     let text = line.text;
     if (line.baseLocator) {
-      const key = locatorIdentity(line.baseLocator);
-      const index = seen.get(key) ?? 0;
-      seen.set(key, index + 1);
-      const locator = (counts.get(key) ?? 0) > 1 ? `${line.baseLocator} >> nth=${index}` : line.baseLocator;
+      const locator = pageLines ? onPage.get(line.backendNodeId) : own[index];
       const shortRef = line.ref ? shortRefMap.get(line.ref) : undefined;
-      if (shortRef) locatorByRef.set(shortRef, locator);
-      text = buildLocatorLineText({ line, locator, shortRef });
+      if (shortRef && locator) locatorByRef.set(shortRef, locator);
+      text = buildLocatorLineText({ line, locator: locator ?? line.baseLocator, shortRef });
     }
     return line.hasChildren ? `${text}:` : text;
   }).join('\n');
@@ -368,7 +384,18 @@ export async function getAriaSnapshot({ context, page, cdp, locator, interactive
 
     // Short refs (e1, e2...) in document order, the names labels show
     const shortRefMap = new Map(refs.map((entry, index) => [entry.ref, `e${index + 1}`]));
-    const { snapshot: indented, locatorByRef } = finalizeSnapshotOutput(buildSnapshotLines(snapshotNodes), shortRefMap);
+    // A part of the page is counted against the whole page's lines.
+    let pageLines;
+    if (allowedBackendIds) {
+      const pageRoot = axNodes.find(node => getAxRole(node) === 'rootwebarea') ?? axNodes.find(node => getAxRole(node) === 'webarea') ?? axNodes.find(node => !node.parentId);
+      const everything = () => true;
+      const roots = pageRoot?.childIds?.map(childId => buildRawSnapshotTree({ nodeId: childId, axById, isNodeInScope: everything })).filter(Boolean) ?? [];
+      pageLines = buildSnapshotLines(roots.flatMap(node => filterSnapshotTree({
+        node, ancestorNames: [], labelContext: false, interactiveOnly, domByBackendId, promotedContentEditableIds,
+        createRefForNode: ({ role }) => INTERACTIVE_ROLES.has(role) ? 'page' : null,
+      }).nodes));
+    }
+    const { snapshot: indented, locatorByRef } = finalizeSnapshotOutput(buildSnapshotLines(snapshotNodes), shortRefMap, pageLines);
     // Ignored wrappers (html, body) indent everything; drop the common indent
     const lines = indented.split('\n');
     const common = Math.min(...lines.filter(Boolean).map(line => line.length - line.trimStart().length));

@@ -107,7 +107,8 @@ export function extractMarkdownInPage() {
         if (quoted) blocks.push(quoted.split('\n').map(line => `> ${line}`).join('\n'));
       } else if (tag === 'table') {
         flush();
-        const rows = [...child.querySelectorAll('tr')].map(row => [...row.children].map(cell => inlineText(cell).replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim()));
+        // Hidden rows are left out, and a hidden cell keeps its column, empty.
+        const rows = [...child.querySelectorAll('tr')].filter(row => !hidden(row) && !(row.parentElement && row.parentElement !== child && hidden(row.parentElement))).map(row => [...row.children].map(cell => hidden(cell) ? '' : inlineText(cell).replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim()));
         if (rows.length) {
           const width = Math.max(...rows.map(row => row.length));
           const line = row => `| ${[...row, ...Array(width - row.length).fill('')].join(' | ')} |`;
