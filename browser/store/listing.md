@@ -24,8 +24,10 @@ What goes into each field of the Developer Dashboard for the Chat with Work exte
 >
 > What it never does:
 > - Act on a tab outside its tab group, or on a site you didn't allow.
-> - Read or type into password, card or one-time code fields. They are blurred in its screenshots too.
-> - Run code a website or a server sends it. It does a fixed set of things, the ones above.
+> - Read or type into password, card or one-time code fields in its own actions. They are blurred in its screenshots too.
+> - Run code a website sends it.
+>
+> If you turn on scripts in Chat with Work Desktop (off by default), a short program you approve in Chat with Work (or that runs because you allowed everything in that chat) can also run in its tab group's pages, on your allowed sites. It runs in Chat with Work Desktop, not in the extension, and can read and change what those pages hold, password and card fields included. It still can't leave the tab group or your allowed sites, read cookies, upload files or press a button that pays.
 >
 > Stop in the extension's menu, or in Chat with Work Desktop, ends it at once. The extension and Chat with Work Desktop are open source: https://github.com/crmne/chatwithwork-desktop
 >
@@ -64,7 +66,7 @@ What goes into each field of the Developer Dashboard for the Chat with Work exte
 - **Web history**: the titles and addresses of tabs in its tab group.
 - **Personally identifiable information**, **Health information**, **Financial and payment information** and **Personal communications**: none of these is read on its own, but a page the person allows and asks about (a bank, a clinic, a webmail) can show them, and its text or screenshot then carries them.
 
-Not collected: authentication information (it never reads password or one-time code fields, and blurs them in screenshots), card numbers (it never reads card fields), location, user activity (it doesn't watch the person's clicks or keystrokes).
+Not collected: authentication information (its own actions never read password or one-time code fields, and blur them in screenshots; a script the person turned on and approved can read what a page holds, those fields included), card numbers (its own actions never read card fields), location, user activity (it doesn't watch the person's clicks or keystrokes).
 
 What happens to it: the extension sends it only to Chat with Work Desktop on the same computer, which passes it to the person's own Chat with Work (chatwithwork.com, or their organization's self-hosted server) for the chat that asked. It isn't sold, isn't used for anything but the single purpose, and isn't used for credit decisions.
 

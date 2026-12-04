@@ -109,7 +109,7 @@ export function render(app) {
     browser.enabled ? setting("Allow actions", "Click, type and navigate on permitted sites.",
       switchInput(browser.changes, changes => change(app, { cmd: "browser_changes", changes }), { label: "Allow actions in the browser", key: "browser-actions", disabled: view.busy })) : null,
     browser.enabled ? uploads(browser) : null,
-    browser.enabled ? setting("Allow scripts", "Lets Chat with Work run a short program in the tab group’s pages, each one approved in Chat with Work. Payments still ask on their own.",
+    browser.enabled ? setting("Allow scripts", "Lets Chat with Work run a short program in the tab group’s pages, approved in Chat with Work. It can read what they hold, password fields included. Payments still ask on their own.",
       switchInput(!!browser.scripts, scripts => change(app, { cmd: "browser_scripts", scripts }),
         { label: "Allow scripts in the browser", key: "browser-scripts", disabled: view.busy || (!browser.changes && !browser.scripts) })) : null,
     browser.enabled ? setting("Ask before browser actions", browser.ask_before_actions

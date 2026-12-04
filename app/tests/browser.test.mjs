@@ -113,7 +113,7 @@ test("scripts are off by default, need actions, and turn on through the guarded 
   const {app,browser}=fixture();
   let control=byKey(render(app),"browser-scripts");
   assert.equal(control.checked,false);assert.equal(control.disabled,true);
-  assert.ok(render(app).textContent.includes("Lets Chat with Work run a short program in the tab group’s pages, each one approved in Chat with Work. Payments still ask on their own."));
+  assert.ok(render(app).textContent.includes("Lets Chat with Work run a short program in the tab group’s pages, approved in Chat with Work. It can read what they hold, password fields included. Payments still ask on their own."));
   browser.changes=true;control=byKey(render(app),"browser-scripts");
   assert.equal(control.disabled,false);
   control.checked=true;control.fire("change");await flush();
