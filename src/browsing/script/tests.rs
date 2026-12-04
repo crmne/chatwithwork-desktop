@@ -537,3 +537,30 @@ async fn a_run_on_a_site_that_isnt_allowed_never_starts_the_script() {
     }
     assert_eq!(methods, ["script_begin", "script_cancel"]);
 }
+
+#[test]
+fn an_answer_is_cut_to_what_the_chat_may_still_read() {
+    let mut answer = json!({
+        "ended": "returned",
+        "value": "x".repeat(1_000),
+        "console": ["a".repeat(50), "b".repeat(50)],
+        "error": "e".repeat(10),
+    });
+    bound_to_allowance(&mut answer, 100);
+    assert!(read_chars(&answer) <= 100, "{}", read_chars(&answer));
+    assert_eq!(answer["ended"], "returned", "how it ended stays");
+    assert!(answer["cut"].is_string());
+    assert!(answer.get("console").is_none());
+
+    // A value that fits keeps its shape; the console takes what's left.
+    let mut answer = json!({ "ended": "returned", "value": {"n": 1}, "console": ["a".repeat(50), "b".repeat(50)] });
+    bound_to_allowance(&mut answer, 60);
+    assert_eq!(answer["value"], json!({"n": 1}));
+    assert!(read_chars(&answer) <= 60);
+    assert_eq!(answer["console"][0], "a".repeat(50));
+
+    // Within the allowance, nothing changes.
+    let mut answer = json!({ "ended": "returned", "value": 1 });
+    bound_to_allowance(&mut answer, 100);
+    assert!(answer.get("cut").is_none());
+}

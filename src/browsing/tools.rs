@@ -688,7 +688,9 @@ impl BrowserTools {
             Caller::BrowserAutomatic { .. } | Caller::LocalBrowser { approved: false }
         );
         if name == "browser_script" {
-            return self.script(args, caller, automatic, dry_run, chat).await;
+            return self
+                .script(args, caller, automatic, dry_run, chat, read_allowance)
+                .await;
         }
         let pointer = self.bridge.extension().is_some_and(|e| e.pointer);
         let positional = matches!(
@@ -851,6 +853,7 @@ impl BrowserTools {
         automatic: bool,
         dry_run: bool,
         chat: &str,
+        read_allowance: Option<usize>,
     ) -> Result<Answer, ToolError> {
         if matches!(
             caller,
@@ -969,6 +972,12 @@ impl BrowserTools {
         }
         if let Some(purchase) = ran.purchase {
             value["purchase"] = purchase;
+        }
+        // What the page gave back is cut to what the chat may still read;
+        // how the script ended stays, so a cut never reads as a failure
+        // that would have it run again.
+        if let Some(allowance) = read_allowance {
+            super::script::bound_to_allowance(&mut value, allowance);
         }
         if ran.ended == "needs_approval" {
             value["next"] = json!(

@@ -498,6 +498,66 @@ pub fn read_chars(answer: &Value) -> usize {
         + text("error")
 }
 
+/// Cut a script's answer to `allowance` characters of page content, as
+/// `read_chars` counts them: the value first, then the console, then the
+/// error. A value that doesn't fit becomes the start of its JSON text, and
+/// `cut` says so; the rest of the answer (how it ended, its tabs) stays.
+pub fn bound_to_allowance(answer: &mut Value, allowance: usize) {
+    if read_chars(answer) <= allowance {
+        return;
+    }
+    let Some(object) = answer.as_object_mut() else {
+        return;
+    };
+    let mut left = allowance;
+    if let Some(value) = object.get("value") {
+        let text = value.to_string();
+        let chars = text.chars().count();
+        if chars > left {
+            // A string is cut itself, anything else as its JSON text; the
+            // cut string's own quotes and escapes count, as read_chars
+            // counts them.
+            let source = value.as_str().map_or(text, str::to_string);
+            let mut keep = left;
+            let cut = loop {
+                let cut = Value::String(source.chars().take(keep).collect());
+                let size = cut.to_string().chars().count();
+                if size <= left || keep == 0 {
+                    break cut;
+                }
+                keep = keep.saturating_sub(size - left);
+            };
+            left = left.saturating_sub(cut.to_string().chars().count());
+            object.insert("value".into(), cut);
+        } else {
+            left -= chars;
+        }
+    }
+    if let Some(Value::Array(lines)) = object.get("console") {
+        let lines: Vec<String> = lines
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let kept = bound_console(lines, left);
+        left -= kept.iter().map(|l| l.chars().count()).sum::<usize>();
+        let kept: Vec<String> = kept.into_iter().filter(|l| !l.is_empty()).collect();
+        if kept.is_empty() {
+            object.remove("console");
+        } else {
+            object.insert("console".into(), json!(kept));
+        }
+    }
+    if let Some(Value::String(error)) = object.get("error") {
+        let kept: String = error.chars().take(left).collect();
+        object.insert("error".into(), Value::String(kept));
+    }
+    object.insert(
+        "cut".into(),
+        json!("What the script gave back was cut to what this chat may still read from pages; the script itself ran as `ended` says, so don't run it again for the rest."),
+    );
+}
+
 type Pending = BoxFuture<'static, (u64, Result<Value, ToolError>)>;
 
 /// The runner's stdin, written by a task of its own, so that a runner busy
