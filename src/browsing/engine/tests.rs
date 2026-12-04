@@ -802,7 +802,12 @@ fn scripts_need_their_runner_in_the_manifest() {
     assert!(scripted.runs_scripts());
     let script = scripted.script.as_ref().unwrap();
     assert!(!script.to_string_lossy().starts_with(r"\\?\"));
-    assert_eq!(script.parent().unwrap(), scripted.root);
+    // `root` may keep Windows' verbatim prefix; the runner's path is the
+    // same conversion of it, without one, so Node can use it.
+    assert_eq!(
+        script.parent().unwrap(),
+        crate::roots::canonical(&scripted.root).unwrap()
+    );
     // An engine that couldn't start under this computer's confinement.
     scripted.readiness.store(3, Ordering::Release);
     assert!(!scripted.runs_scripts());
