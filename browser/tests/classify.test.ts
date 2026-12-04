@@ -96,3 +96,11 @@ test("a control that submits and is named for paying or buying is a purchase", (
   assert.ok(purchaseReason(el({ tag: "a", role: "button", name: "Pay now", attrs: { href: "#" } })), "a link drawn as a button pays");
   assert.ok(purchaseReason(el({ tag: "a", role: "button", name: "Book now", attrs: { href: "#", role: "button" } })), "and so does one that books");
 });
+
+test("booking buttons pay in every language the checks know, links to them don't", () => {
+  const button = (name: string) => ({ tag: "button", attrs: { type: "button" }, role: "button", name });
+  for (const name of ["Reservar ahora", "Reserva ya", "Réserver", "Prenota ora", "Jetzt buchen", "Book now", "Reserve", "Boek nu", "Reserveer"]) {
+    assert.ok(purchaseReason(button(name)), name);
+  }
+  assert.equal(purchaseReason(el({ tag: "a", role: "link", name: "Reservar", attrs: { href: "/reservas" } })), null, "a link only opens the booking page");
+});

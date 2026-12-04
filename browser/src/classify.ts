@@ -78,6 +78,8 @@ const ACTION_STEMS = [
   // Spanish
   "comprar", "pagar", "pedir", "enviar", "publicar", "elimin", "borrar", "confirm", "transfer",
   "firmar", "reserv", "guardar",
+  // Dutch, the ones that pay or book
+  "boek nu", "betaal", "afreken", "bestel",
 ];
 
 // Links usually only navigate, so only the strongest words make one an
@@ -163,6 +165,7 @@ const PURCHASE_STEMS = [
   "acquist", "compra", "paga", "ordina", "prenota",
   "achet", "payer", "commander", "réserv",
   "comprar", "pagar", "pedir",
+  "boek nu", "betaal", "afreken", "bestel",
 ];
 const PURCHASE_RE = stemsRegex(PURCHASE_STEMS);
 
