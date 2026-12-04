@@ -512,13 +512,21 @@ fn descendants(root: u32, parents: &[(u32, u32)]) -> usize {
 
 /// Remove a run's home once it has ended. On Windows the files of the
 /// processes it left (ended when its container closed) are let go of a
-/// moment later, so it tries again for a few seconds.
+/// moment later, so it tries again for a few seconds. A folder the run made
+/// read-only (mbx's and Go's caches keep their finished builds so) can't be
+/// emptied, so its folders are made writable once and it tries again: on
+/// chalk every Rust run's home stayed behind, 1 to 2 GB each.
 fn remove_home(home: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(if cfg!(windows) { 5 } else { 0 });
+    let mut opened = false;
     loop {
         match std::fs::remove_dir_all(home) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !opened => {
+                opened = true;
+                open_folders(home);
+            }
             Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 tracing::warn!(error = %e.kind(), "a command's home wasn't removed");
@@ -526,6 +534,35 @@ fn remove_home(home: &std::path::Path) {
             }
         }
     }
+}
+
+/// Every folder under `dir`, `dir` included, made writable by its owner, so
+/// what's in it can be removed. Never through a link: a run's home links to
+/// the person's own sign-in folders, which stay as they are.
+fn open_folders(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if !meta.file_type().is_dir() {
+            return;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    open_folders(&entry.path());
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// The run's own home and temporary folder, private to this user (on
@@ -599,6 +636,36 @@ fn make_home(plan: &Plan) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_with_read_only_folders_goes_and_what_it_links_to_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        std::fs::create_dir_all(mine.join("sign-in")).unwrap();
+        std::fs::set_permissions(mine.join("sign-in"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let home = dir.path().join("home");
+        let kept = home.join(".cache/mbx/out-dirs/v1/abc");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("lib.rmeta"), "built").unwrap();
+        std::os::unix::fs::symlink(mine.join("sign-in"), home.join(".claude")).unwrap();
+        for read_only in [kept.as_path(), kept.parent().unwrap()] {
+            std::fs::set_permissions(read_only, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        remove_home(&home);
+
+        assert!(!home.exists());
+        let mode = std::fs::metadata(mine.join("sign-in"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o500, "a linked folder is never changed");
+        std::fs::set_permissions(mine.join("sign-in"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
 
     #[test]
     fn the_parent_is_read_past_a_name_with_parentheses() {
