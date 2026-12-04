@@ -91,3 +91,13 @@ test('screenshots come back as images', async () => {
   expect(run.result.images[0].data.length).toBeGreaterThan(1000);
   await page.close();
 });
+
+test('scripts in a row on the same tab each reach the page', async () => {
+  const { tab, page } = await open();
+  for (const n of [1, 2, 3]) {
+    const run = await scriptRun(setup, tab, `return await page.evaluate((n) => document.title + n, ${n});`);
+    expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+    expect(run.result.value).toBe(`Shop${n}`);
+  }
+  await page.close();
+});

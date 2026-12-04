@@ -299,9 +299,11 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
       return {};
     case "Target.getBrowserContexts":
       return { browserContextIds: [] };
+    // Chrome announces the targets it attaches to before it answers, and
+    // Playwright counts on it: the tabs are announced first.
     case "Target.setAutoAttach":
       run.autoAttach = true;
-      setTimeout(() => { for (const tabId of run.tabs.keys()) void announce(run, tabId); }, 0);
+      for (const tabId of run.tabs.keys()) await announce(run, tabId);
       return {};
     case "Target.attachToTarget": {
       const tabId = tabOfTarget(params.targetId);
@@ -448,7 +450,13 @@ async function finishRun(run: Run, why: string): Promise<{ ended?: object }> {
     }
     await send(tabId, "Runtime.removeBinding", { name: run.binding }, { existingOnly: true, cleanup: true }).catch(() => {});
   }
-  for (const tabId of run.tabs.keys()) hold(tabId, false);
+  // What the script turned on goes off again: Chrome announces a tab's
+  // execution contexts only when Runtime is turned on, so the next script
+  // on the tab learns them afresh, and stops collecting its requests.
+  for (const tabId of run.tabs.keys()) {
+    for (const method of ["Runtime.disable", "Network.disable"]) await send(tabId, method, {}, { existingOnly: true, cleanup: true }).catch(() => {});
+    hold(tabId, false);
+  }
   return run.ended ? { ended: run.ended } : {};
 }
 

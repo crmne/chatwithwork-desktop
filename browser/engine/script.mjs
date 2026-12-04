@@ -207,16 +207,37 @@ function finish(outcome, value, error, lines, images, kept) {
   };
 }
 
+// Replies and events reach Playwright in the order they came, each in a
+// task of its own, as its own pipe transport delivers them: a reply handed
+// over in a microtask while the next event went at once let the event
+// overtake it, and Playwright dropped a page's first execution context
+// that arrived before the frame tree it belongs to.
+const inbound = [];
+let draining = false;
+function inOrder(deliver) {
+  inbound.push(deliver);
+  if (!draining) { draining = true; setImmediate(drain); }
+}
+function drain() {
+  const deliver = inbound.shift();
+  if (deliver && !finished) deliver();
+  if (inbound.length) setImmediate(drain);
+  else draining = false;
+}
+
 function message(value) {
   if (!value || typeof value !== 'object') return fail('invalid_argument');
   if (value.type === 'cancel') { ended ??= { code: 'browser_stopped' }; abort?.(); return; }
   if (value.type === 'reply') {
     const wait = pending.get(value.id); if (!wait) return fail('invalid_argument');
-    pending.delete(value.id); wait.resolve(value); return;
+    pending.delete(value.id); inOrder(() => wait.resolve(value)); return;
   }
   if (value.type === 'event') {
-    if (receiveEvent) receiveEvent(value.message);
-    else if (queue.length < 1024) queue.push(value.message);
+    if (inbound.length >= 65_536) return fail('too_large');
+    inOrder(() => {
+      if (receiveEvent) receiveEvent(value.message);
+      else if (queue.length < 1024) queue.push(value.message);
+    });
     return;
   }
   if (value.type !== 'call' || started) return fail('invalid_argument');
