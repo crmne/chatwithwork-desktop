@@ -164,8 +164,17 @@ async function retryCleanup(tabId: number): Promise<void> {
   // Cleanups tied to an attachment that has ended (Stop, or the tab let go)
   // have nothing left to clean, and must not attach again.
   if (!sessions.has(tabId)) entry.works = entry.works.filter((item) => !item.existingOnly);
-  // Nor may one attach afresh to a tab the person took out of the group.
-  if (!sessions.has(tabId) && entry.works.length && !await inOurGroup(tabId)) entry.works = [];
+  // Nor may one attach afresh to a tab the person took out of the group;
+  // when that can't be told now, the work waits for the next try.
+  if (!sessions.has(tabId) && entry.works.length) {
+    const grouped = await inOurGroup(tabId);
+    if (grouped === false) entry.works = [];
+    else if (grouped === undefined) {
+      if (Date.now() < entry.until && !closedTabs.has(tabId)) entry.timer = setTimeout(() => void retryCleanup(tabId), RETRY_EVERY_MS);
+      else deferred.delete(tabId);
+      return;
+    }
+  }
   if (!entry.works.length) {
     deferred.delete(tabId);
     return;
@@ -191,12 +200,13 @@ async function retryCleanup(tabId: number): Promise<void> {
   else deferred.delete(tabId);
 }
 
-async function inOurGroup(tabId: number): Promise<boolean> {
+// Whether the tab is in the group, or undefined when the browser couldn't say.
+async function inOurGroup(tabId: number): Promise<boolean | undefined> {
   try {
     const [tab, groups] = await Promise.all([chrome.tabs.get(tabId), ourGroupIds()]);
     return groups.has(tab.groupId);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -220,7 +230,8 @@ async function attach(tabId: number, options: SendOptions = {}): Promise<void> {
   const work = (async () => {
     try {
       await chrome.debugger.attach({ tabId }, "1.3").catch(async (error) => {
-        if (!restrictedFrameError(error) || options.cleanup || !await removeRestrictedFrames(tabId)) throw error;
+        // Stop pressed while the attachment was pending: nothing is removed.
+        if (!restrictedFrameError(error) || options.cleanup || halted || !await removeRestrictedFrames(tabId)) throw error;
         // Stop while the frames were being removed: no new attachment.
         if (halted && !options.cleanup) throw browserStopped();
         await chrome.debugger.attach({ tabId }, "1.3");
