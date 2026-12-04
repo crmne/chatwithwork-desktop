@@ -4,6 +4,7 @@
 
 import { pageStartedDownload } from "./downloads.js";
 import { browserStopped, ToolError } from "./errors.js";
+import { ourGroupIds } from "./group.js";
 import { NOT_RESPONDING, PROBE_TIMEOUT_MS, Responsiveness } from "./responsive.js";
 
 const IDLE_DETACH_MS = 60_000;
@@ -163,6 +164,8 @@ async function retryCleanup(tabId: number): Promise<void> {
   // Cleanups tied to an attachment that has ended (Stop, or the tab let go)
   // have nothing left to clean, and must not attach again.
   if (!sessions.has(tabId)) entry.works = entry.works.filter((item) => !item.existingOnly);
+  // Nor may one attach afresh to a tab the person took out of the group.
+  if (!sessions.has(tabId) && entry.works.length && !await inOurGroup(tabId)) entry.works = [];
   if (!entry.works.length) {
     deferred.delete(tabId);
     return;
@@ -186,6 +189,15 @@ async function retryCleanup(tabId: number): Promise<void> {
   if (halted) await detach(tabId);
   if (Date.now() < entry.until && !closedTabs.has(tabId)) entry.timer = setTimeout(() => void retryCleanup(tabId), RETRY_EVERY_MS);
   else deferred.delete(tabId);
+}
+
+async function inOurGroup(tabId: number): Promise<boolean> {
+  try {
+    const [tab, groups] = await Promise.all([chrome.tabs.get(tabId), ourGroupIds()]);
+    return groups.has(tab.groupId);
+  } catch {
+    return false;
+  }
 }
 
 const closedTabs = new Set<number>();
