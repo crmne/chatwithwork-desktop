@@ -1363,7 +1363,8 @@ impl LocalFiles {
                 let Some(tools) = self.browser() else {
                     unreachable!("checked against the tool names")
                 };
-                let allowance = if browser == "browser_read" {
+                // A script's value and console are page content too.
+                let allowance = if browser == "browser_read" || browser == "browser_script" {
                     Some(
                         self.inner
                             .limiter
@@ -1379,6 +1380,13 @@ impl LocalFiles {
                     self.inner
                         .limiter
                         .record_read(chat, &ReadScope::Global, text.chars().count());
+                }
+                if browser == "browser_script" {
+                    self.inner.limiter.record_read(
+                        chat,
+                        &ReadScope::Global,
+                        crate::browsing::script::read_chars(&answer.value),
+                    );
                 }
                 Ok(Output::Browser(answer))
             }

@@ -100,6 +100,36 @@ fn the_runners_result_is_checked_field_by_field() {
 }
 
 #[test]
+fn the_value_and_console_are_bounded_together() {
+    // Two hundred lines of 2,000 characters fit the runner's frame, but
+    // never come back whole: the console gets what the value leaves.
+    let lines: Vec<String> = (0..200).map(|_| "x".repeat(2_000)).collect();
+    let ran = parse_result(&json!({
+        "ended": "returned", "value": "y".repeat(9_000), "console": lines, "images": [],
+    }))
+    .unwrap();
+    let console: usize = ran.console.iter().map(|l| l.chars().count()).sum();
+    assert_eq!(console, MIN_CONSOLE.max(MAX_RESULT - 9_002));
+    assert!(read_chars(&json!({"value": ran.value, "console": ran.console})) <= MAX_RESULT);
+    // A value past the runner's own bound means the runner isn't ours.
+    assert!(
+        parse_result(&json!({"ended": "returned", "value": "y".repeat(20_000), "images": []}))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_scripts_value_console_and_error_are_charged_as_reads() {
+    assert_eq!(
+        read_chars(
+            &json!({"value": {"a": "bc"}, "console": ["hi", "there"], "error": "boom", "ended": "returned"})
+        ),
+        r#"{"a":"bc"}"#.len() + 2 + 5 + 4
+    );
+    assert_eq!(read_chars(&json!({"ended": "returned"})), 0);
+}
+
+#[test]
 fn the_extensions_verdict_wins() {
     let policy = Policy {
         sites: vec!["shop.example".into()],

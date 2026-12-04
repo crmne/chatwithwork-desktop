@@ -38,6 +38,13 @@ const MAX_COMMANDS: u64 = 50_000;
 const MAX_IN_FLIGHT: usize = 1024;
 const MAX_IMAGES: usize = 6;
 const MAX_CONSOLE: usize = 200;
+/// The value and the console together, in characters, as the runner
+/// bounds them (`script.mjs`, `MAX_RESULT`): the value up to 10,000 and the
+/// console what's left, at least 2,000. A little more is allowed for the
+/// marks the runner adds where it cut.
+const MAX_RESULT: usize = 12_000;
+const MIN_CONSOLE: usize = 2_000;
+const MAX_VALUE: usize = 10_100;
 /// The daemon's own clock is the script's, plus this.
 const SLACK: Duration = Duration::from_secs(5);
 /// Loading Node and Playwright, before anything reaches the browser.
@@ -423,9 +430,20 @@ fn parse_result(result: &Value) -> Result<Ran, ToolError> {
         Some(Value::String(_)) => None,
         Some(_) => return Err(failed()),
     };
+    let value = object.get("value").cloned().filter(|_| ended == "returned");
+    let value_chars = value
+        .as_ref()
+        .map_or(0, |value| value.to_string().chars().count());
+    if value_chars > MAX_VALUE {
+        return Err(failed());
+    }
+    let console = bound_console(
+        console,
+        MAX_RESULT.saturating_sub(value_chars).max(MIN_CONSOLE),
+    );
     Ok(Ran {
         url: String::new(),
-        value: object.get("value").cloned().filter(|_| ended == "returned"),
+        value,
         state: state.filter(|_| ended == "returned"),
         ended,
         error: text("error", 4_000)?,
@@ -436,6 +454,48 @@ fn parse_result(result: &Value) -> Result<Ran, ToolError> {
         tabs: Vec::new(),
         commands: 0,
     })
+}
+
+/// Console lines up to `budget` characters in all: the rest is left out.
+fn bound_console(lines: Vec<String>, budget: usize) -> Vec<String> {
+    let mut used = 0;
+    let mut kept = Vec::new();
+    for line in lines {
+        let chars = line.chars().count();
+        if used + chars > budget {
+            kept.push(line.chars().take(budget - used).collect());
+            break;
+        }
+        used += chars;
+        kept.push(line);
+    }
+    kept
+}
+
+/// The characters of page content a script's answer carries (its value,
+/// console and error), charged to the chat's reading allowance as a read's
+/// text is.
+pub fn read_chars(answer: &Value) -> usize {
+    let text = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_str)
+            .map_or(0, |t| t.chars().count())
+    };
+    answer
+        .get("value")
+        .map_or(0, |value| value.to_string().chars().count())
+        + answer
+            .get("console")
+            .and_then(Value::as_array)
+            .map_or(0, |lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|l| l.chars().count())
+                    .sum()
+            })
+        + text("error")
 }
 
 type Pending = BoxFuture<'static, (u64, Result<Value, ToolError>)>;

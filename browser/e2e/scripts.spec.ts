@@ -229,6 +229,30 @@ test("a click the script's page code fires after it ended is still stopped", asy
   await page.close();
 });
 
+test('console output is bounded with the value', async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `for (let i = 0; i < 300; i++) console.log('x'.repeat(2000)); return 'y'.repeat(20000);`);
+  expect(run.result.ended, JSON.stringify(run.result).slice(0, 500)).toBe('returned');
+  const total = JSON.stringify(run.result.value).length + (run.result.console ?? []).join('\n').length;
+  expect(total).toBeLessThanOrEqual(12_500);
+  await page.close();
+});
+
+test("the runner can't signal other processes", async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    const proc = page.constructor.constructor('return process')();
+    const os = proc.getBuiltinModule ? proc.getBuiltinModule('node:os') : null;
+    let signalled = false, reprioritised = false;
+    try { proc.kill(proc.ppid, 0); signalled = true; } catch {}
+    try { os.setPriority(proc.ppid, os.getPriority(proc.ppid)); reprioritised = true; } catch {}
+    return { signalled, reprioritised };
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+  expect(run.result.value).toEqual({ signalled: false, reprioritised: false });
+  await page.close();
+});
+
 test('scripts in a row on the same tab each reach the page', async () => {
   const { tab, page } = await open();
   for (const n of [1, 2, 3]) {

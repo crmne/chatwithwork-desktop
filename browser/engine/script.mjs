@@ -5,6 +5,12 @@
 // workers, no addons) and relays its CDP, through the extension's filter,
 // over stdin and stdout; nothing else leaves.
 //
+// The script runs in a `vm` context, which keeps its globals apart but is
+// not a boundary: any object handed in (page, context) leads back to this
+// process (`page.constructor.constructor('return process')()`). What holds
+// is the permission model, the extension's filter, and the calls taken
+// away below, which the permission model doesn't cover.
+//
 // Shaped after Playwriter's `execute` tool (playwriter/src/executor.ts and
 // mcp.ts, MIT, Copyright (c) 2026 Tommy D. Rossi,
 // https://github.com/remorses/playwriter at 530eebc): the script is the body
@@ -23,10 +29,23 @@ const { CRBrowser } = require(join(root, 'lib/server/chromium/crBrowser.js'));
 const { Connection } = require(join(root, 'lib/client/connection.js'));
 const { nodePlatform } = require(join(root, 'lib/server/utils/nodePlatform.js'));
 
+// Node's permission model doesn't cover signals or other processes'
+// priorities: a script that reaches `process` can't use them either.
+const refusedCall = () => { throw Error('not available to scripts'); };
+for (const name of ['kill', '_kill', '_debugProcess', '_debugEnd']) delete process[name];
+const os = require('node:os');
+os.setPriority = refusedCall;
+
 const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_TOTAL = 256 * 1024 * 1024;
-// Playwriter's MAX_EXECUTE_OUTPUT_LENGTH and per-line console bound.
+// Playwriter's MAX_EXECUTE_OUTPUT_LENGTH and per-line console bound. The
+// value and the console together come back at most MAX_RESULT characters:
+// the value up to MAX_OUTPUT, the console what's left (at least
+// MIN_CONSOLE). The daemon checks the same and charges them to the chat's
+// reading allowance.
 const MAX_OUTPUT = 10_000;
+const MAX_RESULT = 12_000;
+const MIN_CONSOLE = 2_000;
 const MAX_LINES = 200;
 const MAX_IMAGES = 6;
 const MAX_STATE = 256 * 1024;
@@ -195,13 +214,34 @@ async function run(call) {
   }
 }
 
+// Console lines up to `budget` characters in all, the last one cut, and a
+// line saying how many were left out.
+function boundLines(lines, budget) {
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length > budget) {
+      const room = budget - used;
+      if (room > 40) kept.push(line.slice(0, room - 20) + ' [... cut ...]');
+      kept.push(`[... ${lines.length - kept.length} more console lines left out ...]`);
+      break;
+    }
+    kept.push(line);
+    used += line.length;
+  }
+  return kept;
+}
+
 function finish(outcome, value, error, lines, images, kept) {
+  const shown = value !== undefined ? plain(value) : undefined;
+  const valueLength = shown === undefined ? 0 : JSON.stringify(shown).length;
+  const consoleLines = boundLines(lines, Math.max(MIN_CONSOLE, MAX_RESULT - valueLength));
   return {
     ended: ended?.code === 'needs_approval' ? 'needs_approval' : ended?.code === 'site_not_allowed' ? 'stopped' : outcome,
-    ...(value !== undefined ? { value: plain(value) } : {}),
+    ...(shown !== undefined ? { value: shown } : {}),
     ...(error ? { error } : {}),
     ...(ended?.message && outcome !== 'returned' ? { reason: ended.message } : {}),
-    ...(lines.length ? { console: lines } : {}),
+    ...(consoleLines.length ? { console: consoleLines } : {}),
     images: images.slice(0, MAX_IMAGES).map((image) => ({ mime_type: image.mime_type ?? image.mimeType ?? 'image/jpeg', data: image.data })),
     ...(kept !== undefined ? { state: kept } : {}),
   };
