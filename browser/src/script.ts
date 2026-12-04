@@ -17,11 +17,26 @@
 
 import { allowedTab, blurredWhile, only, type Method, type Params, type Policy } from "./actions.js";
 import { allowedChanges, described, PAYMENT_FORM, PAYS, purchaseOf, surfaceFacts, type Target } from "./changes.js";
-import { callOn, hold, isHalted, send } from "./cdp.js";
+import { callOn, hold, isHalted, isolatedContext, relatedNode, send } from "./cdp.js";
 import { CLASSIFY_IN_PAGE, isSensitiveField } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { addToGroup, groupTabs, ourGroupIds, resolveTab } from "./group.js";
 import { siteAllowed } from "./sites.js";
+
+// Whether a context announced to the script may be its: a page's own world
+// or one the script made, on an allowed site or an opaque origin (no site's
+// data), and never the extension's or another extension's world.
+function contextAllowed(run: Run, context: { name?: unknown; origin?: unknown; auxData?: { type?: unknown } } | undefined): boolean {
+  if (!context || ownWorld(context.name)) return false;
+  const mine = context.auxData?.type === "default" || (typeof context.name === "string" && run.scriptWorlds.has(context.name));
+  const origin = String(context.origin ?? "");
+  return mine && (origin === "" || origin === "null" || origin === "://" || allowed(run, origin));
+}
+
+// The worlds the extension judges in: its own single actions' (cdp.ts) and
+// each run's guard. A script never sees, names or reaches them.
+const OWN_WORLD = "Chat with Work";
+const ownWorld = (name: unknown) => typeof name === "string" && (name === OWN_WORLD || name.toLowerCase().startsWith("cww-"));
 
 interface FrameTree { frame: { id: string }; childFrames?: FrameTree[] }
 interface Command { id: number; method: string; params?: Record<string, any>; sessionId?: string }
@@ -48,6 +63,21 @@ interface Run {
   commands: number;
   // Whether the helper was ever told about a tab it hasn't seen yet.
   opened: Set<number>;
+  // The execution contexts the script may use, by tab: the pages' own
+  // worlds on allowed sites and the worlds it made itself, never the
+  // extension's or another extension's.
+  contexts: Map<number, Set<number>>;
+  uniqueContexts: Set<string>;
+  // The isolated worlds the script named itself (Playwright's utility world).
+  scriptWorlds: Set<string>;
+  // Its init scripts, removed when it ends.
+  initScripts: Map<number, Set<string>>;
+  // Where each request went, so only an allowed site's bodies are read.
+  requests: Map<string, string>;
+  // The points of the touch in progress, judged again when it ends.
+  touches: Map<number, { x: number; y: number }[]>;
+  // Set while a press is judged: other commands wait for it.
+  judging?: Promise<void>;
 }
 
 const MAX_COMMANDS = 50_000;
@@ -57,6 +87,7 @@ let emit: (event: unknown) => void = () => {};
 export function scriptEvents(callback: (event: unknown) => void): void { emit = callback; }
 
 const sessionOf = (tabId: number) => `cww-script-tab-${tabId}`;
+const BROWSER_SESSION = "cww-script-browser";
 // Chrome's own target ids, which Playwright needs (a page's main frame id
 // is its target id).
 const targetIds = new Map<number, string>();
@@ -86,10 +117,13 @@ async function targetInfo(tabId: number): Promise<object> {
 
 // The in-page half of the purchase rule, for what a script does without
 // input: a click() or requestSubmit() it calls from page code. Untrusted
-// events on a control that pays, or a submit of a form that asks for card
-// details, are stopped and reported. Trusted input is judged before it's
-// sent (`judgePress`); a page's own form.submit() or fetch() can't be seen
-// here, which the card's warning says.
+// events on a control that pays, and any submit of a form that asks for
+// card details or by a control that pays, are stopped and reported.
+// Trusted input is judged before it's sent (`stopIfPays`); a page's own
+// form.submit() or fetch() can't be seen here, which the card's warning
+// says. Untrusted clicks and submits stay guarded for the document's life,
+// since timers the script left in the page can fire after it ended; the
+// person's own presses are judged only while the script runs.
 function guardSource(binding: string, until: number): string {
   return `(() => {
   if (globalThis.__cwwScriptGuardOn) return;
@@ -107,12 +141,14 @@ function guardSource(binding: string, until: number): string {
   const stop = (event, el, why) => {
     event.preventDefault(); event.stopImmediatePropagation();
     const detail = { why, name: String(el && (el.getAttribute("aria-label") || el.textContent) || "").replace(/\\s+/g, " ").trim().slice(0, 80) };
+    if (!running()) return;
     globalThis.__cwwScriptStopped = detail;
-    try { globalThis[${JSON.stringify(binding)}](JSON.stringify({ why, name: String(el && (el.getAttribute("aria-label") || el.textContent) || "").replace(/\\s+/g, " ").trim().slice(0, 80) })); } catch {}
+    try { globalThis[${JSON.stringify(binding)}](JSON.stringify(detail)); } catch {}
   };
   const CONTROL = "button, a, input, [role=button], [role=link], [role=menuitem], summary";
+  const running = () => Date.now() <= until && !globalThis.__cwwScriptRunOver;
   addEventListener("click", (event) => {
-    if (event.isTrusted || Date.now() > until || globalThis.__cwwScriptGuardOff) return;
+    if (event.isTrusted) return;
     const el = event.target instanceof Element ? event.target.closest(CONTROL) || event.target : null;
     if (!el) return;
     const f = facts(el);
@@ -120,10 +156,9 @@ function guardSource(binding: string, until: number): string {
     if (verdict.purchase || (verdict.submits && paymentForm.call(el))) stop(event, el, "click");
   }, true);
   addEventListener("submit", (event) => {
-    if (Date.now() > until || globalThis.__cwwScriptGuardOff) return;
+    if (event.isTrusted && !running()) return;
     const form = event.target;
     const submitter = event.submitter;
-    if (event.isTrusted && !submitter) return;
     if ((submitter && classify(facts(submitter)).purchase) || (form instanceof HTMLFormElement && paymentForm.call(form.elements[0] || form))) stop(event, submitter || form, "submit");
   }, true);
 })()`;
@@ -180,27 +215,45 @@ function end(run: Run, code: string, text: string, purchase?: object): void {
   message(run, "Cww.scriptEnded", { code, message: text });
 }
 
-// Whether a press or Enter at what it lands on pays: then the run ends
-// before it's sent.
-async function stopIfPays(run: Run, tabId: number, backendNodeId: number | undefined): Promise<void> {
-  if (backendNodeId === undefined) return;
-  // The control the press activates: the node itself, or the closest
-  // button, link or labelled control around it.
-  const resolved = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId });
-  const { result } = await send<{ result: { objectId?: string } }>(tabId, "Runtime.callFunctionOn", {
-    objectId: resolved.object.objectId,
-    functionDeclaration: `function () { const el = this.nodeType === 1 ? this : this.parentElement; return el && (el.closest("button, a[href], input, select, summary, label, [role=button], [role=link], [role=menuitem], [role=option], [role=tab], [onclick]") || el); }`,
-    returnByValue: false,
-  });
-  if (!result.objectId) return;
-  const { node } = await send<{ node: { backendNodeId: number } }>(tabId, "DOM.describeNode", { objectId: result.objectId });
-  const facts = await surfaceFacts(tabId, node.backendNodeId);
-  // A payment provider's own frame is where card details go.
-  if (["iframe", "frame"].includes(facts.tag) && /stripe|adyen|braintree|paypal|checkout|payment|klarna/i.test(`${facts.attrs.src ?? ""} ${facts.attrs.title ?? ""} ${facts.attrs.name ?? ""}`)) {
-    end(run, "needs_approval", PAYS, { target: described(facts) });
-    throw new ToolError("needs_approval", PAYS);
+// A press the relay can't judge isn't sent.
+function unjudged(why: string): never {
+  throw new ToolError("operation_refused", `${why}, so scripts can't press there; nothing was pressed`);
+}
+
+// The control a press activates: the node itself, or the closest button,
+// link or labelled control around it. Run in the extension's world, where
+// the page's own scripts can't change what closest() answers.
+const CONTROL = `function () { const el = this.nodeType === 1 ? this : this.parentElement; return el && (el.closest("button, a[href], input, select, summary, label, [role=button], [role=link], [role=menuitem], [role=option], [role=tab], [onclick]") || el); }`;
+
+// What a press at (x, y) of the tab's main frame lands on, or a refusal:
+// nothing there, a frame (another process, or a document whose world the
+// relay doesn't judge in) or a node it can't resolve.
+async function pressedAt(tabId: number, x: unknown, y: unknown): Promise<number> {
+  if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) unjudged("that press has no position");
+  const hit = await send<{ backendNodeId?: number; frameId?: string }>(tabId, "DOM.getNodeForLocation", {
+    x: Math.round(x), y: Math.round(y), includeUserAgentShadowDOM: false, ignorePointerEventsNone: false,
+  }).catch(() => unjudged("nothing of the page could be found at that point"));
+  if (hit.backendNodeId === undefined) unjudged("nothing of the page is at that point");
+  if (hit.frameId && hit.frameId !== targetIds.get(tabId)) unjudged("that point is inside a frame");
+  return hit.backendNodeId;
+}
+
+// Whether a press on `backendNodeId`, or Enter or Space with it focused,
+// pays: then the run ends before it's sent. Everything is judged in the
+// extension's own world, and what can't be judged is refused.
+async function stopIfPays(run: Run, tabId: number, backendNodeId: number): Promise<void> {
+  const control = await relatedNode(tabId, backendNodeId, CONTROL).catch(() => unjudged("what that press lands on couldn't be checked"));
+  const facts = await surfaceFacts(tabId, control ?? backendNodeId);
+  // What a frame shows can't be judged from here; a payment provider's own
+  // frame is where card details go.
+  if (["iframe", "frame", "object", "embed", "portal", "fencedframe"].includes(facts.tag)) {
+    if (/stripe|adyen|braintree|paypal|checkout|payment|klarna/i.test(`${facts.attrs.src ?? ""} ${facts.attrs.title ?? ""} ${facts.attrs.name ?? ""}`)) {
+      end(run, "needs_approval", PAYS, { target: described(facts) });
+      throw new ToolError("needs_approval", PAYS);
+    }
+    unjudged("that press lands in a frame");
   }
-  const t: Target = { tabId, backendNodeId: node.backendNodeId, facts };
+  const t: Target = { tabId, backendNodeId: control ?? backendNodeId, facts };
   const pays = await purchaseOf(tabId, t);
   if (pays.purchase) {
     end(run, "needs_approval", PAYS, { target: described(facts), ...(pays.amount ? { amount: pays.amount } : {}) });
@@ -208,37 +261,76 @@ async function stopIfPays(run: Run, tabId: number, backendNodeId: number | undef
   }
 }
 
-async function focusedNode(tabId: number): Promise<number | undefined> {
+// The focused element, through open shadow roots, read in the extension's
+// world, where the page can't change what activeElement answers.
+async function focusedNode(tabId: number): Promise<number> {
+  const contextId = await isolatedContext(tabId).catch(() => unjudged("the focused element couldn't be checked"));
   const { result } = await send<{ result: { objectId?: string; subtype?: string } }>(tabId, "Runtime.evaluate", {
-    expression: `(() => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return el; })()`,
-    returnByValue: false,
-  });
-  if (!result.objectId || result.subtype !== "node") return undefined;
-  const { node } = await send<{ node: { backendNodeId: number } }>(tabId, "DOM.describeNode", { objectId: result.objectId });
-  return node.backendNodeId;
+    expression: `(() => { let el = document.activeElement || document.body || document.documentElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; return el; })()`,
+    contextId, returnByValue: false,
+  }).catch(() => unjudged("the focused element couldn't be checked"));
+  if (!result.objectId || result.subtype !== "node") unjudged("the focused element couldn't be checked");
+  try {
+    const { node } = await send<{ node: { backendNodeId: number } }>(tabId, "DOM.describeNode", { objectId: result.objectId });
+    return node.backendNodeId;
+  } finally {
+    await send(tabId, "Runtime.releaseObject", { objectId: result.objectId }).catch(() => {});
+  }
+}
+
+// Whether a key event is Enter, however it's spelled, which submits a
+// field's form and activates a button.
+function enterKey(params: Record<string, any>): boolean {
+  const text = `${params.text ?? ""}${params.unmodifiedText ?? ""}`;
+  return params.key === "Enter" || params.code === "Enter" || params.code === "NumpadEnter" || /[\r\n]/.test(text)
+    || params.windowsVirtualKeyCode === 13 || params.nativeVirtualKeyCode === 13
+    || (Array.isArray(params.commands) && params.commands.some((c: unknown) => /^insert(newline|linebreak|paragraph)/i.test(String(c))));
+}
+
+// Whether it's Enter or Space, which activate what's focused. Every event
+// of the key is judged: Space clicks a button when it's released.
+function pressKey(params: Record<string, any>): boolean {
+  const text = `${params.text ?? ""}${params.unmodifiedText ?? ""}`;
+  return enterKey(params) || params.key === " " || params.key === "Spacebar" || params.code === "Space" || text.includes(" ")
+    || params.windowsVirtualKeyCode === 32 || params.nativeVirtualKeyCode === 32;
 }
 
 async function judgeKeys(run: Run, tabId: number, method: string, params: Record<string, any>): Promise<void> {
   const typing = method === "Input.insertText" || method === "Input.imeSetComposition"
-    || (method === "Input.dispatchKeyEvent" && typeof params.text === "string" && params.text !== "" && params.text !== "\r");
-  const enter = method === "Input.dispatchKeyEvent" && ["keyDown", "rawKeyDown", "char"].includes(params.type)
-    && (params.key === "Enter" || params.code === "Enter" || params.text === "\r" || params.key === " " || params.code === "Space");
-  if (!typing && !enter) return;
+    || (method === "Input.dispatchKeyEvent" && typeof params.text === "string" && params.text.replace(/[\r\n]/g, "") !== "");
+  const press = method === "Input.dispatchKeyEvent" && pressKey(params);
+  if (!typing && !press) return;
   const focused = await focusedNode(tabId);
-  if (focused === undefined) return;
   const facts = await surfaceFacts(tabId, focused);
   if (typing && (isSensitiveField(facts) || ["iframe", "frame"].includes(facts.tag))) {
     end(run, "sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
     throw new ToolError("sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
   }
-  if (!enter) return;
+  if (!press) return;
   // Enter in a field of a form that asks for card details sends it.
-  if (facts.tag === "input" && (params.key === "Enter" || params.code === "Enter" || params.text === "\r")
-    && await callOn<boolean>(tabId, focused, PAYMENT_FORM).catch(() => false)) {
+  if (facts.tag === "input" && enterKey(params) && await callOn<boolean>(tabId, focused, PAYMENT_FORM).catch(() => unjudged("the focused field's form couldn't be checked"))) {
     end(run, "needs_approval", PAYS, { target: described(facts) });
     throw new ToolError("needs_approval", PAYS);
   }
   await stopIfPays(run, tabId, focused);
+}
+
+// Every press is judged where it lands: the mouse when it's pressed and
+// again when it's released (a page can change what's under it in between),
+// a touch when it starts, moves and ends.
+async function judgeInput(run: Run, tabId: number, method: string, params: Record<string, any>): Promise<void> {
+  if (method === "Input.dispatchMouseEvent" && (params.type === "mousePressed" || params.type === "mouseReleased")) {
+    await stopIfPays(run, tabId, await pressedAt(tabId, params.x, params.y));
+  }
+  if (method === "Input.dispatchTouchEvent") {
+    const points: { x: number; y: number }[] = params.type === "touchEnd" ? run.touches.get(tabId) ?? [] : (params.touchPoints ?? []);
+    if (points.length > 5) unjudged("that touch has too many points");
+    if (params.type === "touchStart" || params.type === "touchMove") run.touches.set(tabId, points.map((p) => ({ x: p.x, y: p.y })));
+    if (params.type === "touchEnd" || params.type === "touchCancel") run.touches.delete(tabId);
+    if (params.type !== "touchCancel") for (const point of points) await stopIfPays(run, tabId, await pressedAt(tabId, point.x, point.y));
+  }
+  await guardStopped(run);
+  await judgeKeys(run, tabId, method, params);
 }
 
 // The filter (docs/browser-scripts.md, "What a script can reach").
@@ -256,7 +348,49 @@ function refused(why: string): never {
   throw new ToolError("operation_refused", why);
 }
 
-async function sessionCommand(run: Run, tabId: number, method: string, params: Record<string, any>): Promise<unknown> {
+// Every execution context and remote object a command names must be one
+// the script was shown: never the extension's worlds, another extension's,
+// or a frame of a site the person didn't allow. Object ids carry their
+// context as V8 writes them, "<isolate>.<context>.<object>".
+function checkContexts(run: Run, tabId: number, params: unknown, depth = 0): void {
+  if (!params || typeof params !== "object" || depth > 4) return;
+  const known = run.contexts.get(tabId) ?? new Set<number>();
+  for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
+    if (key === "contextId" || key === "executionContextId") {
+      if (typeof value !== "number" || !known.has(value)) refused("that execution context isn't one the script can use");
+    } else if (key === "uniqueContextId") {
+      if (typeof value !== "string" || !run.uniqueContexts.has(value)) refused("that execution context isn't one the script can use");
+    } else if (/objectid$/i.test(key)) {
+      const context = typeof value === "string" ? /^-?\d+\.(\d+)\.\d+$/.exec(value)?.[1] : undefined;
+      if (context === undefined || !known.has(Number(context))) refused("that object isn't one the script can use");
+    } else if (value && typeof value === "object") {
+      checkContexts(run, tabId, value, depth + 1);
+    }
+  }
+}
+
+function allowContext(run: Run, tabId: number, id: unknown, unique?: unknown): void {
+  if (typeof id !== "number") return;
+  const set = run.contexts.get(tabId) ?? new Set<number>();
+  set.add(id);
+  run.contexts.set(tabId, set);
+  if (typeof unique === "string") run.uniqueContexts.add(unique);
+}
+
+// What a body read names must come from an allowed site: the page can't
+// read another site's opaque responses, nor may the script.
+function bodyAllowed(run: Run, method: string, params: Record<string, any>): void {
+  if (method === "Page.getResourceContent") {
+    if (!allowed(run, String(params.url ?? ""))) refused("that resource isn't from a site the person allowed");
+    return;
+  }
+  if (["Network.getResponseBody", "Network.getRequestPostData", "Network.searchInResponseBody", "Audits.getEncodedResponse"].includes(method)) {
+    const url = run.requests.get(String(params.requestId ?? ""));
+    if (url === undefined || !allowed(run, url)) refused("that request didn't go to a site the person allowed");
+  }
+}
+
+async function sessionCommand(run: Run, tabId: number, method: string, params: Record<string, any>, judged: () => void = () => {}): Promise<unknown> {
   // Children (frames in other processes, workers) aren't attached: the
   // page's own frames still work through it.
   if (method === "Target.setAutoAttach" || method === "Runtime.runIfWaitingForDebugger" || method === "Target.setDiscoverTargets") return {};
@@ -272,23 +406,34 @@ async function sessionCommand(run: Run, tabId: number, method: string, params: R
   if (method === "Page.navigate" && !allowed(run, String(params.url ?? ""))) {
     refused("that site isn't on the sites the person allowed for Chat with Work on this computer");
   }
-  if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
-    const hit = await send<{ backendNodeId?: number }>(tabId, "DOM.getNodeForLocation", {
-      x: Math.round(params.x), y: Math.round(params.y), includeUserAgentShadowDOM: false, ignorePointerEventsNone: false,
-    }).catch(() => ({ backendNodeId: undefined }));
-    await stopIfPays(run, tabId, hit.backendNodeId);
+  checkContexts(run, tabId, params);
+  bodyAllowed(run, method, params);
+  // Code that runs on later documents would run on whatever site they show,
+  // and outlive the script: only Playwright's empty marker of its own world
+  // is taken, and removed when the script ends.
+  if (method === "Page.addScriptToEvaluateOnNewDocument" && params.source !== "") refused("scripts can't add code that runs on later pages (addInitScript, exposeFunction)");
+  if (method === "Page.reload" && params.scriptToEvaluateOnLoad !== undefined) refused("scripts can't add code that runs on later pages");
+  if (method === "Page.addScriptToEvaluateOnNewDocument" || method === "Page.createIsolatedWorld" || method === "Runtime.addBinding") {
+    const name = method === "Runtime.addBinding" ? params.executionContextName : params.worldName;
+    if (ownWorld(name)) refused("that world is Chat with Work's own");
+    if (typeof name === "string" && name !== "") run.scriptWorlds.add(name);
   }
-  if (method === "Input.dispatchTouchEvent" && params.type === "touchStart") {
-    for (const point of (params.touchPoints ?? []).slice(0, 5)) {
-      const hit = await send<{ backendNodeId?: number }>(tabId, "DOM.getNodeForLocation", { x: Math.round(point.x), y: Math.round(point.y) }).catch(() => ({ backendNodeId: undefined }));
-      await stopIfPays(run, tabId, hit.backendNodeId);
-    }
-  }
-  if (domain === "Input") { await guardStopped(run); await judgeKeys(run, tabId, method, params); }
+  if (domain === "Input") await judgeInput(run, tabId, method, params);
+  judged();
   if (run.ended) throw new ToolError(run.ended.code, run.ended.message);
   // Screenshots never show what's in password and payment fields.
   if (method === "Page.captureScreenshot") return blurredWhile(tabId, () => send(tabId, method, params));
-  return send(tabId, method, params);
+  // A world of the script's own never gets universal access to other
+  // sites. Its context is the script's once Chrome announces it, on an
+  // allowed site (the event listener below).
+  if (method === "Page.createIsolatedWorld") return send(tabId, method, { ...params, grantUniveralAccess: false });
+  const result = await send(tabId, method, params);
+  if (method === "Page.addScriptToEvaluateOnNewDocument" && typeof (result as { identifier?: unknown })?.identifier === "string") {
+    const set = run.initScripts.get(tabId) ?? new Set<string>();
+    set.add((result as { identifier: string }).identifier);
+    run.initScripts.set(tabId, set);
+  }
+  return result;
 }
 
 async function browserCommand(run: Run, method: string, params: Record<string, any>): Promise<unknown> {
@@ -299,6 +444,10 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
       return {};
     case "Target.getBrowserContexts":
       return { browserContextIds: [] };
+    // context.newCDPSession: the browser's session is this one, answered
+    // from the group alone.
+    case "Target.attachToBrowserTarget":
+      return { sessionId: BROWSER_SESSION };
     // Chrome announces the targets it attaches to before it answers, and
     // Playwright counts on it: the tabs are announced first.
     case "Target.setAutoAttach":
@@ -368,6 +517,7 @@ const begin: Method = async (params: Params, policy: Policy) => {
   const run: Run = {
     lease, policy, tabs: new Map(), guards: new Map(), worlds: new Map(), world: `cww-script-${lease.slice(0, 12)}`, binding: `cwwScript_${lease.slice(0, 12)}`,
     autoAttach: false, aliases: new Map(), inputs: Promise.resolve(), deadline: Date.now() + timeout, commands: 0, opened: new Set(),
+    contexts: new Map(), uniqueContexts: new Set(), scriptWorlds: new Set(), initScripts: new Map(), requests: new Map(), touches: new Map(),
     timer: setTimeout(() => { if (running === run) void finishRun(run, "timed_out"); }, timeout + 2_000),
   };
   running = run;
@@ -399,7 +549,7 @@ const command: Method = async (params: Params, policy: Policy) => {
     if (Date.now() > run.deadline + 2_000) throw new ToolError("timeout", "the script's time ran out");
     if (++run.commands > MAX_COMMANDS) throw new ToolError("too_large", "the script sent too many commands");
     const args = cmd.params ?? {};
-    if (!cmd.sessionId) return { result: await browserCommand(run, cmd.method, args) };
+    if (!cmd.sessionId || cmd.sessionId === BROWSER_SESSION) return { result: await browserCommand(run, cmd.method, args) };
     const sessionId = cmd.sessionId;
     const checked = async () => {
       const tabId = [...run.tabs].find(([, session]) => session === sessionId)?.[0] ?? run.aliases.get(sessionId);
@@ -408,15 +558,21 @@ const command: Method = async (params: Params, policy: Policy) => {
       const tab = await chrome.tabs.get(tabId).catch(() => undefined);
       const groups = await ourGroupIds();
       if (!tab || !groups.has(tab.groupId) || !allowed(run, tab.url ?? "")) throw new ToolError("site_not_allowed", "that tab left the group or the sites the person allowed");
-      return sessionCommand(run, tabId, cmd.method, args);
+      return sessionCommand(run, tabId, cmd.method, args, judged);
     };
+    let judged = () => {};
     // Input takes its turn before any check waits, so a release never
-    // overtakes its press.
+    // overtakes its press, and nothing else goes out while a press is
+    // judged, so the page can't be changed between the verdict and the
+    // press. The press itself isn't waited for: a dialog it opens is
+    // answered by a command of its own.
     if (cmd.method.startsWith("Input.")) {
-      const turn = run.inputs.then(checked);
+      const judging = new Promise<void>((done) => { judged = done; });
+      const turn = run.inputs.then(() => { run.judging = judging; return checked(); }).finally(() => judged());
       run.inputs = turn.catch(() => {});
       return { result: await turn };
     }
+    await run.judging;
     return { result: await checked() };
   } catch (error) {
     const code = error instanceof ToolError ? error.code : "page_error";
@@ -443,10 +599,15 @@ async function finishRun(run: Run, why: string): Promise<{ ended?: object }> {
   running = undefined;
   clearTimeout(run.timer);
   if (!run.ended && why !== "finished") end(run, why === "timed_out" ? "timeout" : "browser_stopped", why);
+  for (const [tabId, identifiers] of run.initScripts) {
+    for (const identifier of identifiers) await send(tabId, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
+  }
+  // The guard stays in the documents it's in, for untrusted clicks and
+  // submits the script's timers may still fire; new documents don't get it.
   for (const [tabId, identifier] of run.guards) {
     await send(tabId, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
     for (const context of run.worlds.get(tabId) ?? []) {
-      await send(tabId, "Runtime.evaluate", { expression: "globalThis.__cwwScriptGuardOff = true", contextId: context }, { existingOnly: true, cleanup: true }).catch(() => {});
+      await send(tabId, "Runtime.evaluate", { expression: "globalThis.__cwwScriptRunOver = true", contextId: context }, { existingOnly: true, cleanup: true }).catch(() => {});
     }
     await send(tabId, "Runtime.removeBinding", { name: run.binding }, { existingOnly: true, cleanup: true }).catch(() => {});
   }
@@ -485,7 +646,8 @@ export const scriptMethods: Record<string, Method> = { script_begin: begin, scri
   return {};
 } };
 
-chrome.debugger.onEvent.addListener((source, method, params: any) => {
+chrome.debugger.onEvent.addListener((source, method, received: any) => {
+  let params = received;
   const run = running;
   if (!run || source.tabId === undefined || source.sessionId || !run.tabs.has(source.tabId)) return;
   const tabId = source.tabId;
@@ -501,18 +663,71 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
     run.worlds.set(tabId, set);
     return;
   }
-  // The script never sees its own guard's world.
-  if (method === "Runtime.executionContextCreated" && params?.context?.name?.startsWith?.("cww-")) return;
   // Leaving the allowed sites ends the script before anything of the new
   // site reaches it.
   if (method === "Page.frameNavigated" && !params?.frame?.parentId && !allowed(run, String(params?.frame?.url ?? ""))) {
     end(run, "site_not_allowed", "the page went to a site the person didn't allow for Chat with Work, so the script was stopped");
     return;
   }
+  // The script sees only its own and the pages' worlds (contextAllowed),
+  // and never anything about another one.
+  if (method === "Runtime.executionContextCreated") {
+    if (!contextAllowed(run, params?.context)) return;
+    allowContext(run, tabId, params.context.id, params.context.uniqueId);
+  } else {
+    const context = params?.executionContextId ?? params?.exceptionDetails?.executionContextId;
+    if (context !== undefined && !run.contexts.get(tabId)?.has(context)) return;
+  }
+  if (method.startsWith("Network.") || method.startsWith("Audits.")) {
+    const shown = networkEvent(run, method, params);
+    if (!shown) return;
+    params = shown;
+  }
   if (run.ended || !run.opened.has(tabId)) return;
   emit({ event: "engine", lease: run.lease, message: { method, params, sessionId: sessionOf(tabId) } });
   for (const [alias, aliasTab] of run.aliases) if (aliasTab === tabId) emit({ event: "engine", lease: run.lease, message: { method, params, sessionId: alias } });
 });
+
+// The request headers that carry the person's sign-in, never shown to a
+// script, HttpOnly cookies included.
+const SECRET_HEADERS = new Set(["cookie", "set-cookie", "set-cookie2", "authorization", "proxy-authorization"]);
+const MAX_REQUESTS = 5_000;
+
+function withoutSecrets(value: unknown, depth = 0): unknown {
+  if (!value || typeof value !== "object" || depth > 4) return value;
+  if (Array.isArray(value)) return value.map((item) => withoutSecrets(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    // Raw header text carries them too.
+    if (key === "headersText" || key === "requestHeadersText") continue;
+    if ((key === "headers" || key === "requestHeaders") && item && typeof item === "object" && !Array.isArray(item)) {
+      out[key] = Object.fromEntries(Object.entries(item as Record<string, unknown>).filter(([name]) => !SECRET_HEADERS.has(name.toLowerCase())));
+      continue;
+    }
+    // Cookies Chrome lists apart from the headers.
+    if (key === "associatedCookies" || key === "blockedCookies" || key === "cookiePartitionKey" || key === "exemptedCookies") continue;
+    out[key] = withoutSecrets(item, depth + 1);
+  }
+  return out;
+}
+
+// A network event as a script sees it: where each request went is noted
+// (bodyAllowed), the extra-info events, which carry the raw headers with
+// cookies, aren't shown, and Playwright is told not to wait for them.
+function networkEvent(run: Run, method: string, params: any): object | undefined {
+  if (method.endsWith("ExtraInfo") || method === "Audits.issueAdded") return undefined;
+  const url = params?.response?.url ?? params?.request?.url;
+  if (typeof params?.requestId === "string" && typeof url === "string") {
+    if (run.requests.size >= MAX_REQUESTS && !run.requests.has(params.requestId)) run.requests.delete(run.requests.keys().next().value!);
+    run.requests.set(params.requestId, url);
+  }
+  const shown = withoutSecrets(params) as Record<string, any>;
+  if (shown && "hasExtraInfo" in shown) shown.hasExtraInfo = false;
+  if (shown && "redirectHasExtraInfo" in shown) shown.redirectHasExtraInfo = false;
+  if (shown?.response && "hasExtraInfo" in shown.response) shown.response = { ...shown.response, hasExtraInfo: false };
+  if (shown?.redirectResponse && "hasExtraInfo" in shown.redirectResponse) shown.redirectResponse = { ...shown.redirectResponse, hasExtraInfo: false };
+  return shown;
+}
 
 chrome.debugger.onDetach.addListener((source) => {
   const run = running;

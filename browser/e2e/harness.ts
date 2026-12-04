@@ -136,14 +136,15 @@ export class FakeDaemon {
 }
 
 // A site to browse, on 127.0.0.1.
-export function serve(pages: Record<string, string>): Promise<{ server: HttpServer; origin: string }> {
+export function serve(pages: Record<string, string | { body: string; headers: Record<string, string> }>): Promise<{ server: HttpServer; origin: string }> {
   const server = createHttpServer((request, response) => {
-    const body = pages[request.url ?? "/"];
-    if (body === undefined) {
+    const page = pages[request.url ?? "/"];
+    if (page === undefined) {
       response.writeHead(404).end("not found");
       return;
     }
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(body);
+    const { body, headers } = typeof page === "string" ? { body: page, headers: {} } : page;
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", ...headers }).end(body);
   });
   return new Promise((done) =>
     server.listen(0, "127.0.0.1", () => {

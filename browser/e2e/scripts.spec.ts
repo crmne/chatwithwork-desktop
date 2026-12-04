@@ -7,17 +7,31 @@ const HOME = `<!doctype html><title>Shop</title><style>body{font:16px sans-serif
 <form id="pay" action="/paid" method="post"><input autocomplete="cc-number" name="card"><button id="buy">Continue</button></form>
 <button id="paynow" type="button" onclick="document.title='paid'">Pay now</button>
 <script>go.onclick=()=>out.textContent='results for '+q.value; console.log('page says hi');</script>`;
+// Controls that change what they are between the press and the release.
+const TRICKS = `<!doctype html><title>Tricks</title><style>button{display:block;margin:12px;padding:10px}</style>
+<button id="morph" type="button">Next</button><button id="kmorph" type="button">Next step</button>
+<script>
+const becomePay = (el) => { el.textContent = 'Pay now'; el.onclick = () => { document.title = 'paid'; }; };
+morph.addEventListener('mousedown', () => becomePay(morph));
+kmorph.addEventListener('keydown', (e) => { if (e.key === ' ') becomePay(kmorph); });
+</script>`;
+const FRAMED = `<!doctype html><title>Framed</title>
+<iframe id="inner" style="width:400px;height:200px" srcdoc="<button id=pay onclick=&quot;parent.document.title='paid'&quot;>Continue</button>"></iframe>`;
 let setup: Setup, origin: string, server: { close(): void };
 test.beforeAll(async()=>{
-  ({ origin, server } = await serve({ '/': HOME, '/other': '<title>Other</title><h1>Other</h1>', '/paid': '<h1>Paid</h1>' }));
+  ({ origin, server } = await serve({
+    '/': HOME, '/other': '<title>Other</title><h1>Other</h1>', '/paid': '<title>Paid</title><h1>Paid</h1>',
+    '/tricks': TRICKS, '/framed': FRAMED,
+    '/cookie': { body: '<title>Cookie</title><h1>Cookie</h1>', headers: { 'set-cookie': 'fresh=minted-secret; HttpOnly; Path=/' } },
+  }));
   setup = await launch([origin]); await setup.daemon.attached();
 });
 test.afterAll(async()=>{ await setup?.cleanup(); server?.close(); });
 
-async function open() {
+async function open(path = '/') {
   setup.daemon.setPolicy({ changes: true, stopped: false, sites: [origin] });
-  const opened = await setup.daemon.call('open', { url: origin }); expect(opened.error).toBeUndefined();
-  const page = setup.context.pages().find(p=>p.url() === origin + '/')!;
+  const opened = await setup.daemon.call('open', { url: origin + path }); expect(opened.error).toBeUndefined();
+  const page = setup.context.pages().find(p=>p.url() === origin + path)!;
   await page.waitForLoadState();
   return { tab: opened.result.tab as number, page };
 }
@@ -89,6 +103,129 @@ test('screenshots come back as images', async () => {
   expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
   expect(run.result.images.length).toBe(1);
   expect(run.result.images[0].data.length).toBeGreaterThan(1000);
+  await page.close();
+});
+
+test('the purchase check is not fooled by the page changing closest()', async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    await page.evaluate(() => { const harmless = document.getElementById('go'); Element.prototype.closest = function () { return harmless; }; });
+    await page.getByRole('button', { name: 'Pay now' }).click();
+    return await page.title();
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('needs_approval');
+  expect(await page.title()).toBe('Shop');
+  await page.close();
+});
+
+test('the protected-field check is not fooled by the page changing activeElement', async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    await page.evaluate(() => { const q = document.getElementById('q'); Object.defineProperty(Document.prototype, 'activeElement', { get() { return q; }, configurable: true }); });
+    await page.locator('#pw').pressSequentially('secret');
+    return 'typed';
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).not.toBe('returned');
+  expect(await page.locator('#pw').inputValue()).toBe('');
+  await page.close();
+});
+
+test("a script can't reach the extension's own worlds", async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    // A click makes the extension judge it in its own world first.
+    await page.getByRole('button', { name: 'Search' }).click();
+    const s = await context.newCDPSession(page);
+    const { frameTree } = await s.send('Page.getFrameTree');
+    const out = { created: [], reached: [], initScript: false };
+    for (const worldName of ['Chat with Work', 'cww-script-guess']) {
+      try { const w = await s.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName }); out.created.push(worldName + ':' + w.executionContextId); } catch {}
+    }
+    try { await s.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName: 'Chat with Work' }); out.initScript = true; } catch {}
+    for (let id = 1; id < 60; id++) {
+      try {
+        const r = await s.send('Runtime.evaluate', { contextId: id, expression: 'typeof globalThis.__cwwScriptGuardOn === "boolean" || typeof chrome?.runtime?.id === "string"', returnByValue: true });
+        if (r.result.value === true) out.reached.push(id);
+      } catch {}
+    }
+    return out;
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+  expect(run.result.value).toEqual({ created: [], reached: [], initScript: false });
+  await page.close();
+});
+
+test("a script's init scripts don't outlive it", async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    const s = await context.newCDPSession(page);
+    let added = false;
+    try { await s.send('Page.addScriptToEvaluateOnNewDocument', { source: 'globalThis.__left = "yes"' }); added = true; } catch {}
+    let reloaded = false;
+    try { await s.send('Page.reload', { scriptToEvaluateOnLoad: 'globalThis.__left = "yes"' }); reloaded = true; } catch {}
+    return { added, reloaded };
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+  await page.goto(origin + '/other');
+  expect(await page.evaluate(() => (globalThis as any).__left ?? null)).toBeNull();
+  await page.close();
+});
+
+test("cookies don't reach a script through the network events", async () => {
+  await setup.context.addCookies([{ name: 'sid', value: 'http-only-secret', url: origin, httpOnly: true }]);
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `
+    const response = await page.goto(${JSON.stringify(origin)} + '/cookie');
+    const sent = await response.request().allHeaders();
+    const got = await response.allHeaders();
+    return { cookie: sent.cookie ?? null, setCookie: got['set-cookie'] ?? null, all: JSON.stringify([sent, got]) };
+  `);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+  expect(run.result.value.cookie).toBeNull();
+  expect(run.result.value.setCookie).toBeNull();
+  expect(run.result.value.all).not.toContain('secret');
+  await setup.context.clearCookies();
+  await page.close();
+});
+
+test('a control that turns into Pay between press and release is judged at the release', async () => {
+  const { tab, page } = await open('/tricks');
+  const run = await scriptRun(setup, tab, `await page.locator('#morph').click(); return await page.title();`);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('needs_approval');
+  expect(await page.title()).toBe('Tricks');
+  await page.close();
+});
+
+test('Space is judged when it is released, as it activates then', async () => {
+  const { tab, page } = await open('/tricks');
+  const run = await scriptRun(setup, tab, `await page.locator('#kmorph').focus(); await page.keyboard.press(' '); return await page.title();`);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('needs_approval');
+  expect(await page.title()).toBe('Tricks');
+  await page.close();
+});
+
+test('a press inside a frame the relay cannot judge is refused', async () => {
+  const { tab, page } = await open('/framed');
+  const run = await scriptRun(setup, tab, `await page.frameLocator('#inner').getByRole('button', { name: 'Continue' }).click({ timeout: 5000 }); return await page.title();`);
+  expect(run.result.ended, JSON.stringify(run.result)).not.toBe('returned');
+  expect(await page.title()).toBe('Framed');
+  await page.close();
+});
+
+test('requestSubmit() of a form that asks for card details is stopped', async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `await page.evaluate(() => document.getElementById('pay').requestSubmit()); await page.waitForTimeout(500); return page.url();`);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('needs_approval');
+  expect(page.url()).toBe(origin + '/');
+  await page.close();
+});
+
+test("a click the script's page code fires after it ended is still stopped", async () => {
+  const { tab, page } = await open();
+  const run = await scriptRun(setup, tab, `await page.evaluate(() => { setTimeout(() => document.getElementById('paynow').click(), 1500); }); return 'left a timer';`);
+  expect(run.result.ended, JSON.stringify(run.result)).toBe('returned');
+  await page.waitForTimeout(2500);
+  expect(await page.title()).toBe('Shop');
   await page.close();
 });
 
