@@ -6,7 +6,7 @@ import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
-import { activates, guardStatus, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT } from "./pointer.js";
+import { activates, guardStatus, INDEPENDENT_CONTROL, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT } from "./pointer.js";
 import { focused } from "./positional.js";
 import { ToolError } from "./errors.js";
 import { sentFacts } from "./outcome.js";
@@ -292,7 +292,7 @@ async function surfaceSafe(op: Operation, x?: number, y?: number): Promise<void>
     const { node } = await send(op.tab, "DOM.describeNode", { backendNodeId: hit, depth: 0, pierce: true });
     const independent = await callOn<boolean>(op.tab, hit, `function(label) {
       for (let node=this; node && node !== label; node=node.assignedSlot ?? node.parentElement ?? node.getRootNode().host ?? null) {
-        if(node.matches('label,a[href],button,input,select,textarea,summary,details,audio[controls],video[controls],img[usemap],object[usemap],[contenteditable]:not([contenteditable=false]),[role=button],[role=link]')) return true;
+        if(node.matches(${JSON.stringify(INDEPENDENT_CONTROL)})) return true;
       }
       return false;
     }`, [], [op.surface]);
@@ -389,6 +389,9 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
     const here = await callOn<boolean>(op.tab, destination, "function(){return this.getRootNode().activeElement === this;}");
     if (!here && op.typedInto !== undefined) fail("page_error", "focus moved again while typing; read the page again");
     if (!here) await movedFocus(op);
+    // The first key or text that goes in pins its field, the requested one
+    // too: focus the page moves after that is never followed.
+    if (op.typedInto === undefined) op.typedInto = destination;
   }
   // A policy update while the asynchronous checks ran wins before input.
   if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
@@ -443,7 +446,12 @@ const finish: Method = async (params) => {
   const op = operation(params);
   try {
     if (params.surfaceBackendNodeId !== op.surface || !op.phase) fail("invalid_argument");
-    if (!op.navigated) { await current(op); await semantic(op); await surfaceSafe(op); }
+    // Before anything was sent (a dry run, a trial), the target is judged
+    // again as it now stands. Once input went, the page answers to it: a
+    // "Continue" that now reads "Pay now" is the next step, not what was
+    // pressed, so the judgment made before the press (`op.pays`) is the one
+    // reported, and the guard's own answer says whether the press landed.
+    if (!op.navigated) { await current(op); if (!op.dispatched) { await semantic(op); await surfaceSafe(op); } }
     else if (!op.dispatched || (op.action !== "click" && !op.submitSent)) fail("action_incomplete");
     const blocked = op.navigated ? null : await evaluate<string | null>(op.tab, guardStatus(op.guard, false));
     if (blocked) fail("page_error", blocked);

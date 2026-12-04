@@ -1,8 +1,8 @@
 // Semantic input binding only. Playwright owns coordinates, hit testing,
 // stability and retry. This guard cannot make an obscured target clickable.
 import { CLASSIFY_IN_PAGE } from "./classify.js";
-import { activates as activatesSource } from "./pointer.js";
-function install(this: Element, surface: Element, key: string, action: string, submits: boolean, classify: (facts: any) => { sensitive: boolean; submits: string | null }, activates: (surface: Element, control: Element) => boolean): void {
+import { activates as activatesSource, INDEPENDENT_CONTROL } from "./pointer.js";
+function install(this: Element, surface: Element, key: string, action: string, submits: boolean, classify: (facts: any) => { sensitive: boolean; submits: string | null }, activates: (surface: Element, control: Element) => boolean, independent: string): void {
   const control = this;
   const alternate = surface !== control;
   const type = control.getAttribute("type");
@@ -32,7 +32,7 @@ function install(this: Element, surface: Element, key: string, action: string, s
       }
       for (const target of event.composedPath()) {
         if (target === surface || target === control) break;
-        if (target instanceof Element && target.matches("label,a[href],button,input,select,textarea,summary,details,audio[controls],video[controls],img[usemap],object[usemap],[contenteditable]:not([contenteditable=false]),[role=button],[role=link]")) {
+        if (target instanceof Element && target.matches(independent)) {
           blocked = "another interactive control is where the click lands";
         }
       }
@@ -47,4 +47,4 @@ function install(this: Element, surface: Element, key: string, action: string, s
   const timer = setTimeout(stop, 18_000);
   (globalThis as any)[key] = { stop, result: () => blocked };
 }
-export const INSTALL_ENGINE_GUARD = `function(surface, key, action, submits) { return (${install.toString()}).call(this, surface, key, action, submits, ${CLASSIFY_IN_PAGE}, ${activatesSource.toString()}); }`;
+export const INSTALL_ENGINE_GUARD = `function(surface, key, action, submits) { return (${install.toString()}).call(this, surface, key, action, submits, ${CLASSIFY_IN_PAGE}, ${activatesSource.toString()}, ${JSON.stringify(INDEPENDENT_CONTROL)}); }`;
