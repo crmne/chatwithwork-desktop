@@ -282,6 +282,7 @@ pub fn start(
             networks: Default::default(),
             limits,
             home: paths.runs_dir().join(&id),
+            caches: None,
             coding: RunCoding {
                 mirrors: Vec::new(),
                 agents: vec![agent_run],

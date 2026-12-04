@@ -60,6 +60,17 @@ fn run(plan: &mut Plan, cell: &Arc<Mutex<Cell>>) -> State {
     if let Err(e) = make_home(plan) {
         return State::Failed(format!("couldn't make its home folder: {e}"));
     }
+    plan.caches = plan
+        .caches
+        .take()
+        .and_then(|caches| match make_caches(&caches) {
+            Ok(real) => Some(real),
+            Err(e) => {
+                // It builds from nothing, as before: no reason to stop it.
+                tracing::warn!(run = %plan.id, error = %e.kind(), "a folder's caches weren't made");
+                None
+            }
+        });
     let sandbox = match Sandbox::for_host() {
         Ok(sandbox) => sandbox,
         Err(e) => {
@@ -565,6 +576,27 @@ fn open_folders(dir: &std::path::Path) {
     let _ = dir;
 }
 
+/// A shared folder's caches (`plan::CACHES`), made where they are if they
+/// aren't yet, private to this user. Where it really is: a sandbox binds a
+/// folder there, and the person may have linked the caches to another disk.
+/// It never reads or writes inside them: a run may have put anything there,
+/// links included.
+fn make_caches(caches: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(caches)?;
+    // A link here could lead anywhere, if the caches ever sat in a folder a
+    // run may change: only `<data>/caches` itself may be one.
+    if std::fs::symlink_metadata(caches)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a folder's caches are a link"));
+    }
+    let real = caches.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(real)
+}
+
 /// The run's own home and temporary folder, private to this user (on
 /// Windows by where they are, under `%LOCALAPPDATA%`), and there the script
 /// a Windows run's PowerShell reads.
@@ -636,6 +668,27 @@ fn make_home(plan: &Plan) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folders_caches_are_made_where_they_really_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("scratch");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let caches = dir.path().join("caches");
+        std::os::unix::fs::symlink(&elsewhere, &caches).unwrap();
+
+        let real = make_caches(&caches.join("solco")).unwrap();
+
+        assert_eq!(real, elsewhere.canonicalize().unwrap().join("solco"));
+        assert_eq!(
+            make_caches(&caches.join("solco")).unwrap(),
+            real,
+            "made once, kept after"
+        );
+        std::os::unix::fs::symlink(&elsewhere, caches.join("linked")).unwrap();
+        assert!(make_caches(&caches.join("linked")).is_err(), "never a link");
+    }
 
     #[cfg(unix)]
     #[test]

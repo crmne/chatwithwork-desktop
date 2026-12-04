@@ -188,7 +188,7 @@ fn the_request_holds_the_run_to_its_folder_without_network() {
     assert!(json["network"].get("ingress").is_none());
     assert_eq!(json["process"]["commandLine"], "make test");
     let writable = json["filesystem"]["readwritePaths"].as_array().unwrap();
-    assert_eq!(writable.len(), 2);
+    assert_eq!(writable.len(), if cfg!(windows) { 2 } else { 3 });
     assert!(
         writable[1]
             .as_str()
@@ -923,6 +923,61 @@ fn cargo_builds_a_crate_with_dependencies() {
     eprintln!("built a crate with dependencies; memory limit held: {held}");
 }
 
+/// A folder's caches outlive its run, for real: what one run keeps there,
+/// the next finds, and both write it from inside the sandbox.
+#[cfg(unix)]
+#[test]
+fn what_a_run_keeps_in_its_folders_caches_the_next_run_finds() {
+    if !sandbox_works() {
+        return;
+    }
+    let fx = fixture(true);
+    let first = fx
+        .runs
+        .start(
+            &fx.config,
+            &shell("mkdir -p \"$CARGO_HOME/registry\" \"$GOMODCACHE\" && echo kept > \"$CARGO_HOME/registry/crate\" && mkdir -p \"$MBX_CACHE_DIR\" && echo ok"),
+        )
+        .unwrap();
+    let done = wait(&fx.runs, &first.id);
+    assert_eq!(done.status.exit_code, Some(0), "{done:?}");
+    assert_eq!(done.stdout, "ok\n", "{done:?}");
+    let second = fx
+        .runs
+        .start(
+            &fx.config,
+            &shell("cat \"$CARGO_HOME/registry/crate\" && test -d \"$GOMODCACHE\""),
+        )
+        .unwrap();
+    let done = wait(&fx.runs, &second.id);
+    assert_eq!(done.status.exit_code, Some(0), "{done:?}");
+    assert_eq!(done.stdout, "kept\n", "{done:?}");
+}
+
+/// Cargo's registry and mbx's builds stay warm from one run to the next,
+/// for real: the second build of a crate with a dependency downloads
+/// nothing. Needs the internet, cargo and mbx where the run finds them:
+/// `cargo test --lib a_second_cargo_build -- --ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "builds a crate, fetching from crates.io"]
+fn a_second_cargo_build_in_a_folder_downloads_nothing() {
+    assert!(sandbox_works());
+    let mut fx = fixture(true);
+    fx.config.roots[0].network = true;
+    fx.config.limits.command_timeout_seconds = 600;
+    let build = "rm -rf demo && cargo new -q demo && cd demo && cargo add -q itoa && cargo build 2>&1 && ls \"$CARGO_HOME/registry/cache\"";
+    let first = fx.runs.start(&fx.config, &shell(build)).unwrap();
+    let done = wait_for(&fx.runs, &first.id, Duration::from_secs(600));
+    assert_eq!(done.status.exit_code, Some(0), "{done:?}");
+    assert!(done.stdout.contains("Downloaded itoa"), "{done:?}");
+    let second = fx.runs.start(&fx.config, &shell(build)).unwrap();
+    let done = wait_for(&fx.runs, &second.id, Duration::from_secs(600));
+    assert_eq!(done.status.exit_code, Some(0), "{done:?}");
+    assert!(!done.stdout.contains("Downloaded"), "{done:?}");
+    eprintln!("second build: {}", done.stdout);
+}
+
 /// The person's /run/user/<uid> is out of reach: a run gets a runtime
 /// folder of its own, which it may write.
 #[test]
@@ -979,6 +1034,7 @@ fn utf8_is_never_cut_in_the_middle_of_a_character() {
             output_chars: 2,
         },
         home: "/".into(),
+        caches: None,
         coding: Default::default(),
         env: Default::default(),
         cgroup: None,
@@ -1045,7 +1101,7 @@ fn mise_data_is_private_and_installed_tools_remain_readonly() {
     );
     assert_eq!(
         document["filesystem"]["readwritePaths"],
-        serde_json::json!([plan.folder, plan.home])
+        serde_json::json!([plan.folder, plan.home, plan.caches.as_ref().unwrap()])
     );
 }
 
@@ -2189,10 +2245,15 @@ fn only_claude_codes_sign_in_is_added_to_what_a_run_writes() {
             .collect();
         (paths, json["seatbelt"]["keychainAccess"].clone())
     };
-    let own = vec![
+    let mut own = vec![
         plan.folder.to_string_lossy().into_owned(),
         plan.home.to_string_lossy().into_owned(),
     ];
+    own.extend(
+        plan.caches
+            .as_ref()
+            .map(|c| c.to_string_lossy().into_owned()),
+    );
     assert_eq!(writable(&plan, Sandbox::Bubblewrap).0, own);
     assert_eq!(
         writable(&plan, Sandbox::Seatbelt).1,
@@ -2234,6 +2295,54 @@ fn only_claude_codes_sign_in_is_added_to_what_a_run_writes() {
         writable(&plan, Sandbox::Seatbelt).1,
         serde_json::Value::Bool(true)
     );
+}
+
+/// A folder's runs keep their download and build caches in that folder's
+/// own caches, which they write, and never the person's: Cargo's home holds
+/// registry credentials, and what the person builds outside the sandbox
+/// reads their own caches.
+#[cfg(unix)]
+#[test]
+fn a_folders_runs_share_their_own_caches_and_never_the_persons() {
+    let fx = fixture(true);
+    let plan = plan(
+        &fx.config,
+        &fx.runs.paths,
+        &request("cargo test"),
+        "000000000000",
+    )
+    .unwrap();
+    let caches = plan.caches.clone().expect("a folder's caches");
+    assert_eq!(
+        caches,
+        fx.runs.paths.run_caches_dir().join(&fx.config.roots[0].id)
+    );
+
+    let env: std::collections::HashMap<_, _> = plan
+        .environment(Some(Path::new("/home/u")))
+        .into_iter()
+        .collect();
+    let at = |dir: &str| format!("{}/{dir}", caches.display());
+    assert_eq!(env["CARGO_HOME"], at("cargo"));
+    assert_eq!(env["MBX_CACHE_DIR"], at("mbx"));
+    assert_eq!(env["GOMODCACHE"], at("go/mod"));
+    assert_eq!(env["UV_CACHE_DIR"], at("uv"));
+    assert!(
+        env.values()
+            .all(|v| !v.starts_with("/home/u/.cargo") || v == "/home/u/.cargo/bin")
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&plan.request_json(Some(Path::new("/home/u")), Sandbox::Bubblewrap))
+            .unwrap();
+    let written: Vec<&str> = json["filesystem"]["readwritePaths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(written.contains(&caches.to_str().unwrap()));
+    assert!(!written.iter().any(|p| p.starts_with("/home/u")));
 }
 
 /// A run reads Claude Code's folder where it really is: Bubblewrap can't

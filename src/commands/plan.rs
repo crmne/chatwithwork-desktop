@@ -153,6 +153,10 @@ pub struct Plan {
     pub limits: Limits,
     /// Its own home and temporary folder, made for it and removed after.
     pub home: PathBuf,
+    /// Its shared folder's caches, kept between its runs and shared with no
+    /// other folder's ([`CACHES`]): where it really is once its thread made
+    /// it. None on Windows, and for a thinking step.
+    pub caches: Option<PathBuf>,
     /// The folder's repository mirrors, and the coding agents for a bot
     /// allowed them. Set by whoever starts the run, after [`plan`].
     pub coding: crate::coding::RunCoding,
@@ -235,6 +239,7 @@ pub fn plan(config: &Config, paths: &Paths, request: &Request, id: &str) -> Resu
         networks: Networks::default(),
         limits: Limits::from_config(&config.limits),
         home: paths.runs_dir().join(id),
+        caches: (!cfg!(windows)).then(|| paths.run_caches_dir().join(&root.id)),
         coding: Default::default(),
         env: Default::default(),
         cgroup: None,
@@ -467,6 +472,27 @@ const PRIVATE_RANGES: &[&str] = &[
 const RESOLVER_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Resolve",
     "/run/systemd/resolve/io.systemd.Resolve.Monitor",
+];
+
+/// The download and build caches a shared folder's runs keep, each a
+/// variable naming a folder in that folder's caches: its runs share them, and
+/// no other
+/// folder's, never the person's own (`~/.cargo`, mbx's store, `~/go`), which
+/// what the person builds outside the sandbox reads: a run that could write
+/// those could change what runs as them later. A folder's environment
+/// (`cww roots env`) can name others.
+pub const CACHES: &[(&str, &str)] = &[
+    ("CARGO_HOME", "cargo"),
+    ("MBX_CACHE_DIR", "mbx"),
+    ("GOMODCACHE", "go/mod"),
+    ("GOCACHE", "go/build"),
+    ("npm_config_cache", "npm"),
+    ("npm_config_store_dir", "pnpm"),
+    ("pnpm_config_store_dir", "pnpm"),
+    ("BUN_INSTALL_CACHE_DIR", "bun"),
+    ("UV_CACHE_DIR", "uv"),
+    ("PIP_CACHE_DIR", "pip"),
+    ("GRADLE_USER_HOME", "gradle"),
 ];
 
 /// The paths, `PATH` and variables the toolchains that exist here add.
@@ -962,6 +988,14 @@ impl Plan {
                 format!("{own}/.local/state/mise"),
             ),
         ];
+        if let Some(caches) = &self.caches {
+            let caches = display(caches);
+            env.extend(
+                CACHES
+                    .iter()
+                    .map(|(name, dir)| (name.to_string(), format!("{caches}/{dir}"))),
+            );
+        }
         env.extend(self.coding_environment());
         for (name, value) in found.env {
             if name == "MISE_DATA_DIR" {
@@ -1027,6 +1061,7 @@ impl Plan {
             );
         }
         let mut readwrite = vec![display(&self.folder), display(&self.home)];
+        readwrite.extend(self.caches.as_deref().map(display));
         readwrite.extend(self.coding_writable());
         let in_file = self.values_in_file(sandbox);
         let env: Vec<String> = self
