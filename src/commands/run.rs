@@ -60,6 +60,17 @@ fn run(plan: &mut Plan, cell: &Arc<Mutex<Cell>>) -> State {
     if let Err(e) = make_home(plan) {
         return State::Failed(format!("couldn't make its home folder: {e}"));
     }
+    plan.caches = plan
+        .caches
+        .take()
+        .and_then(|caches| match make_caches(&caches) {
+            Ok(real) => Some(real),
+            Err(e) => {
+                // It builds from nothing, as before: no reason to stop it.
+                tracing::warn!(run = %plan.id, error = %e.kind(), "a folder's caches weren't made");
+                None
+            }
+        });
     let sandbox = match Sandbox::for_host() {
         Ok(sandbox) => sandbox,
         Err(e) => {
@@ -565,6 +576,31 @@ fn open_folders(dir: &std::path::Path) {
     let _ = dir;
 }
 
+/// A shared folder's caches (`plan::CACHES`), made where they are if they
+/// aren't yet, private to this user, with mbx's settings naming its store
+/// beside them. Where it really is: a sandbox binds a folder there, and the
+/// person may have linked the caches to another disk.
+fn make_caches(caches: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(caches)?;
+    let real = caches.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut settings = toml::Table::new();
+    settings.insert(
+        "cache_dir".into(),
+        real.join("mbx").to_string_lossy().into_owned().into(),
+    );
+    let settings = toml::to_string(&settings).map_err(std::io::Error::other)?;
+    let file = real.join(super::plan::MBX_SETTINGS);
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(settings.as_str()) {
+        std::fs::write(&file, settings)?;
+    }
+    Ok(real)
+}
+
 /// The run's own home and temporary folder, private to this user (on
 /// Windows by where they are, under `%LOCALAPPDATA%`), and there the script
 /// a Windows run's PowerShell reads.
@@ -636,6 +672,31 @@ fn make_home(plan: &Plan) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folders_caches_are_made_where_they_really_are_with_mbxs_store_beside() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("scratch");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let caches = dir.path().join("caches");
+        std::os::unix::fs::symlink(&elsewhere, &caches).unwrap();
+
+        let real = make_caches(&caches.join("solco")).unwrap();
+
+        assert_eq!(real, elsewhere.canonicalize().unwrap().join("solco"));
+        let settings: toml::Table =
+            toml::from_str(&std::fs::read_to_string(real.join("mbx.toml")).unwrap()).unwrap();
+        assert_eq!(
+            settings["cache_dir"].as_str().unwrap(),
+            real.join("mbx").to_str().unwrap()
+        );
+        assert_eq!(
+            make_caches(&caches.join("solco")).unwrap(),
+            real,
+            "made once, kept after"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -125,6 +125,13 @@ impl Paths {
         self.data_dir.join("runs")
     }
 
+    /// The download and build caches each shared folder's commands keep
+    /// between runs, one folder of them per shared folder
+    /// (`commands::plan::CACHES`). A link here is followed.
+    pub fn run_caches_dir(&self) -> PathBuf {
+        self.data_dir.join("caches")
+    }
+
     pub fn audit_file(&self) -> PathBuf {
         self.state_dir.join("audit.jsonl")
     }

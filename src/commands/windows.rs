@@ -1048,6 +1048,7 @@ mod tests {
                 output_chars: 20_000,
             },
             home: home.to_path_buf(),
+            caches: None,
             coding: Default::default(),
             env: Default::default(),
             cgroup: None,
