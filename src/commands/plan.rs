@@ -475,15 +475,15 @@ const RESOLVER_SOCKETS: &[&str] = &[
 ];
 
 /// The download and build caches a shared folder's runs keep, each a
-/// variable naming a folder in that folder's caches (or for mbx, its
-/// settings file there, [`MBX_SETTINGS`]): its runs share them, and no other
+/// variable naming a folder in that folder's caches: its runs share them, and
+/// no other
 /// folder's, never the person's own (`~/.cargo`, mbx's store, `~/go`), which
 /// what the person builds outside the sandbox reads: a run that could write
 /// those could change what runs as them later. A folder's environment
 /// (`cww roots env`) can name others.
 pub const CACHES: &[(&str, &str)] = &[
     ("CARGO_HOME", "cargo"),
-    ("MBX_CONFIG", MBX_SETTINGS),
+    ("MBX_CACHE_DIR", "mbx"),
     ("GOMODCACHE", "go/mod"),
     ("GOCACHE", "go/build"),
     ("npm_config_cache", "npm"),
@@ -493,11 +493,6 @@ pub const CACHES: &[(&str, &str)] = &[
     ("PIP_CACHE_DIR", "pip"),
     ("GRADLE_USER_HOME", "gradle"),
 ];
-
-/// mbx's settings for a folder's runs, in its caches: only `cache_dir`,
-/// the `mbx` folder beside it, so its builds stay warm from run to run and
-/// mbx's own budgets keep it pruned.
-pub const MBX_SETTINGS: &str = "mbx.toml";
 
 /// The paths, `PATH` and variables the toolchains that exist here add.
 struct Found {

@@ -577,9 +577,10 @@ fn open_folders(dir: &std::path::Path) {
 }
 
 /// A shared folder's caches (`plan::CACHES`), made where they are if they
-/// aren't yet, private to this user, with mbx's settings naming its store
-/// beside them. Where it really is: a sandbox binds a folder there, and the
-/// person may have linked the caches to another disk.
+/// aren't yet, private to this user. Where it really is: a sandbox binds a
+/// folder there, and the person may have linked the caches to another disk.
+/// It never reads or writes inside them: a run may have put anything there,
+/// links included.
 fn make_caches(caches: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(caches)?;
     let real = caches.canonicalize()?;
@@ -587,16 +588,6 @@ fn make_caches(caches: &std::path::Path) -> std::io::Result<std::path::PathBuf> 
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let mut settings = toml::Table::new();
-    settings.insert(
-        "cache_dir".into(),
-        real.join("mbx").to_string_lossy().into_owned().into(),
-    );
-    let settings = toml::to_string(&settings).map_err(std::io::Error::other)?;
-    let file = real.join(super::plan::MBX_SETTINGS);
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(settings.as_str()) {
-        std::fs::write(&file, settings)?;
     }
     Ok(real)
 }
@@ -675,7 +666,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_folders_caches_are_made_where_they_really_are_with_mbxs_store_beside() {
+    fn a_folders_caches_are_made_where_they_really_are() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = dir.path().join("scratch");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -685,12 +676,6 @@ mod tests {
         let real = make_caches(&caches.join("solco")).unwrap();
 
         assert_eq!(real, elsewhere.canonicalize().unwrap().join("solco"));
-        let settings: toml::Table =
-            toml::from_str(&std::fs::read_to_string(real.join("mbx.toml")).unwrap()).unwrap();
-        assert_eq!(
-            settings["cache_dir"].as_str().unwrap(),
-            real.join("mbx").to_str().unwrap()
-        );
         assert_eq!(
             make_caches(&caches.join("solco")).unwrap(),
             real,

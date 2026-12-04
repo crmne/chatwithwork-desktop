@@ -936,12 +936,12 @@ fn what_a_run_keeps_in_its_folders_caches_the_next_run_finds() {
         .runs
         .start(
             &fx.config,
-            &shell("mkdir -p \"$CARGO_HOME/registry\" \"$GOMODCACHE\" && echo kept > \"$CARGO_HOME/registry/crate\" && grep -c cache_dir \"$MBX_CONFIG\""),
+            &shell("mkdir -p \"$CARGO_HOME/registry\" \"$GOMODCACHE\" && echo kept > \"$CARGO_HOME/registry/crate\" && mkdir -p \"$MBX_CACHE_DIR\" && echo ok"),
         )
         .unwrap();
     let done = wait(&fx.runs, &first.id);
     assert_eq!(done.status.exit_code, Some(0), "{done:?}");
-    assert_eq!(done.stdout, "1\n", "{done:?}");
+    assert_eq!(done.stdout, "ok\n", "{done:?}");
     let second = fx
         .runs
         .start(
@@ -2324,7 +2324,7 @@ fn a_folders_runs_share_their_own_caches_and_never_the_persons() {
         .collect();
     let at = |dir: &str| format!("{}/{dir}", caches.display());
     assert_eq!(env["CARGO_HOME"], at("cargo"));
-    assert_eq!(env["MBX_CONFIG"], at("mbx.toml"));
+    assert_eq!(env["MBX_CACHE_DIR"], at("mbx"));
     assert_eq!(env["GOMODCACHE"], at("go/mod"));
     assert_eq!(env["UV_CACHE_DIR"], at("uv"));
     assert!(
