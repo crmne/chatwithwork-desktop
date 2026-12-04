@@ -67,6 +67,9 @@ pub struct Extension {
     pub uploads: bool,
     /// The extension acts by position and keyboard (`click_at`, `press`, ...).
     pub pointer: bool,
+    /// The extension refuses an automatic click that pays right before the
+    /// press (`unless_pays`).
+    pub purchases: bool,
     /// Its "Allow access to file URLs" switch, which uploads need.
     pub file_access: bool,
     pub browser: String,
@@ -472,6 +475,8 @@ impl Bridge {
                     message.get("uploads").and_then(Value::as_u64) >= Some(1);
                 session.extension.pointer =
                     message.get("pointer").and_then(Value::as_u64) >= Some(1);
+                session.extension.purchases =
+                    message.get("purchases").and_then(Value::as_u64) >= Some(1);
                 session.extension.file_access =
                     message.get("file_access") == Some(&Value::Bool(true));
                 session.extension.browser = browser_name(&text("browser"));
@@ -587,6 +592,7 @@ fn tool_error(error: &Value) -> ToolError {
         "no_tab" => ErrorCode::NoTab,
         "sensitive_field" => ErrorCode::SensitiveField,
         "would_submit" => ErrorCode::WouldSubmit,
+        "needs_approval" => ErrorCode::NeedsApproval,
         "file_access_off" => ErrorCode::FileAccessOff,
         "unsupported" => ErrorCode::Unsupported,
         "conflict" => ErrorCode::Conflict,

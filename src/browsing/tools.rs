@@ -228,7 +228,10 @@ pub fn definitions() -> Vec<Definition> {
                  or opens something (a link, a tab, a menu): a click that sends a form, buys, \
                  pays, posts, publishes, sends a message or deletes is `submits: true` (the \
                  default), and the person sees a screenshot of it first. A click said not to \
-                 submit that would is refused (`would_submit`).",
+                 submit that would is refused (`would_submit`): call it again with `submits: true` \
+                 when that's what the person asked for. A click that pays or buys always asks \
+                 the person on a card naming the amount. When something covers the element, the \
+                 answer names it and its own controls (a cookie banner's buttons) with refs.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -271,8 +274,10 @@ pub fn definitions() -> Vec<Definition> {
         Definition {
             name: "browser_select",
             title: "Choose in the browser",
-            description: "Choose options of a list (`<select>`) in a tab in the \"Chat with Work\" \
-                 group, by their values or labels.",
+            description: "Choose options of a list in a tab in the \"Chat with Work\" group, by \
+                 their values or labels: a `<select>`, or a list the page draws itself (a \
+                 combobox, a listbox, a field whose suggestions appear as it's typed in), which is \
+                 opened and its option clicked.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -429,6 +434,12 @@ pub fn definitions() -> Vec<Definition> {
 fn binds_to_preview(name: &str, args: &Value) -> bool {
     matches!(name, "browser_click_at" | "browser_drag" | "browser_press")
         || (name == "browser_type" && args.get("ref").is_none())
+}
+
+/// Whether an action's dry run found that it pays or buys something
+/// (the extension's `purchase`).
+pub fn pays(checked: &Value) -> bool {
+    checked.get("purchase") == Some(&Value::Bool(true))
 }
 
 pub fn is_browser_tool(name: &str) -> bool {
@@ -621,7 +632,16 @@ impl BrowserTools {
             if name == "browser_download" {
                 self.download(preview, None).await?;
             } else {
-                super::engine::call(&self.bridge, engine.as_ref(), method, preview).await?;
+                let checked =
+                    super::engine::call(&self.bridge, engine.as_ref(), method, preview).await?;
+                // A click that pays or buys is never automatic: the person
+                // approves it on its own card, which names the amount.
+                if pays(&checked) {
+                    return Err(ToolError::new(
+                        ErrorCode::NeedsApproval,
+                        "This click pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice.",
+                    ));
+                }
             }
             // The person may have restored prompts during the dry run.
             self.check_automatic(caller)?;
@@ -634,6 +654,15 @@ impl BrowserTools {
             self.limiter.check_change(0)?;
         }
         let mut params = args;
+        // An automatic click is refused by the extension, right before the
+        // press, if it pays: the page can rename a button after the dry run.
+        if automatic
+            && !dry_run
+            && matches!(method, "click" | "click_at")
+            && self.bridge.extension().is_some_and(|e| e.purchases)
+        {
+            params["unless_pays"] = Value::Bool(true);
+        }
         let uploading = if name == "browser_upload" {
             Some(self.upload_files(&mut params).await?)
         } else {
@@ -1253,6 +1282,49 @@ mod bridge_tests {
             .unwrap();
         assert_eq!(answer.image.unwrap().data, "/9j/");
         assert!(answer.value.get("image").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_click_that_pays_is_never_automatic() {
+        let clicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&clicked);
+        let (bridge, _extension) = attached(&["shop.example"], move |_, params| {
+            if params["dry_run"] != json!(true) {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            json!({"url":"https://shop.example/checkout", "dry_run":params["dry_run"], "purchase": true, "amount": "€123.45"})
+        })
+        .await;
+        bridge.configure(
+            Policy {
+                sites: vec!["shop.example".into()],
+                changes: true,
+                auto_approve: true,
+                ..Default::default()
+            },
+            vec![origin(EXTENSION_ID)],
+            vec![],
+        );
+        let tools = tools_for(Arc::clone(&bridge));
+        let refused = tools
+            .call(
+                "browser_click",
+                json!({"ref":"e1"}),
+                &Caller::BrowserAutomatic { bot: None },
+                None,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, ErrorCode::NeedsApproval);
+        assert!(!clicked.load(std::sync::atomic::Ordering::SeqCst));
+        // Approved by the person on its card, it goes.
+        let approved = tools
+            .call("browser_click", json!({"ref":"e1"}), &Caller::Person, None)
+            .await
+            .unwrap();
+        assert_eq!(approved.value["amount"], "€123.45");
+        assert!(clicked.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

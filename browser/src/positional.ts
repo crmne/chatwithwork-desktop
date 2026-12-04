@@ -9,7 +9,7 @@
 
 import { about, only, still, tabFor, withDialog, type Method, type Params, type Policy } from "./actions.js";
 import { resolveTab } from "./group.js";
-import { allowedChanges, described, dryRun, editable, flag, pressAt, preview, settle, target, type Target } from "./changes.js";
+import { allowedChanges, described, dryRun, editable, flag, PAYS, pressAt, preview, purchaseOf, settle, target, type Target } from "./changes.js";
 import { callOn, isolatedContext, evaluateInContext, send, cleanUp } from "./cdp.js";
 import { guardStatus, INSTALL_POINTER_GUARD } from "./pointer.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
@@ -320,9 +320,10 @@ export async function after(tabId: number, policy: Policy, started: number): Pro
 }
 
 const clickAt: Method = async (params, policy) => {
-  only(params, ["tab", "capture", "x", "y", "double", "submits", "dry_run", "preflight"]);
+  only(params, ["tab", "capture", "x", "y", "double", "submits", "dry_run", "preflight", "unless_pays"]);
   allowedChanges(policy);
   const saysSubmits = flag(params, "submits", true);
+  const unlessPays = flag(params, "unless_pays", false);
   const double = flag(params, "double", false);
   const dry = dryRun(params);
   const tab = await tabFor(params, policy);
@@ -335,7 +336,8 @@ const clickAt: Method = async (params, policy) => {
   if (!saysSubmits && reason) {
     throw new ToolError("would_submit", `this click may send, buy, post or delete something (${reason}); call again with submits: true so the person sees it first`);
   }
-  const what = { target: named(t), point: location, double, submits: reason !== null || saysSubmits, ...(reason ? { reason } : {}) };
+  const what = { target: named(t), point: location, double, submits: reason !== null || saysSubmits, ...(reason ? { reason } : {}),
+    ...await purchaseOf(tabId, t) };
   if (dry) {
     const shot = await previewAt(tabId, location);
     const now = await still(tabId, policy);
@@ -348,8 +350,15 @@ const clickAt: Method = async (params, policy) => {
   await current(tabId, params.capture);
   const again = await underPoint(tabId, location, policy);
   if (again.backendNodeId !== t.backendNodeId) throw new ToolError("page_error", "the page changed, look again: something else is under that point now");
+  // An automatic click never pays, judged again right before the press.
+  if (unlessPays && (await purchaseOf(tabId, again)).purchase) throw new ToolError("needs_approval", PAYS);
   const started = Date.now();
-  await pressAt(t, policy, t.backendNodeId, location, double ? 2 : 1);
+  await pressAt(t, policy, t.backendNodeId, location, double ? 2 : 1, unlessPays ? async (count) => {
+    if (!(await purchaseOf(tabId, await underPoint(tabId, location, policy))).purchase) return;
+    throw new ToolError("needs_approval", count > 1
+      ? "the first click of the double click went through, and the second wasn't sent: what it lands on now pays or buys something, so it needs the person's approval on its own card"
+      : PAYS);
+  } : undefined);
   captures.delete(tabId);
   return { dry_run: false, ...what, ...(await after(tabId, policy, started)) };
 };

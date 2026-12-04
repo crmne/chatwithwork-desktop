@@ -53,6 +53,7 @@ What goes into each field of the Developer Dashboard for the Chat with Work exte
 | `storage` | Remembers that the person pressed Stop, so the kill switch survives restarts. |
 | `alarms` | Reconnects to Chat with Work Desktop when it starts later than the browser. |
 | `downloads` | Cancels and removes downloads a page starts by itself while the extension acts on its tab; files the assistant saves go only into a folder the person shares. |
+| `scripting` | Another extension's frame in a page (a password manager's menu) makes the browser refuse the debugger for that whole tab. In tabs of the Chat with Work group only, the extension removes other extensions' frames from the page so it can keep using the tab; it runs no other script. |
 | Host permission `<all_urls>` | The person chooses which sites to allow, in Chat with Work Desktop, and can allow any site; the extension needs access to read and act on whichever they allow. It refuses every other site itself. |
 
 **Remote code:** No. Everything the extension runs is in the package. Chat with Work Desktop sends it requests by name ("read", "click") with plain arguments; it never sends code, and the extension never evaluates what it receives.

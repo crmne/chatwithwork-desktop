@@ -1,12 +1,13 @@
 // Private transport for the bundled, pinned engine. These are daemon methods,
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
-import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, preview, settle, target, whyNotClickable, type Target } from "./changes.js";
+import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
 import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp.js";
-import { isSensitiveField, submitReason } from "./classify.js";
+import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
-import { guardStatus, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT } from "./pointer.js";
+import { activates, guardStatus, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT } from "./pointer.js";
+import { focused } from "./positional.js";
 import { ToolError } from "./errors.js";
 import { sentFacts } from "./outcome.js";
 import { siteAllowed } from "./sites.js";
@@ -17,6 +18,13 @@ interface Operation {
   target: Target; document: DocumentIdentity; targetInfo: any; labels: number[];
   timer: ReturnType<typeof setTimeout>; started: number; surface: number; phase: boolean; trial: boolean;
   dispatched: boolean; moved: boolean; released: boolean; dialog: boolean; pressed: boolean; written: boolean; submitSent: boolean; navigated: boolean; cancelled: boolean; guard: string;
+  // The field typing went into when the page moved focus from the target to
+  // a field of its own on focusing it (an airport search box).
+  typedInto?: number;
+  // What the click is part of and whether it pays, read before any input,
+  // from the document the operation owns, and kept for its answer.
+  surfaceOwn?: ElementFacts | null;
+  pays?: { purchase?: true; amount?: string };
   inputQueue: Promise<unknown>; deadline: number; interceptors: Set<string>; commands: number; bytes: number;
 }
 let active: Operation | undefined;
@@ -33,7 +41,7 @@ interface Outcome {
   moved?: boolean;
   complete?: boolean;
   reason?: string;
-  observed?: { responding: boolean; closed?: boolean; navigated?: boolean; address_changed?: boolean; dialog?: boolean; element_present?: boolean };
+  observed?: { responding: boolean; closed?: boolean; navigated?: boolean; address_changed?: boolean; dialog?: boolean; element_present?: boolean; value_matches?: boolean };
 }
 // Set before the cancellation is announced, so a daemon's engine_cancel that
 // follows the announcement always finds it.
@@ -104,8 +112,12 @@ async function outcomeOf(op: Operation): Promise<Outcome> {
   // that failed leaves it unknown.
   const present = navigated !== false || !await allowed() ? undefined
     : await within(callOn<boolean>(op.tab, op.target.backendNodeId, "function(){ return this.isConnected; }", [], [], options).then((value) => value === true, () => undefined), OUTCOME_CHECK_MS);
+  // Typing is checked by reading the field back: whether it holds the text,
+  // never what it holds.
+  const matches = op.action !== "type" || navigated !== false || present !== true || !await allowed() ? undefined
+    : await within(callOn<boolean>(op.tab, op.typedInto ?? op.target.backendNodeId, VALUE_MATCHES, [op.params.text, flag(op.params, "clear", true)], [], options).then((value) => value === true, () => undefined), OUTCOME_CHECK_MS);
   return { ...sent, observed: {
-    responding: true, ...(navigated === undefined ? {} : { navigated }),
+    responding: true, ...(navigated === undefined ? {} : { navigated }), ...(matches === undefined ? {} : { value_matches: matches }),
     address_changed: (after.url ?? "") !== op.targetInfo.url,
     ...dialog,
     ...(navigated === true ? { element_present: false } : present === undefined ? {} : { element_present: present }),
@@ -129,11 +141,26 @@ const NOOP = new Set(["Page.bringToFront", "Page.setFontFamilies", "Emulation.se
 async function semantic(op: Operation): Promise<Target> {
   const current = await target({ ...op.params, tab: op.tab }, op.policy);
   if (current.tabId !== op.tab || current.backendNodeId !== op.target.backendNodeId) fail("not_found");
-  if (op.action === "click" && !flag(op.params, "submits", true) && submitReason(current.facts)) fail("would_submit");
-  if (op.action === "type" && (isSensitiveField(current.facts) || !editable(current.facts))) fail("sensitive_field");
+  if (op.action === "click") {
+    const surface = op.surface !== current.backendNodeId ? await surfaceFacts(op.tab, op.surface) : null;
+    const reason = submitReason(current.facts) ?? (surface ? submitReason(surface) : null);
+    if (reason && !flag(op.params, "submits", true)) wouldSubmit(reason);
+    op.surfaceOwn = surface;
+    op.pays = await purchaseOf(op.tab, current, surface, surface ? op.surface : undefined);
+    // An automatic click never pays: checked again before every input, as the
+    // page can rename a button between the dry run and the press.
+    if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", PAYS);
+  }
+  if (op.action === "type" && isSensitiveField(current.facts)) fail("sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
+  if (op.action === "type" && !editable(current.facts)) fail("invalid_argument", "that element isn't a field to type in; read the page for the field itself");
   if (op.action === "select") {
     const result = await callOn<any>(op.tab, current.backendNodeId, CHOOSE, [op.params.values, false]);
-    if (result.error || result.missing !== undefined || result.disabled !== undefined) fail("invalid_argument");
+    // A list the page drew itself (a combobox or listbox) is chosen in by the
+    // extension's own clicks; the daemon sends it there before anything left.
+    if (result.error === "not_select") fail("unsupported", "not a native list");
+    if (result.error === "single") fail("invalid_argument", "that list takes one choice");
+    if (result.missing !== undefined) fail("invalid_argument", `“${String(result.missing).slice(0, 100)}” isn't one of its options: ${result.options.join(", ").slice(0, 1000)}`);
+    if (result.disabled !== undefined) fail("invalid_argument", "that option can't be chosen");
   }
   return current;
 }
@@ -198,8 +225,9 @@ const begin: Method = async (params, policy) => {
     const args = params.params;
     if (!args || typeof args !== "object" || Array.isArray(args)) fail("invalid_argument");
     const input = args as Params;
-    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
+    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
     allowedChanges(policy); dryRun(input);
+    if (action === "click") flag(input, "unless_pays", false);
     if (action === "type") {
       flag(input, "clear", true); flag(input, "submit", false);
       if (typeof input.text !== "string" || [...input.text].length > 10_000) fail("invalid_argument");
@@ -224,9 +252,27 @@ const begin: Method = async (params, policy) => {
     let positions: Record<number, { x: number; y: number }> = {};
     try {
       await current(op); await semantic(op);
+      // A field is focused before the engine starts: focusing one can make
+      // another extension put its frame in the page (a password manager's
+      // menu), and the browser then lets go of the tab. Here that costs only
+      // attaching again (cdp.ts); in the middle of the engine's typing it
+      // ended the operation.
+      if (action === "type" && !dryRun(input)) {
+        const here = await callOn<boolean>(t.tabId, t.backendNodeId, "function(){return this.getRootNode().activeElement === this;}");
+        if (!here) {
+          await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          await current(op);
+        }
+      }
       // A covered click is refused here, certainly and by name, before the
       // engine starts; otherwise its retries end in an uncertain timeout.
-      if (action === "click") positions = await clearOfOverlays(t, policy, [t.backendNodeId, ...labels], Date.now() + Math.min(OVERLAY_WAIT_MS, Math.max(0, (deadline - Date.now()) / 2)));
+      if (action === "click") {
+        const surfaces = [t.backendNodeId, ...labels];
+        positions = await clearOfOverlays(t, policy, surfaces, Date.now() + Math.min(OVERLAY_WAIT_MS, Math.max(0, (deadline - Date.now()) / 2)));
+        // A card the control is part of, found by the overlay check.
+        for (const surface of surfaces.slice(1)) if (!labels.includes(surface) && labels.length < 8) labels.push(surface);
+      }
       await current(op);
     }
     catch (error) { await cancelEngine(); throw error; }
@@ -236,8 +282,8 @@ const begin: Method = async (params, policy) => {
 
 async function surfaceSafe(op: Operation, x?: number, y?: number): Promise<void> {
   if (op.surface === op.target.backendNodeId) return;
-  const valid = await callOn<boolean>(op.tab, op.target.backendNodeId, `function(label) {
-    return this instanceof HTMLInputElement && ['radio','checkbox'].includes(this.type) && label instanceof HTMLLabelElement && label.control === this && label.isConnected;
+  const valid = await callOn<boolean>(op.tab, op.target.backendNodeId, `function(surface) {
+    return surface.isConnected && (${activates.toString()})(surface, this);
   }`, [], [op.surface]);
   if (!valid) fail("not_found");
   if (x === undefined || y === undefined) return;
@@ -250,9 +296,20 @@ async function surfaceSafe(op: Operation, x?: number, y?: number): Promise<void>
       }
       return false;
     }`, [], [op.surface]);
-    if (independent) fail("page_error", "Another interactive control occupies this label.");
-    if (node.shadowRoots?.length) fail("page_error", "Another component occupies this label. Read the page again.");
+    if (independent) fail("page_error", "Another interactive control is drawn where the click would land. Read the page again.");
+    if (node.shadowRoots?.length) fail("page_error", "Another component is drawn where the click would land. Read the page again.");
   }
+}
+// Focusing the field made the page move focus to a field of its own, as an
+// airport or city picker opens its search box: the text goes there, as it
+// would for a person typing, only if that field takes text and isn't a
+// password, payment or one-time code field. The answer names it.
+async function movedFocus(op: Operation): Promise<void> {
+  const now = await focused(op.tab, op.policy).catch(() => null);
+  if (!now || !editable(now.facts)) fail("page_error", "the page moved focus away from the field when it was focused, to something that doesn't take text; read the page again");
+  if (isSensitiveField(now!.facts)) fail("sensitive_field", "the page moved focus to a password, payment or one-time code field, which Chat with Work never types into");
+  if (op.typedInto !== undefined && op.typedInto !== now!.backendNodeId) fail("page_error", "focus moved again while typing; read the page again");
+  op.typedInto = now!.backendNodeId;
 }
 async function commandResult(op: Operation, command: Command): Promise<unknown> {
   await current(op);
@@ -287,6 +344,16 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
     op.phase = true; op.trial = method === "Cww.trialPhase";
     return {};
   }
+  // Upstream scrolls with DOM.scrollIntoViewIfNeeded, which follows a page's
+  // `scroll-behavior: smooth`: an animation a background tab may never run,
+  // so the element stayed out of view until the click timed out. Scroll the
+  // same element at once instead.
+  if (method === "DOM.scrollIntoViewIfNeeded" && (typeof params.objectId === "string" || Number.isSafeInteger(params.backendNodeId))) {
+    let objectId = params.objectId as string | undefined;
+    if (!objectId) objectId = (await send(op.tab, "DOM.resolveNode", { backendNodeId: params.backendNodeId })).object.objectId;
+    await send(op.tab, "Runtime.callFunctionOn", { objectId, functionDeclaration: `function () { if (this.nodeType === 1) this.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" }); }`, returnByValue: true });
+    return {};
+  }
   // This lease never follows navigation. Do not leave engine code that can
   // initialize automatically in a future, possibly disallowed document.
   if (method === "Page.addScriptToEvaluateOnNewDocument") return { identifier: "cww-current-document-only" };
@@ -316,8 +383,12 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
   if (dispatch && !op.phase) fail("invalid_argument");
   if (dispatch && !op.trial && dryRun(op.params)) fail("invalid_argument");
   if (op.action === "type" && (method === "Input.insertText" || method === "Input.dispatchKeyEvent")) {
-    const focused = await callOn<boolean>(op.tab, op.target.backendNodeId, "function(){return this.getRootNode().activeElement === this;}");
-    if (!focused) fail("sensitive_field");
+    // Once the text went into a field the page moved focus to, every later
+    // key goes there too, never back to the first field or anywhere else.
+    const destination = op.typedInto ?? op.target.backendNodeId;
+    const here = await callOn<boolean>(op.tab, destination, "function(){return this.getRootNode().activeElement === this;}");
+    if (!here && op.typedInto !== undefined) fail("page_error", "focus moved again while typing; read the page again");
+    if (!here) await movedFocus(op);
   }
   // A policy update while the asynchronous checks ran wins before input.
   if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
@@ -377,8 +448,19 @@ const finish: Method = async (params) => {
     const blocked = op.navigated ? null : await evaluate<string | null>(op.tab, guardStatus(op.guard, false));
     if (blocked) fail("page_error", blocked);
     const t = op.target;
-    const what = { target: described(t.facts), ...(op.surface !== t.backendNodeId ? { activation_surface: "associated label" } : {}),
-      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || submitReason(t.facts) !== null } : {}),
+    // Read before the press, from the document the operation owned: after a
+    // navigation the old nodes mean nothing in the new page.
+    const surface = op.surfaceOwn ?? null;
+    const reason = op.action === "click" ? submitReason(t.facts) ?? (surface ? submitReason(surface) : null) : null;
+    const typedInto = op.typedInto !== undefined && op.typedInto !== t.backendNodeId ? await surfaceFacts(op.tab, op.typedInto).catch(() => null) : null;
+    const verified = op.action === "type" && !dryRun(op.params) && !op.navigated
+      ? await callOn<boolean>(op.tab, op.typedInto ?? t.backendNodeId, VALUE_MATCHES, [op.params.text, flag(op.params, "clear", true)]).then((v) => v === true, () => undefined)
+      : undefined;
+    const what = { target: described(t.facts),
+      ...(surface ? { activation_surface: surface.tag === "label" ? "associated label" : `the ${surface.role || surface.tag} it's part of` } : {}),
+      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...(op.pays ?? {}) } : {}),
+      ...(typedInto ? { typed_into: described(typedInto) } : {}),
+      ...(verified !== undefined ? { verified } : {}),
       ...(op.action === "type" ? { submit: flag(op.params, "submit", false) } : {}) };
     if (dryRun(op.params)) {
       const shot = await preview({ ...t, backendNodeId: op.surface }, false);

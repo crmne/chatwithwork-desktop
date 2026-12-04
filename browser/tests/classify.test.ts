@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CLASSIFY_IN_PAGE, isSensitiveField, submitReason, type ElementFacts } from "../src/classify.js";
+import { CLASSIFY_IN_PAGE, isSensitiveField, purchaseReason, submitReason, type ElementFacts } from "../src/classify.js";
 
 const el = (facts: Partial<ElementFacts>): ElementFacts => ({ tag: "input", attrs: {}, role: "textbox", name: "", ...facts });
 
@@ -82,4 +82,17 @@ test("a control's own text counts beside its label, each judged on its own (#227
   // A glyph shown beside a glyph label is still only a glyph.
   assert.ok(submitReason({ tag: "span", attrs: {}, role: "generic", name: "×", text: "×" }));
   assert.equal(submitReason({ tag: "span", attrs: {}, role: "generic", name: "Close banner", text: "×" }), null);
+});
+
+test("a control that submits and is named for paying or buying is a purchase", () => {
+  const button = (name: string, attrs: Record<string, string> = {}) => el({ tag: "button", role: "button", name, attrs });
+  for (const name of ["Pay now", "Buy now", "Place order", "Jetzt kaufen", "Zahlungspflichtig bestellen", "Paga ora", "Payer", "Pagar"]) {
+    assert.ok(purchaseReason(button(name)), name);
+  }
+  assert.equal(purchaseReason(button("Send message")), null, "sends, but doesn't pay");
+  assert.equal(purchaseReason(button("Show details", { type: "button" })), null);
+  assert.equal(purchaseReason(el({ tag: "a", role: "link", name: "Buy", attrs: { href: "/shop" } })), null, "a link only opens a shop");
+  assert.ok(purchaseReason(el({ tag: "a", role: "link", name: "Pay now", attrs: { href: "#", "data-method": "post" } })), "a link that posts pays");
+  assert.ok(purchaseReason(el({ tag: "a", role: "button", name: "Pay now", attrs: { href: "#" } })), "a link drawn as a button pays");
+  assert.ok(purchaseReason(el({ tag: "a", role: "button", name: "Book now", attrs: { href: "#", role: "button" } })), "and so does one that books");
 });

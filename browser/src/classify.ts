@@ -133,7 +133,9 @@ export function submitReason(el: ElementFacts): string | null {
   const label = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title]
     .filter(Boolean)
     .join(" ");
-  const isLink = el.role === "link" || (el.tag === "a" && el.attrs.href !== undefined);
+  // An anchor drawn as a button is judged as one.
+  const actsAsButton = BUTTON_ROLES.has(el.role) || el.attrs.role === "button";
+  const isLink = !actsAsButton && (el.role === "link" || (el.tag === "a" && el.attrs.href !== undefined));
   if (isLink) {
     return LINK_RE.test(label) ? `it's named “${short(label)}”` : null;
   }
@@ -151,6 +153,30 @@ export function submitReason(el: ElementFacts): string | null {
   const names = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title];
   if (plain && !names.some((name) => name && MEANINGFUL.test(name))) return "it has no name that says what it does";
   return null;
+}
+
+// Words that name paying or buying, apart from other actions: a click that
+// pays always asks on its own card, naming the amount the page shows.
+const PURCHASE_STEMS = [
+  "buy", "pay", "purchas", "order", "checkout", "check out", "book now", "booking", "reserv", "donat", "subscri",
+  "kauf", "bezahl", "bestell", "zahlungspflichtig", "buch",
+  "acquist", "compra", "paga", "ordina", "prenota",
+  "achet", "payer", "commander", "réserv",
+  "comprar", "pagar", "pedir",
+];
+const PURCHASE_RE = stemsRegex(PURCHASE_STEMS);
+
+// Why a click may pay or buy something, or null: its submit reason must be
+// a name, and that name must be one of paying or buying. A link named "Buy"
+// that only opens a shop is still a link; one that sends a request of its
+// own (data-method="post") or acts as a button is a control that submits.
+export function purchaseReason(el: ElementFacts): string | null {
+  const method = (el.attrs["data-method"] ?? el.attrs["data-turbo-method"] ?? "get").toLowerCase();
+  if (el.tag === "a" && el.attrs.href !== undefined && method === "get" && el.role === "link") return null;
+  const reason = submitReason(el);
+  if (!reason) return null;
+  const label = [el.name, el.text, el.attrs.value, el.attrs["aria-label"], el.attrs.title].filter(Boolean).join(" ");
+  return PURCHASE_RE.test(label) ? reason : null;
 }
 
 function short(text: string): string {

@@ -210,3 +210,36 @@ fn an_observation_with_nothing_in_it_keeps_the_uncertain_answer() {
         .is_none()
     );
 }
+
+#[test]
+fn typing_is_judged_by_reading_the_field_back_not_by_the_address() {
+    // Production, before: "Input was sent, but whether all of the text
+    // arrived is unconfirmed, but the browser action didn't finish: the
+    // page's address stayed the same."
+    let there = outcome_error("type", &json!({ "outcome": { "dispatched": true, "complete": false, "observed": {
+        "responding": true, "navigated": false, "address_changed": false, "element_present": true, "value_matches": true } } }))
+    .unwrap();
+    assert!(
+        there.message.starts_with("The text is in the field"),
+        "{}",
+        there.message
+    );
+    assert!(
+        there
+            .message
+            .contains("reading the field back shows exactly the text")
+    );
+    let missing = outcome_error("type", &json!({ "outcome": { "dispatched": true, "complete": false, "observed": {
+        "responding": true, "navigated": false, "address_changed": false, "element_present": true, "value_matches": false } } }))
+    .unwrap();
+    assert!(
+        missing
+            .message
+            .starts_with("Input was sent, but whether all of the text arrived is unconfirmed")
+    );
+    assert!(
+        missing
+            .message
+            .contains("reading the field back doesn't show the text typed")
+    );
+}

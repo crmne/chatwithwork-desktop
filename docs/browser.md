@@ -96,7 +96,8 @@ All of it holds on the computer, whatever the server sends. The extension enforc
   CLI equivalents: `cww browser allow HOST_OR_ORIGIN` adds to the allowed list; `disallow` removes an allowed entry. `allow-all` selects All sites except; `allow-listed` returns to Only these sites. `block HOST_OR_ORIGIN` and `unblock HOST_OR_ORIGIN` edit the blocked list. None of these enables the browser, allows actions or resumes Stop. These are local settings; no server or remote web page can change them.
 
   Both the daemon and extension must support the new policy. The extension advertises `site_policy_version: 2`; with an older extension, configuring All sites or any blocked entry refuses every browser call until the extension is updated. Existing restricted configurations continue to work.
-- **Submitting.** `browser_click` is destructive unless the call says `submits: false`, and the extension refuses such a call (`would_submit`) when the target submits a form, is a submit button, or is named like an action that buys, pays, sends, posts, publishes, deletes, removes, confirms, transfers or signs (in English, German, Italian, French and Spanish), or is a control the page drew without a role whose name doesn't say what it does (a bare `×` or an icon). So a click that may send or buy something remains destructive, and asks with a screenshot while Ask before browser actions is on. A plain link or a tab is a write. The name check is a heuristic: a site can still hide an action behind an innocent name, which is why writes ask too unless the person allowed them for the chat or explicitly turned off browser prompts on the computer.
+- **Submitting.** `browser_click` is destructive unless the call says `submits: false`, and the extension refuses such a call (`would_submit`) when the target submits a form, is a submit button, or is named like an action that buys, pays, sends, posts, publishes, deletes, removes, confirms, transfers or signs (in English, German, Italian, French and Spanish), or is a control the page drew without a role whose name doesn't say what it does (a bare `×` or an icon). So a click that may send or buy something remains destructive, and asks with a screenshot while Ask before browser actions is on. A `would_submit` refusal says how to go on: call again with `submits: true`, which the person approves on a card, or which their Allow everything runs. A click is checked as a whole: when the element is part of something the page makes clickable (a result's card, a styled option), that surface is judged too, so a "Select" button inside a card whose own text says Pay still counts as paying.
+- **Paying.** A click whose element, or the card it's part of, is named for buying or paying (`Pay`, `Buy`, `Book and pay`, `Place order`, `Jetzt kaufen`, `Paga`, `Payer`, `Pagar` and the like), or that submits a form with card fields, is a purchase. Its dry run answers `purchase: true` and, when the page shows a total near it ("Total €123.45"), `amount`. A purchase never runs unasked: Chat with Work shows its own card ("Pay €123.45 with the “Pay now” button on shop.example", with an Amount row) whatever the person's permission mode, and the daemon refuses it on the computer's automatic browser actions (`needs_approval`) even when the server would allow it: first by the dry run, then, since a page can rename a button in between, by the extension right before the press (the daemon sends `unless_pays` on automatic clicks and clicks by position, to an extension that says `purchases` in its hello). A link counts only when it sends a request of its own (`data-method="post"`) or is drawn as a button; one that only opens a shop doesn't. The words are a heuristic like the submit check; a page that hides payment behind an innocent name still asks as a destructive click unless the person allowed everything. A plain link or a tab is a write. The name check is a heuristic: a site can still hide an action behind an innocent name, which is why writes ask too unless the person allowed them for the chat or explicitly turned off browser prompts on the computer.
 - **Links.** `browser_read` shows where a link goes only as far as `browser_open` could go anyway: for a link to a site allowed here, its path after its ref (`- link "Style" [ref=e12] [to=/admin/theme/style]`, with the origin in front when it's another allowed site than the page's), and nothing for a link anywhere else, not even its host. Never its query, fragment or a username and password, so reset and sign-in links, signed downloads and tracking parameters stay on the computer, and links that aren't web addresses (`javascript:`, `mailto:`, `tel:`, `data:`) show nothing. A path segment that looks like a token shows as `…`: a UUID (anywhere in the segment, with or without hyphens), 16 or more letters and digits mixed (or hex), base64 (with `+` or `=`, or a `/` encoded as `%2F`), base64url (20 or more letters and digits mixing upper and lower case, even split by `-` or `_`), a JWT's parts, 24 or more letters in mixed case, any 32-character run, or a number longer than 19 digits. Words, hyphenated slugs, dates and record numbers stay. Each segment between literal `/`s is judged on its own, so a token written across several short segments still shows. The rule is a heuristic: a short token in a path still shows, and some harmless ids (a commit's hash, a UUID that's only a record's id) show as `…`, which a click still follows. Characters that would read as markup (`[`, `]`, quotes, spaces) are percent-encoded, then the path is cut at 200 characters. It is a preview: `browser_open` takes a full address, so a bare path is opened with the tab's origin in front, and one with `…` (masked or cut short) leads somewhere else, so it is followed only by clicking its ref. Links come from the page's own document and its shadow roots, resolved against its `<base>`, not from frames.
 - **Passwords and payments.** The extension never types into, and never reads, password fields, card fields (`autocomplete="cc-*"`, card number, expiry, security code) or one-time codes (`sensitive_field`). `browser_read` leaves their values out, and screenshots blur them: a screenshot is refused (`page_error`) unless every such field it finds is blurred. Each screenshot marks its own blur, so the late cleanup of one whose tab stalled never takes off the blur a later screenshot still needs.
 - **Outside text.** What a page says is outside text for the taint rule: after a chat reads a page, browser changes ask again unless the owner explicitly turned off Ask before browser actions on this computer. That local choice applies to the owner’s ordinary turn and its delegated sub-agents; independent bots, agent chats and triggered runs keep their own rules. Browser changes never count as "writes to the computer’s own files", since they leave the computer.
@@ -176,6 +177,29 @@ click replaces that document, losing its isolated context is expected; the
 result describes the navigation without repeating input or inspecting a blocked
 destination. Other debugger failures and surviving guard refusals remain errors.
 
+A control can be painted over by its own parts or by the thing it belongs to.
+easyJet draws each flight's duration as a transparent layer over the whole
+card, so its Select button is "covered" though a click there chooses that
+flight, which is what a person does. Like Playwright, which accepts a hit on
+the target's own descendants, the click accepts a hit on the clickable thing
+it is part of: the nearest ancestor of the element that the page makes
+clickable (a link, a button, a label, an option, a row, a `cursor: pointer`
+region, one with a click handler) and that is no bigger than half the window.
+A dialog, a modal or a fixed or sticky layer between what's hit and the card
+is never part of it: that click is refused as covered.
+It presses that surface over the element's own box, and the answer says so
+(`activation_surface`: "the listitem it's part of"). A layer that isn't part
+of it (a cookie dialog, a fixed banner) is still never clicked through: the
+answer names it and up to three of its own controls with refs, close, accept
+and reject first (`button "Reject all" [ref=e41]`), so the next call can
+dismiss it, or tells the model to look with `browser_screenshot` and use
+`browser_click_at` when nothing names it.
+
+Pages often scroll smoothly (`scroll-behavior: smooth`), and a background tab
+never animates, so the browser's own scroll into view left the element where
+it was and the click failed with "isn't visible in the viewport". Scrolling
+into view is always instant, in both engines.
+
 Styled native radios and checkboxes may use a visible associated label as
 their activation surface, including when CSS hides the input. The browser's
 own `label.control` association must name that exact input, both in the
@@ -186,6 +210,52 @@ including closed roots that can hide a different control; directly targeted
 shadow controls keep their normal hit checks.
 The preview outlines the visible label and describes the original control;
 it never selects the option. Other fields are not retargeted through labels.
+
+**Lists the page draws itself.** `browser_select` takes a native `<select>`,
+or anything else that offers options: a `combobox`, a `listbox`, a button
+that opens a menu, a field whose suggestions appear as it's typed in. It opens
+the list (a click, or typing the wanted text into an editable combobox),
+waits up to three seconds for its options (in `aria-controls`, `aria-owns`,
+the field's `list`, or, only once it was opened and only when it names no list
+of its own, the visible listbox, menu, grid or tree), picks the
+one whose text matches (exactly, then ignoring case, then starting with, then
+containing), and clicks it through the same checks as any click. An opener that would
+send its form, an option named like an action that submits, and whatever
+either press would land on that submits, are refused (`would_submit`) before
+anything is pressed. A missing
+option is reported with the options that showed. The dry run only finds the
+list. The bundled engine takes only native lists, so the daemon sends the
+others to these clicks, which the extension refused at admission before
+anything was sent.
+
+**Typing.** A field that hands focus to another as it's clicked (an airport
+field that opens a search box in a popup) gets the text in the field that
+took focus, as long as it's editable and not sensitive, and the answer names
+it (`typed_into`). Every typing answer reads the field back: `verified: true`
+when it holds exactly the text, and the daemon's account of an interrupted
+call says whether it does, never judging typing by whether the address
+changed.
+
+**Other extensions' frames.** Chrome refuses to attach its debugger to a tab,
+or detaches it, while a frame of another extension is in the page
+(`Cannot access a chrome-extension:// URL of different extension`,
+[Chromium 498987209](https://issues.chromium.org/issues/498987209), Won't
+Fix): password managers and translators put their menus there, often as a
+field gets focus. As Playwriter does (its `removeRestrictedIframes` and
+reattach, `extension/src/background.ts` and `session-reattach.ts`, MIT, see the
+[notices](../browser/static/THIRD-PARTY-NOTICES.txt)), the extension removes
+those frames (`chrome-extension://` frames, embeds and objects of any other
+extension, in closed shadow roots too, never its own) with the `scripting`
+permission, only for a call made in a group tab, never for a cleanup retried
+later, at most five times in five seconds per tab, and attaches or sends
+the command once more. A read that lost the debugger that way is read again
+once. Before typing, the field is focused first, so a menu another extension
+opens on focus is dealt with before any text is sent.
+
+**Read budget.** `browser_read` stops gathering extras (clickable elements the
+page drew, upload fields, links without refs) after nine seconds and answers
+with what it has, so a heavy page answers within the daemon's 18-second limit
+and Chat with Work's 20 seconds instead of "didn't answer in time".
 
 ## Bundled full engine
 
@@ -200,7 +270,10 @@ a remote CDP service.
 Route selection happens before an operation. Older extension capabilities and
 platforms without a supported bundled runtime retain the released implementation
 described above; a failed or possibly dispatched full-engine action never falls
-back to another implementation. Preview input is suppressed in transport,
+back to another implementation. The one exception is a select of a list the
+page draws itself, which the extension refuses at admission, before anything
+is sent ("not a native list"); the daemon then chooses in it with the
+extension's own clicks (Lists the page draws itself, above). Preview input is suppressed in transport,
 including hover, while upstream actionability checks still run. Background
 operations do not activate the tab or change the page clock.
 
@@ -274,7 +347,9 @@ reference for driving tabs through `chrome.debugger`, and its Playwright
 engine supplies both the legacy adapted click algorithms and the bundled full action pipeline. Those portions retain their
 Microsoft/Puppeteer Apache-2.0 attribution; both extension ZIPs include the
 license and [third-party notices](../browser/static/THIRD-PARTY-NOTICES.txt).
-Playwriter itself is MIT licensed. We reuse the click mechanics without its
+Playwriter itself is MIT licensed. We reuse the click mechanics, and its way
+of getting past other extensions' frames (`cdp.ts`, from its
+`extension/src/background.ts` and `session-reattach.ts`), without its
 general DevTools relay: Chat with Work exposes fixed operations, runs no code
 it is sent, and enforces its own tab, site, field and approval rules.
 
