@@ -745,6 +745,7 @@ impl Daemon {
                     Arc::clone(&self.limiter),
                     config.browser.changes,
                 )
+                .with_scripts(config.browser.scripts)
                 .with_reader(
                     Arc::clone(&self.reader),
                     self.paths.state_dir.join("upload-snapshots"),
@@ -1283,6 +1284,7 @@ impl Daemon {
                 != crate::printing::settings::offered(&new)
             || config.browser.enabled != new.browser.enabled
             || config.browser.changes != new.browser.changes
+            || config.browser.scripts != new.browser.scripts
             || config.browser.ask_before_actions != new.browser.ask_before_actions;
         self.configure_browser(&new);
         let pairing = crate::unattended_asks::pairing(&new);
@@ -2492,6 +2494,7 @@ impl Daemon {
                     | ControlRequest::BrowserAllSites { .. }
                     | ControlRequest::BrowserBlockedSite { .. }
                     | ControlRequest::BrowserChanges { .. }
+                    | ControlRequest::BrowserScripts { .. }
                     | ControlRequest::BrowserStopped { .. }
                     | ControlRequest::BrowserBot { .. }
             )
@@ -2733,6 +2736,21 @@ impl Daemon {
                     None,
                     move |config| {
                         config.browser.ask_before_actions = ask;
+                        Ok(())
+                    },
+                )
+                .await
+            }
+            ControlRequest::BrowserScripts { scripts } => {
+                self.edit_browser(
+                    if scripts {
+                        "browser_scripts_allowed"
+                    } else {
+                        "browser_scripts_stopped"
+                    },
+                    None,
+                    move |config| {
+                        config.browser.scripts = scripts;
                         Ok(())
                     },
                 )

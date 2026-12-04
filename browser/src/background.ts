@@ -11,10 +11,11 @@ import { browserStopped, ToolError } from "./errors.js";
 import { groupTabs } from "./group.js";
 import { fileAccess, uploadMethods } from "./uploads.js";
 import { positionalMethods } from "./positional.js";
+import { cancelScript, scriptEvents, scriptMethods } from "./script.js";
 
 export const HOST = "com.chatwithwork.desktop";
 const RECONNECT_ALARM = "reconnect";
-const methods = { ...readMethods, ...changeMethods, ...uploadMethods, ...positionalMethods, ...engineMethods };
+const methods = { ...readMethods, ...changeMethods, ...uploadMethods, ...positionalMethods, ...engineMethods, ...scriptMethods };
 
 type DaemonState = "connected" | "not_running" | "refused" | "unknown";
 
@@ -62,7 +63,7 @@ async function connect(): Promise<void> {
   next.onDisconnect.addListener(() => {
     state.error = chrome.runtime.lastError?.message ?? "";
     connectionGeneration++;
-    void cancelEngine();
+    void cancelEngine(); void cancelScript();
     port = null;
     state.native = "disconnected";
     state.daemon = "unknown";
@@ -85,6 +86,7 @@ function announceHello(): void {
     pointer: 1,
     // Refuses an automatic click that pays, right before the press (unless_pays).
     purchases: 1,
+    scripts: 1,
     file_access: access,
     browser: navigator.userAgent,
     stopped: state.stopped,
@@ -96,6 +98,8 @@ function scheduleReconnect(): void {
 }
 
 engineEvents(message => post(message));
+scriptEvents(message => post(message));
+async function stopAll(): Promise<void> { await Promise.all([cancelEngine(), cancelScript()]); }
 
 function post(message: unknown): void {
   try {
@@ -109,7 +113,7 @@ async function onMessage(message: any): Promise<void> {
   if (!message || typeof message !== "object") return;
   if (message.event === "daemon") {
     connectionGeneration++;
-    void cancelEngine();
+    void cancelEngine(); void cancelScript();
     state.daemon = (["connected", "not_running", "refused"].includes(message.state) ? message.state : "unknown") as DaemonState;
     state.error = typeof message.message === "string" ? message.message.slice(0, 300) : "";
     // The native host survives a daemon restart. The new daemon needs our
@@ -127,8 +131,12 @@ async function onMessage(message: any): Promise<void> {
       stopped: params.stopped === true,
       changes: params.changes === true,
     });
-    if (state.stopped || state.policy.stopped) await halt(true, cancelEngine);
-    else { const cancellation = cancelEngine(); await halt(false); await cancellation; }
+    if (state.stopped || state.policy.stopped) await halt(true, stopAll);
+    else {
+      // A script runs only while actions are allowed.
+      const cancellation = Promise.all([cancelEngine(), state.policy.changes ? undefined : cancelScript()]);
+      await halt(false); await cancellation;
+    }
     void refreshBadge();
     return;
   }
@@ -202,7 +210,7 @@ async function refreshBadge(): Promise<void> {
 
 async function setStopped(stopped: boolean): Promise<void> {
   state.stopped = stopped;
-  await Promise.all([chrome.storage.local.set({ stopped }), halt(state.stopped || state.policy.stopped, cancelEngine)]);
+  await Promise.all([chrome.storage.local.set({ stopped }), halt(state.stopped || state.policy.stopped, stopAll)]);
   post({ event: "state", stopped });
   await refreshBadge();
 }

@@ -13,6 +13,11 @@ const PAGES: Record<string, string> = {
     #grid{display:grid;grid-template-columns:repeat(3,180px);gap:20px;padding:40px} .card{height:120px;border:1px solid #999;display:flex;align-items:center;justify-content:center}</style>
     <div role="dialog" aria-label="Choose a starting theme"><div id="grid"><div class="card">Classic</div><div class="card">Ocean</div><div class="card">Forest</div></div></div>${STATE}
     <script>grid.addEventListener("click", (e) => { const c = e.target.closest(".card"); if (c) said("chose " + c.textContent); });</script>`,
+  // A shop whose own code changes how elements match, so a press on the
+  // label inside "Pay now" would look like a press on a plain span.
+  "/pay-tampered": `<!doctype html><title>Pay</title><style>body{margin:0;font:16px sans-serif} button{margin:40px;padding:20px 40px}</style>
+    <button type="button" id="pay" onclick="said('paid')"><span id="label">Pay now</span></button>${STATE}
+    <script>Element.prototype.matches = function () { return false; }; Element.prototype.closest = function () { return null; };</script>`,
   "/keyboard": `<!doctype html><title>Keys</title><div role="dialog" aria-label="Choose">
     <div class="card" tabindex="0">Classic</div><div class="card" tabindex="0">Ocean</div></div>
     <form onsubmit="event.preventDefault(); said('submitted')"><label>Note <input id="note"></label></form>
@@ -280,4 +285,13 @@ test("at a device pixel ratio of 2, a click lands where the picture showed", asy
   } finally {
     await dense.cleanup();
   }
+});
+
+test("a page's own code can't hide that a press pays", async () => {
+  const tab = await open("/pay-tampered");
+  const shot = (await setup.daemon.call("look", { tab })).result;
+  const point = await at("/pay-tampered", "#label", shot);
+  const automatic = await setup.daemon.call("click_at", { tab, capture: shot.capture, ...point, unless_pays: true });
+  expect(automatic.error?.code).toBe("needs_approval");
+  expect(await said("/pay-tampered")).toBe("");
 });

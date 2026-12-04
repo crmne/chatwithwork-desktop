@@ -366,17 +366,18 @@ The browser settings (docs/browser.md), and the connection the extension's nativ
 ```
 
 ```json
-{"ok": true, "browser": {"enabled": true, "changes": false, "ask_before_actions": true, "stopped": false, "sites": ["github.com"], "all_sites": false, "blocked_sites": [], "bots": [],
+{"ok": true, "browser": {"enabled": true, "changes": false, "ask_before_actions": true, "scripts": false, "stopped": false, "sites": ["github.com"], "all_sites": false, "blocked_sites": [], "bots": [],
   "connected": true, "extension": {"origin": "chrome-extension://ehjfihpogoacjodjnanclodinjnnpmcp/",
-  "version": "0.1.5", "site_policy_version": 2, "engine_protocol": 1, "uploads": true, "file_access": false, "browser": "Chrome 141", "stopped": false, "since": "2026-10-22T08:14:03Z"}}}
+  "version": "0.1.5", "site_policy_version": 2, "engine_protocol": 1, "uploads": true, "scripts": true, "file_access": false, "browser": "Chrome 141", "stopped": false, "since": "2026-10-22T08:14:03Z"}}}
 ```
 
-`status` carries the same object as `browser`. `extension` is `null` while no browser is connected; its `stopped` is true while the person pressed Stop in the extension. `uploads` says the extension can hand files to upload fields (0.1.5 and later), and `file_access` whether the browser's "Allow access to file URLs" switch for it is on, which uploads need; only the person can turn it on, at `chrome://extensions`.
+`status` carries the same object as `browser`. `extension` is `null` while no browser is connected; its `stopped` is true while the person pressed Stop in the extension. `uploads` says the extension can hand files to upload fields (0.1.5 and later), and `file_access` whether the browser's "Allow access to file URLs" switch for it is on, which uploads need; only the person can turn it on, at `chrome://extensions`. The extension's `scripts` says it relays `browser_script` runs through its filter.
 
 | Request | Does |
 |---|---|
 | `{"cmd": "browser_enabled", "enabled": true}` | Offers the browser tools, or stops offering them, and reconnects so the server lists them again. Clients register the native messaging host first, with `cww::browsing::install::register` (as `cww browser enable` does): the confined daemon can't write the browsers' folders. Writes `browser_enabled` or `browser_disabled`. |
 | `{"cmd": "browser_changes", "changes": true}` | Also offers the tools that act on pages (open, click, type, choose, close, save files), or only the reads. Clients should say what that means, and ask, before turning it on; turning it off needs no question. Reconnects for a new tool list. Writes `browser_changes_allowed` or `browser_changes_stopped`. |
+| `{"cmd": "browser_scripts", "scripts": true}` | Also offers `browser_script` (docs/browser-scripts.md), off by default, or stops offering it. It's offered only while actions are allowed too, the installed browser engine ships its runner, and the attached extension relays scripts. Each script still needs the person's approval in Chat with Work, whatever `ask_before_actions` says, and is never offered to bots. Clients should say what that means, and ask, before turning it on; turning it off needs no question. Reconnects for a new tool list. Writes `browser_scripts_allowed` or `browser_scripts_stopped`. |
 | `{"cmd": "browser_site", "site": "github.com", "allowed": true}` | Allows a site, or stops allowing it: a host (it and its subdomains, over HTTPS) or an origin (`http://localhost:3000`, exactly). Refused for anything else. Writes `browser_site_allowed` or `browser_site_removed` with the site. |
 | `{"cmd":"browser_ask_before_actions","ask":false}` | Opts out of repeated browser-action approval locally. Missing configuration defaults to true. The app asks in its native dialog before false, explicitly including submissions, sends, purchases and deletes on permitted sites. True restores prompts immediately. Does not enable browsing or actions, change site rules, resume Stop, or change bot/file/command approvals. Writes `browser_automatic_actions_allowed` or `browser_approvals_required`, then refreshes the tool list. |
 | `{"cmd":"browser_all_sites","all_sites":true}` | Selects all HTTP(S) sites except blocked entries; false returns to the existing allowed list. Preserves both lists. The app asks in its native dialog before true. Writes `browser_all_sites_allowed` or `browser_listed_sites_only`. |
@@ -384,7 +385,7 @@ The browser settings (docs/browser.md), and the connection the extension's nativ
 | `{"cmd": "browser_stopped", "stopped": true}` | The kill switch: every browser call is refused (`browser_stopped`) and the extension detaches from its tabs at once, until `false`. Pausing the computer does the same. Writes `browser_stopped` or `browser_resumed`. |
 | `{"cmd": "browser_bot", "bot": "42", "name": "Researcher", "lent": true}` | Shares the browser with a bot (its chats may use it on the same sites, each change still approved in Chat with Work), or stops. Writes `browser_bot_lent` or `browser_bot_withdrawn`. |
 
-Each answers like `browser`. `cww browser enable|disable|allow-changes|deny-changes|allow|disallow|allow-all|allow-listed|block|unblock|ask|automatic-actions|stop|resume|share|unshare|status` edit `config.toml` the same way and send `reload`.
+Each answers like `browser`. `cww browser enable|disable|allow-changes|deny-changes|allow-scripts|deny-scripts|allow|disallow|allow-all|allow-listed|block|unblock|ask|automatic-actions|stop|resume|share|unshare|status` edit `config.toml` the same way and send `reload`.
 
 Local coding clients can list and call the same browser tools without
 opening a tunnel or implementing the native-host protocol:
@@ -402,7 +403,9 @@ the list is empty while browsing is disabled. `browser_call` answers
 have `result.isError:true` and an error code in
 `result.structuredContent.error`; unavailable or non-browser tool names
 instead return `ok:false, code:"unknown_tool"`. The ordinary 16 KiB request
-limit applies. Results include bounded image content blocks when relevant.
+limit applies, so a script sent this way is shorter than the 20,000
+characters `browser_script` takes from the server. Results include bounded
+image content blocks when relevant, several for a script's screenshots.
 
 `approved` defaults to false. Every action without it is refused with
 `needs_approval`, except a dry run or when the person explicitly turned off

@@ -4,7 +4,8 @@
 //! answer) and again in the extension.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -44,7 +45,7 @@ const DRY_RUN: &str = "Check the action and describe it, with a screenshot, with
 
 /// The tools that act on pages, offered only while the person allowed
 /// actions on this computer.
-pub const CHANGE_TOOLS: [&str; 11] = [
+pub const CHANGE_TOOLS: [&str; 12] = [
     "browser_open",
     "browser_back",
     "browser_close",
@@ -56,7 +57,39 @@ pub const CHANGE_TOOLS: [&str; 11] = [
     "browser_click_at",
     "browser_drag",
     "browser_press",
+    "browser_script",
 ];
+
+/// `browser_script`'s description: what it's for, then the model's guide
+/// the runner ships (browser/engine/script/prompt.md), without its notice.
+static SCRIPT_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+    let guide = include_str!("../../browser/engine/script/prompt.md");
+    let guide = match guide
+        .strip_prefix("<!--")
+        .and_then(|rest| rest.split_once("-->"))
+    {
+        Some((_, rest)) => rest,
+        None => guide,
+    };
+    format!(
+        "Run a short Playwright script in a tab of the \"Chat with Work\" group, for a flow that \
+         would take many single actions: filling a long form, collecting rows across pages, \
+         repeating an edit on every item. Give `purpose` and `steps` in plain words: the person \
+         approves each script on a card that shows them and the whole script, unless they \
+         chose to allow everything. A press that pays \
+         or buys stops the script before it is sent (`ended: needs_approval`): then use \
+         `browser_click` on that button, which asks on its own card. \
+         `timeout_s` is 30 seconds unless given, at most 120. `dry_run: true` checks the tab \
+         and shows it, without running anything.\n\n{}",
+        guide.trim()
+    )
+});
+
+/// `browser_script`'s arguments' limits, as the server checks them too.
+pub const SCRIPT_MAX_CHARS: usize = 20_000;
+const SCRIPT_MAX_PURPOSE: usize = 300;
+const SCRIPT_MAX_STEPS: usize = 20;
+const SCRIPT_MAX_STEP: usize = 200;
 
 const CAPTURE: &str = "The `capture` id of the screenshot the position comes from: the latest `browser_screenshot` of this tab, or the `look` after an action. If the page moved, resized or navigated since, the call is refused: look again.";
 const X: &str = "Horizontal position in that screenshot's pixels, from its left edge.";
@@ -424,6 +457,26 @@ pub fn definitions() -> Vec<Definition> {
                 write_when: Some(json!({ "submits": false })),
             },
         },
+        Definition {
+            name: "browser_script",
+            title: "Run a browser script",
+            description: SCRIPT_DESCRIPTION.as_str(),
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "tab": { "type": "integer", "minimum": 1, "description": "The tab's id from `browser_tabs`: the script's `page`." },
+                    "purpose": { "type": "string", "minLength": 1, "maxLength": SCRIPT_MAX_PURPOSE, "description": "What the script is for, in one plain sentence the person reads before approving it." },
+                    "steps": { "type": "array", "minItems": 1, "maxItems": SCRIPT_MAX_STEPS, "items": { "type": "string", "minLength": 1, "maxLength": SCRIPT_MAX_STEP }, "description": "What the script does, step by step, in plain words, for the approval card." },
+                    "script": { "type": "string", "minLength": 1, "maxLength": SCRIPT_MAX_CHARS, "description": "The body of an async function, with `page`, `context`, `state` and the helpers in scope. `return` what you need back." },
+                    "timeout_s": { "type": "integer", "minimum": 5, "maximum": 120, "default": 30, "description": "Seconds the script may run. Default 30." },
+                    "dry_run": { "type": "boolean", "description": "Check the tab and show it, without running the script." }
+                },
+                "required": ["tab", "purpose", "steps", "script"],
+                "additionalProperties": false
+            }),
+            // It runs code in the person's signed-in pages: it always asks.
+            kind: Kind::Destructive { write_when: None },
+        },
     ]
 }
 
@@ -446,14 +499,18 @@ pub fn is_browser_tool(name: &str) -> bool {
     definitions().iter().any(|d| d.name == name)
 }
 
-/// A call's answer: its JSON, a picture for a screenshot, and the site it
-/// touched, for the audit log.
+/// A call's answer: its JSON, the pictures it carries (a screenshot's, a
+/// script's), and the site it touched, for the audit log.
 pub struct Answer {
     pub value: Value,
-    pub image: Option<Image>,
+    pub images: Vec<Image>,
     pub site: Option<String>,
+    /// More for the audit log, never contents: a script's size and how it
+    /// ended.
+    pub audit: Option<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct Image {
     pub mime_type: String,
     pub data: String,
@@ -472,6 +529,10 @@ pub struct BrowserTools {
     reader: Option<Arc<Reader>>,
     /// Where the copies the browser uploads are kept (cww's own state).
     snapshots: PathBuf,
+    /// The person allowed scripts on this computer (`browser.scripts`).
+    scripts: bool,
+    /// The installed engine ships the scripts' runner.
+    script_runner: bool,
 }
 
 impl BrowserTools {
@@ -488,7 +549,34 @@ impl BrowserTools {
             changes,
             reader: None,
             snapshots: PathBuf::new(),
+            scripts: false,
+            script_runner: false,
         }
+    }
+
+    /// Offer `browser_script` too, as the person's switch on this computer
+    /// says (`browser.scripts`).
+    pub fn with_scripts(mut self, scripts: bool) -> Self {
+        self.scripts = scripts;
+        self.script_runner = super::engine::installed().is_some_and(|engine| engine.runs_scripts());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_script_runner(mut self, runner: bool) -> Self {
+        self.script_runner = runner;
+        self
+    }
+
+    /// Scripts are offered when the person allowed them and actions, the
+    /// installed engine ships their runner, and the browser attached, if
+    /// one is, relays them. A browser that attaches later is checked when
+    /// a script is called.
+    fn offers_scripts(&self) -> bool {
+        self.changes
+            && self.scripts
+            && self.script_runner
+            && self.bridge.extension().is_none_or(|e| e.scripts)
     }
 
     /// Uploads come from these shared folders, through copies kept in
@@ -527,6 +615,7 @@ impl BrowserTools {
                         self.writer.as_ref().is_some_and(|writer| writer.enabled())
                     }
                     "browser_upload" => self.reader.is_some(),
+                    "browser_script" => self.offers_scripts(),
                     _ => true,
                 },
             })
@@ -545,6 +634,20 @@ impl BrowserTools {
         args: Value,
         caller: &Caller,
         read_allowance: Option<usize>,
+    ) -> Result<Answer, ToolError> {
+        self.call_in_chat(name, args, caller, read_allowance, "")
+            .await
+    }
+
+    /// As [`call`](Self::call), in `chat`, whose scripts share their
+    /// `state` (none is kept for a call without a chat).
+    pub async fn call_in_chat(
+        &self,
+        name: &str,
+        args: Value,
+        caller: &Caller,
+        read_allowance: Option<usize>,
+        chat: &str,
     ) -> Result<Answer, ToolError> {
         let definition = definitions()
             .into_iter()
@@ -584,6 +687,11 @@ impl BrowserTools {
             caller,
             Caller::BrowserAutomatic { .. } | Caller::LocalBrowser { approved: false }
         );
+        if name == "browser_script" {
+            return self
+                .script(args, caller, automatic, dry_run, chat, read_allowance)
+                .await;
+        }
         let pointer = self.bridge.extension().is_some_and(|e| e.pointer);
         let positional = matches!(
             name,
@@ -721,24 +829,167 @@ impl BrowserTools {
         {
             value["image"] = image;
         }
-        let image = value
-            .as_object_mut()
-            .and_then(|object| object.remove("image"))
-            .and_then(|image| {
-                let mime_type = image.get("mime_type")?.as_str()?;
-                let data = image.get("data")?.as_str()?;
-                (mime_type == "image/jpeg" || mime_type == "image/png").then(|| Image {
-                    mime_type: mime_type.to_string(),
-                    data: data.to_string(),
-                })
-            });
+        let image = take_image(&mut value);
         if name == "browser_screenshot" && image.is_none() {
             return Err(ToolError::new(
                 ErrorCode::PageError,
                 "the browser sent no picture",
             ));
         }
-        Ok(Answer { value, image, site })
+        Ok(Answer {
+            value,
+            images: image.into_iter().collect(),
+            site,
+            audit: None,
+        })
+    }
+
+    /// `browser_script`: never for bots, never automatic, and only where
+    /// the person allowed scripts on this computer.
+    async fn script(
+        &self,
+        args: Value,
+        caller: &Caller,
+        automatic: bool,
+        dry_run: bool,
+        chat: &str,
+        read_allowance: Option<usize>,
+    ) -> Result<Answer, ToolError> {
+        if matches!(
+            caller,
+            Caller::Bot { .. } | Caller::BrowserAutomatic { bot: Some(_) }
+        ) {
+            return Err(ToolError::new(
+                ErrorCode::Unsupported,
+                "Bots can't run browser scripts. Nothing was run.",
+            ));
+        }
+        if !self.offers_scripts() {
+            return Err(ToolError::new(
+                ErrorCode::NotWritable,
+                "Scripts are off on this computer: the person can turn on Allow scripts on the Browser page of Chat with Work Desktop. Nothing was run.",
+            ));
+        }
+        let ScriptArgs {
+            tab,
+            script,
+            timeout,
+        } = script_arguments(&args)?;
+        if !self.bridge.extension().is_some_and(|e| e.scripts) {
+            return Err(ToolError::new(
+                ErrorCode::BrowserUnavailable,
+                "Update the Chat with Work browser extension to run scripts. Nothing was run.",
+            ));
+        }
+        if automatic && !dry_run {
+            // A script runs code in the person's signed-in pages: it waits
+            // for their approval of that very script, whatever the
+            // computer's automatic-actions choice.
+            return Err(ToolError::new(
+                ErrorCode::NeedsApproval,
+                "Scripts always need the person's approval of each script.",
+            ));
+        }
+        let policy = self.bridge.policy();
+        if dry_run {
+            let pointer = self.bridge.extension().is_some_and(|e| e.pointer);
+            let mut looked = self
+                .bridge
+                .call(
+                    if pointer { "look" } else { "screenshot" },
+                    json!({ "tab": tab }),
+                )
+                .await?;
+            let url = looked
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if !self.bridge.policy().allows(&url) {
+                return Err(not_allowed(&url));
+            }
+            let image = take_image(&mut looked);
+            let site = sites::host(&url);
+            return Ok(Answer {
+                value: json!({
+                    "dry_run": true,
+                    "tab": looked.get("tab").cloned().unwrap_or(json!(tab)),
+                    "url": url,
+                    "title": looked.get("title").cloned().unwrap_or(Value::Null),
+                    "site": site,
+                }),
+                images: image.into_iter().collect(),
+                site: Some(site),
+                audit: None,
+            });
+        }
+        if policy.stopped {
+            return Err(stopped());
+        }
+        // A script counts as one change against this computer's budgets.
+        self.limiter.check_change(0)?;
+        let states = self.bridge.script_states();
+        let ran = super::script::run(
+            &self.bridge,
+            super::script::Script {
+                tab,
+                source: script,
+                timeout,
+                state: states.get(chat),
+            },
+        )
+        .await?;
+        if let Some(state) = ran.state.clone() {
+            states.keep(chat, state);
+        }
+        let site = sites::host(&ran.url);
+        let audit = format!(
+            "{} characters, {} lines, {}, {} commands",
+            script.chars().count(),
+            script.lines().count(),
+            ran.ended,
+            ran.commands
+        );
+        let mut value = json!({
+            "dry_run": false,
+            "tab": tab,
+            "site": site,
+            "ended": ran.ended,
+            "images": ran.images.len(),
+            "tabs": ran.tabs,
+        });
+        if let Some(result) = ran.value {
+            value["value"] = result;
+        }
+        if let Some(error) = ran.error {
+            value["error"] = json!(error);
+        }
+        if let Some(reason) = ran.reason {
+            value["reason"] = json!(reason);
+        }
+        if !ran.console.is_empty() {
+            value["console"] = json!(ran.console);
+        }
+        if let Some(purchase) = ran.purchase {
+            value["purchase"] = purchase;
+        }
+        // What the page gave back is cut to what the chat may still read;
+        // how the script ended stays, so a cut never reads as a failure
+        // that would have it run again.
+        if let Some(allowance) = read_allowance {
+            super::script::bound_to_allowance(&mut value, allowance);
+        }
+        if ran.ended == "needs_approval" {
+            value["next"] = json!(
+                "The script was stopped before a press that pays or buys something, and that press wasn't sent. To go on, use browser_click on that button: it asks the person on its own card, naming the amount."
+            );
+        }
+        Ok(Answer {
+            value,
+            images: ran.images,
+            site: Some(site),
+            audit: Some(audit),
+        })
     }
 
     /// Check the files an upload names, in place of the paths in `params`:
@@ -907,8 +1158,9 @@ impl BrowserTools {
             value["name"] = fetched.get("name").cloned().unwrap_or(Value::Null);
             return Ok(Answer {
                 value,
-                image: None,
+                images: Vec::new(),
                 site,
+                audit: None,
             });
         }
         use base64::Engine;
@@ -928,10 +1180,104 @@ impl BrowserTools {
         value["mime_type"] = fetched.get("mime_type").cloned().unwrap_or(Value::Null);
         Ok(Answer {
             value,
-            image: None,
+            images: Vec::new(),
             site,
+            audit: None,
         })
     }
+}
+
+/// The picture an answer carries, taken out of its JSON.
+fn take_image(value: &mut Value) -> Option<Image> {
+    value
+        .as_object_mut()
+        .and_then(|object| object.remove("image"))
+        .and_then(|image| {
+            let mime_type = image.get("mime_type")?.as_str()?;
+            let data = image.get("data")?.as_str()?;
+            (mime_type == "image/jpeg" || mime_type == "image/png").then(|| Image {
+                mime_type: mime_type.to_string(),
+                data: data.to_string(),
+            })
+        })
+}
+
+fn not_allowed(url: &str) -> ToolError {
+    ToolError::new(
+        ErrorCode::SiteNotAllowed,
+        format!(
+            "{} isn't on the sites the person allowed for Chat with Work on this computer",
+            sites::host(url)
+        ),
+    )
+}
+
+struct ScriptArgs<'a> {
+    tab: u64,
+    script: &'a str,
+    timeout: Duration,
+}
+
+/// `browser_script`'s arguments, checked as its schema says.
+fn script_arguments(args: &Value) -> Result<ScriptArgs<'_>, ToolError> {
+    let invalid = |message: String| ToolError::invalid_argument(message);
+    let tab = args
+        .get("tab")
+        .and_then(Value::as_u64)
+        .filter(|tab| *tab >= 1)
+        .ok_or_else(|| invalid("tab is required: a tab's id from browser_tabs".into()))?;
+    let text = |key: &str, max: usize| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty() && text.chars().count() <= max)
+    };
+    text("purpose", SCRIPT_MAX_PURPOSE).ok_or_else(|| {
+        invalid(format!(
+            "purpose is required: one plain sentence of at most {SCRIPT_MAX_PURPOSE} characters"
+        ))
+    })?;
+    let steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .filter(|steps| (1..=SCRIPT_MAX_STEPS).contains(&steps.len()))
+        .ok_or_else(|| {
+            invalid(format!(
+                "steps is required: 1 to {SCRIPT_MAX_STEPS} plain sentences"
+            ))
+        })?;
+    if !steps.iter().all(|step| {
+        step.as_str()
+            .is_some_and(|step| !step.trim().is_empty() && step.chars().count() <= SCRIPT_MAX_STEP)
+    }) {
+        return Err(invalid(format!(
+            "each step is a plain sentence of at most {SCRIPT_MAX_STEP} characters"
+        )));
+    }
+    let script = text("script", SCRIPT_MAX_CHARS).ok_or_else(|| {
+        invalid(format!(
+            "script is required: at most {SCRIPT_MAX_CHARS} characters"
+        ))
+    })?;
+    let timeout = match args.get("timeout_s") {
+        None | Some(Value::Null) => 30,
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| (5..=120).contains(seconds))
+            .ok_or_else(|| {
+                invalid("timeout_s is a whole number of seconds from 5 to 120".into())
+            })?,
+    };
+    if args
+        .get("dry_run")
+        .is_some_and(|dry_run| !dry_run.is_boolean())
+    {
+        return Err(invalid("dry_run is true or false".into()));
+    }
+    Ok(ScriptArgs {
+        tab,
+        script,
+        timeout: Duration::from_secs(timeout),
+    })
 }
 
 /// An upload's answer as the server sees it: the files as this computer
@@ -1223,7 +1569,7 @@ mod bridge_tests {
             )
             .await
             .unwrap();
-        assert!(preview.image.is_some(), "the card gets a picture");
+        assert!(!preview.images.is_empty(), "the card gets a picture");
         bridge.configure(
             Policy {
                 sites: vec!["github.com".into()],
@@ -1280,7 +1626,7 @@ mod bridge_tests {
             .call("browser_screenshot", json!({}), &Caller::Person, None)
             .await
             .unwrap();
-        assert_eq!(answer.image.unwrap().data, "/9j/");
+        assert_eq!(answer.images[0].data, "/9j/");
         assert!(answer.value.get("image").is_none());
     }
 

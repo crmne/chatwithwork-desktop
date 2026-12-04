@@ -286,11 +286,19 @@ async function attach(tabId: number, options: SendOptions = {}): Promise<void> {
   }
 }
 
+// Tabs a running script holds: never detached for being idle while the
+// script waits, and their dialogs are the script's to answer (script.ts).
+const held = new Set<number>();
+export function hold(tabId: number, on: boolean): void {
+  if (on) held.add(tabId);
+  else { held.delete(tabId); touch(tabId); }
+}
+
 function touch(tabId: number): void {
   const session = sessions.get(tabId);
   if (!session) return;
   if (session.idle) clearTimeout(session.idle);
-  session.idle = setTimeout(() => void detach(tabId), IDLE_DETACH_MS);
+  session.idle = setTimeout(() => { if (held.has(tabId)) touch(tabId); else void detach(tabId); }, IDLE_DETACH_MS);
 }
 
 export async function detach(tabId: number): Promise<void> {
@@ -436,6 +444,9 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
   if (method === "Page.javascriptDialogOpening") {
     const session = sessions.get(tabId)!;
     session.dialog = `${params?.type ?? "dialog"}: ${String(params?.message ?? "").slice(0, 300)}`;
+    // A script answers its own dialogs (Playwright dismisses those it
+    // doesn't listen for).
+    if (held.has(tabId)) return;
     // Dismissed: an alert is closed, a confirm or prompt is cancelled,
     // a "leave this page?" keeps the page.
     void chrome.debugger

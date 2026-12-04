@@ -201,8 +201,10 @@ async function underPoint(tabId: number, location: { x: number; y: number }, pol
   if (hit.frameId && hit.frameId !== frameTree.frame.id) {
     throw new ToolError("page_error", "that point is inside a frame, which can't be acted on by position; read the frame's page or use its refs");
   }
-  // In the node's own frame: an isolated world belongs to the main frame only.
-  const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId: hit.backendNodeId });
+  // In the extension's own world of the main frame (subframes are refused
+  // above), so the page's code can't change how the control is found.
+  const contextId = await isolatedContext(tabId);
+  const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId: hit.backendNodeId, executionContextId: contextId });
   let control = hit.backendNodeId;
   let href: string | null = null;
   try {

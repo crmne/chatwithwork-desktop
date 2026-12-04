@@ -229,7 +229,11 @@ async fn execute(
 async fn frame_limit_applies_even_when_the_oversized_line_has_a_newline() {
     let bytes = [vec![b'x'; MAX_FRAME], vec![b'\n']].concat();
     let mut input = BufReader::new(bytes.as_slice());
-    assert!(read_frame(&mut input, &mut Vec::new()).await.is_err());
+    assert!(
+        read_frame(&mut input, &mut Vec::new(), MAX_FRAME)
+            .await
+            .is_err()
+    );
 }
 
 struct Attached {
@@ -277,6 +281,7 @@ async fn attached(answer: impl Fn(&Value) -> Vec<Value> + Send + 'static) -> Att
     write_frame(
         &mut write,
         &json!({"event":"hello","engine_protocol":1,"site_policy_version":2}),
+        MAX_FRAME,
     )
     .await
     .unwrap();
@@ -289,7 +294,7 @@ async fn attached(answer: impl Fn(&Value) -> Vec<Value> + Send + 'static) -> Att
             }
             let _ = requests.send(request.clone());
             for message in answer(&request) {
-                if write_frame(&mut write, &message).await.is_err() {
+                if write_frame(&mut write, &message, MAX_FRAME).await.is_err() {
                     return;
                 }
             }
@@ -777,4 +782,82 @@ fn packaged_helper_imports_under_confinement() {
                 .unwrap()
                 .unwrap();
         });
+}
+
+/// The installation, with `browser_script`'s runner added to it.
+fn with_script(runtime: &Installation, paths: &Paths) -> Installation {
+    std::fs::write(runtime.root.join("script.mjs"), "// runner").unwrap();
+    let path = runtime.root.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["files"]["script.mjs"] = json!(digest(&runtime.root.join("script.mjs")));
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    Installation::verify(&runtime.root, &Config::default(), paths).unwrap()
+}
+
+#[test]
+fn scripts_need_their_runner_in_the_manifest() {
+    let (_temp, runtime, paths) = installation("exit 0");
+    assert!(!runtime.runs_scripts(), "an engine without script.mjs");
+    let scripted = with_script(&runtime, &paths);
+    assert!(scripted.runs_scripts());
+    let script = scripted.script.as_ref().unwrap();
+    assert!(!script.to_string_lossy().starts_with(r"\\?\"));
+    // `root` may keep Windows' verbatim prefix; the runner's path is the
+    // same conversion of it, without one, so Node can use it.
+    assert_eq!(
+        script.parent().unwrap(),
+        crate::roots::canonical(&scripted.root).unwrap()
+    );
+    // An engine that couldn't start under this computer's confinement.
+    scripted.readiness.store(3, Ordering::Release);
+    assert!(!scripted.runs_scripts());
+    // A runner that isn't the one the manifest names.
+    std::fs::write(scripted.root.join("script.mjs"), "// changed").unwrap();
+    assert!(Installation::verify(&scripted.root, &Config::default(), &paths).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_script_runner_starts_under_node_permissions_and_says_it_is_one() {
+    let (temp, runtime, paths) = installation_with_startup(
+        "exit 0",
+        r#"if [ "$1" = "--permission" ]; then printf '%s\n' "$@" > "$ARGS"; printf '%s\n' '{"type":"ready","protocol":1,"runner":"script"}'; else printf '%s\n' '{"type":"ready","protocol":1}'; fi"#,
+    );
+    let args = temp.path().join("args");
+    // The environment is cleared: the fake node finds where to write by
+    // its own path instead.
+    std::fs::write(
+        runtime.root.join("node"),
+        std::fs::read_to_string(runtime.root.join("node"))
+            .unwrap()
+            .replace("\"$ARGS\"", &format!("'{}'", args.display())),
+    )
+    .unwrap();
+    let path = runtime.root.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["files"]["node"] = json!(digest(&runtime.root.join("node")));
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let runtime = Installation::verify(&runtime.root, &Config::default(), &paths).unwrap();
+    assert!(runtime.start_script().await.is_err(), "no runner shipped");
+    let scripted = with_script(&runtime, &paths);
+    let child = scripted.start_script().await;
+    assert!(child.is_ok());
+    let args: Vec<String> = std::fs::read_to_string(&args)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "--permission".to_string(),
+            format!("--allow-fs-read={}", scripted.root.display()),
+            "--no-addons".into(),
+            "--no-global-search-paths".into(),
+            "--max-old-space-size=512".into(),
+            scripted.root.join("script.mjs").display().to_string(),
+        ]
+    );
+    // The engine's own helper is not a script runner.
+    assert!(scripted.start().await.is_ok());
 }

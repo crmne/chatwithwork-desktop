@@ -35,7 +35,9 @@ pkgs.stdenv.mkDerivation {
     mkdir -p "$out/notices"
     # importNpmLock rewrites build-time resolution. Ship the original locks
     # and unchanged registry module sources; no links to mutable npm state.
-    cp ${source}/{entry.mjs,engine.mjs,package.json,package-lock.json} "$out/"
+    cp ${source}/{entry.mjs,engine.mjs,script.mjs,package.json,package-lock.json} "$out/"
+    mkdir -p "$out/script"
+    cp ${source}/script/*.mjs "$out/script/"
     cp -R node_modules "$out/node_modules"
     cp -R notices/. "$out/notices/"
     tar -xOf ${archive} ${runtime.directory}/${runtime.executable} > "$out/node"

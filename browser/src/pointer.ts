@@ -53,8 +53,10 @@ export function candidatePoints(quads: number[][], width: number, height: number
 }
 
 // Interactive by what they are: a click on one of these does what it does,
-// not what an element around it does.
-export const INTERACTIVE_SELECTOR = 'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [tabindex]';
+// not what an element around it does. The one list the hit test, the
+// engine's check of where a click lands and its guard at event time all
+// use, so an element drawn over a control between them is judged the same.
+export const INDEPENDENT_CONTROL = 'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="tab"], [role="treeitem"], [tabindex]';
 
 // Whether a click on `surface` activates `control`: the control itself; a
 // label that names that exact native radio or checkbox (its standard
@@ -91,7 +93,7 @@ export function activates(surface: Element, control: Element): boolean {
 // Adapted from Playwright's expectHitTarget. Walk roots outside-in, including
 // closed roots reached from the target; CDP's hit node alone is retargeted and
 // is not evidence that a shadow/slotted/contents target is covered.
-function hitTarget(target: Element, point: Point, control: Element = target, activates: (surface: Element, control: Element) => boolean = () => false): string | null {
+function hitTarget(target: Element, point: Point, control: Element = target, activates: (surface: Element, control: Element) => boolean = () => false, independent = ""): string | null {
   if (target !== control && !activates(target, control)) {
     return "what the click would land on no longer belongs to the requested control; read the page again";
   }
@@ -128,9 +130,7 @@ function hitTarget(target: Element, point: Point, control: Element = target, act
     }
     // HTML interactive content plus ARIA/focusable controls: label activation
     // must not borrow the painted surface of another independent action.
-    if (target !== control && element !== control && element.matches(
-      'a[href], audio[controls], button, details, embed, iframe, img[usemap], img[controls], input, label, object[usemap], select, textarea, video[controls], summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="tab"], [role="treeitem"], [tabindex]',
-    )) {
+    if (target !== control && element !== control && element.matches(independent)) {
       return `a different interactive element <${element.localName}> is drawn over that control; read the page again`;
     }
   }
@@ -190,7 +190,7 @@ function state(this: Element, surface: Element = this, activates: (surface: Elem
 }
 
 export const POINTER_STATE = `function (surface) { return (${state.toString()}).call(this, surface, ${activates.toString()}); }`;
-export const HIT_TARGET = `function (surface, point) { return (${hitTarget.toString()})(surface, point, this, ${activates.toString()}); }`;
+export const HIT_TARGET = `function (surface, point) { return (${hitTarget.toString()})(surface, point, this, ${activates.toString()}, ${JSON.stringify(INDEPENDENT_CONTROL)}); }`;
 
 // The clickable element `this` control is part of, when a click can't reach
 // the control itself: what covers it at `point` belongs to that element too
@@ -337,7 +337,7 @@ function installGuard(this: Element, surface: Element, key: string, point: Point
 }
 
 export const INSTALL_POINTER_GUARD = `function (surface, key, point, only) {
-  return (${installGuard.toString()}).call(this, surface, key, point, ${hitTarget.toString()}, ${activates.toString()}, only);
+  return (${installGuard.toString()}).call(this, surface, key, point, (target, point, control, activates) => (${hitTarget.toString()})(target, point, control, activates, ${JSON.stringify(INDEPENDENT_CONTROL)}), ${activates.toString()}, only);
 }`;
 
 export function guardStatus(key: string, stop: boolean): string {

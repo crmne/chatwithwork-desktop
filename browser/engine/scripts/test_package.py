@@ -25,7 +25,7 @@ class RuntimePackageTest(unittest.TestCase):
     def fixture(self):
         root = self.root / "engine"
         root.mkdir()
-        for name in ("entry.mjs", "engine.mjs", "node", "package-lock.json"):
+        for name in ("entry.mjs", "engine.mjs", "script.mjs", "node", "package-lock.json"):
             (root / name).write_text("fixture")
         (root / "notices").mkdir()
         (root / "notices/Node-LICENSE").write_text("Node aggregate notices")

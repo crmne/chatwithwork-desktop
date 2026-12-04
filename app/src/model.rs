@@ -89,6 +89,8 @@ pub struct BrowserStatus {
     pub changes: bool,
     #[serde(default = "browser_asks_by_default")]
     pub ask_before_actions: bool,
+    /// `browser_script` is offered (off unless the person turns it on).
+    pub scripts: bool,
     pub sites: Vec<String>,
     pub all_sites: bool,
     pub blocked_sites: Vec<String>,
@@ -105,6 +107,7 @@ impl Default for BrowserStatus {
             stopped: false,
             changes: false,
             ask_before_actions: true,
+            scripts: false,
             sites: Vec::new(),
             all_sites: false,
             blocked_sites: Vec::new(),

@@ -492,10 +492,15 @@ impl LocalFiles {
                     patched = result.files.clone();
                 }
                 if let Output::Browser(answer) = &output {
-                    // The site, never the page.
-                    entry.detail = match (&answer.site, &for_bot) {
+                    // The site, never the page; a script's size and how it
+                    // ended, never the script.
+                    let site = match (&answer.site, &answer.audit) {
+                        (Some(site), Some(audit)) => Some(format!("{site}, {audit}")),
+                        (site, audit) => site.clone().or_else(|| audit.clone()),
+                    };
+                    entry.detail = match (site, &for_bot) {
                         (Some(site), Some(bot)) => Some(format!("{site}, {bot}")),
-                        (site, bot) => site.clone().or_else(|| bot.clone()),
+                        (site, bot) => site.or_else(|| bot.clone()),
                     };
                 }
                 if let Output::Command(_, detail) = &output {
@@ -1358,7 +1363,8 @@ impl LocalFiles {
                 let Some(tools) = self.browser() else {
                     unreachable!("checked against the tool names")
                 };
-                let allowance = if browser == "browser_read" {
+                // A script's value and console are page content too.
+                let allowance = if browser == "browser_read" || browser == "browser_script" {
                     Some(
                         self.inner
                             .limiter
@@ -1367,11 +1373,20 @@ impl LocalFiles {
                 } else {
                     None
                 };
-                let answer = tools.call(browser, args, caller, allowance).await?;
+                let answer = tools
+                    .call_in_chat(browser, args, caller, allowance, chat)
+                    .await?;
                 if let Some(text) = answer.value.get("text").and_then(Value::as_str) {
                     self.inner
                         .limiter
                         .record_read(chat, &ReadScope::Global, text.chars().count());
+                }
+                if browser == "browser_script" {
+                    self.inner.limiter.record_read(
+                        chat,
+                        &ReadScope::Global,
+                        crate::browsing::script::read_chars(&answer.value),
+                    );
                 }
                 Ok(Output::Browser(answer))
             }
@@ -1593,8 +1608,12 @@ pub fn browser_tools(browser: &BrowserTools) -> Vec<Tool> {
             if let Some(annotations) = tool.annotations.as_mut() {
                 annotations.open_world_hint = Some(true);
             }
-            // An upload asks every time, whatever the computer's choice.
-            if is_action && browser.auto_approves() && definition.name != "browser_upload" {
+            // An upload and a script ask every time, whatever the
+            // computer's choice.
+            if is_action
+                && browser.auto_approves()
+                && !matches!(definition.name, "browser_upload" | "browser_script")
+            {
                 tool.meta
                     .get_or_insert_with(Default::default)
                     .insert(BROWSER_AUTO_APPROVE_META.into(), Value::Bool(true));
@@ -1891,12 +1910,33 @@ impl Output {
             }
             Output::Browser(mut answer) => loop {
                 let (mut r, mut b) = success(&answer.value);
-                if let Some(image) = &answer.image {
+                // The first picture always goes; a script's others only as
+                // long as they fit, and the answer says how many didn't.
+                let fit = answer
+                    .images
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, image)| {
+                        let size = image.data.len() + 64;
+                        let fits = *i == 0 || b + size <= budget;
+                        if fits {
+                            b += size;
+                        }
+                        fits
+                    })
+                    .count();
+                if fit < answer.images.len() {
+                    let left_out = answer.value["images_left_out"].as_u64().unwrap_or(0)
+                        + (answer.images.len() - fit) as u64;
+                    answer.images.truncate(fit);
+                    answer.value["images_left_out"] = json!(left_out);
+                    continue;
+                }
+                for image in &answer.images {
                     r.content.push(ContentBlock::image(
                         image.data.clone(),
                         image.mime_type.clone(),
                     ));
-                    b += image.data.len() + 64;
                 }
                 // A page of text too big for the message: halve it, as `read`.
                 let chars = answer.value["text"].as_str().map(|t| t.chars().count());

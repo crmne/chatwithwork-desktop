@@ -176,7 +176,7 @@ const SUBMITTER = `function () {
 }`;
 
 // Whether the element's form asks for card details.
-const PAYMENT_FORM = `function () {
+export const PAYMENT_FORM = `function () {
   const form = this.form || this.closest("form");
   return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
 }`;
@@ -309,8 +309,84 @@ async function overlayControls(t: Target, point: Point): Promise<string> {
 // cover it (a duration drawn over a flight's card), or around a control that
 // has no size of its own (a hidden radio in a styled option). Pointer.ts's
 // `activates` says what counts.
+// A card whose own parts cover the control (`at` set) counts only when a
+// click on it does what a click on the control would (`sameAction`); a
+// control with no visible part (`at` null) has no surface of its own to
+// press, so the card around it is the only way, as a label is.
 async function activationSurfaceOf(t: Target, at: Point | null): Promise<number | undefined> {
-  return relatedNode(t.tabId, t.backendNodeId, ACTIVATION_SURFACE, [at]).catch(() => undefined);
+  const surface = await relatedNode(t.tabId, t.backendNodeId, ACTIVATION_SURFACE, [at]).catch(() => undefined);
+  if (!surface || !at || surface === t.backendNodeId) return surface;
+  return await sameAction(t, surface).catch(() => false) ? surface : undefined;
+}
+
+// The elements from the control up to, not including, the card, then the
+// card. Self-contained, serialized into the extension's world.
+const PATH_TO_SURFACE = `function (surface) {
+  const path = [];
+  for (let element = this; element && path.length < 32; element = element.assignedSlot ?? element.parentElement ?? element.getRootNode().host ?? null) {
+    path.push(element);
+    if (element === surface) return path;
+  }
+  return null;
+}`;
+// What a press on an element does by itself: follow a link, submit or reset
+// its form, toggle, focus a field, open a picker or a summary's details.
+const OWN_ACTION = `function () {
+  if (this instanceof HTMLButtonElement) return !!this.form && this.type !== "button";
+  return this.matches('a[href], area[href], input:not([type="hidden"]), select, textarea, summary, label, details, [contenteditable]:not([contenteditable="false"])');
+}`;
+const PRESS_EVENTS = new Set(["click", "auxclick", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend"]);
+
+// Whether a click on `surface`, the card around the control, does the
+// control's action: the control and everything between it and the card
+// have no press listener and no action of their own (so a click on the
+// control would only reach the card's), and the card has a press listener
+// of its own. A flight's card that selects the flight, with a plain
+// "Select" button inside, qualifies; a card that opens details while its
+// button selects the item does not, nor one whose listener we can't see (a
+// page that handles every click from its root), which is refused as covered.
+async function sameAction(t: Target, surface: number): Promise<boolean> {
+  const contextId = await isolatedContext(t.tabId);
+  const { object } = await send<{ object: { objectId: string } }>(t.tabId, "DOM.resolveNode", { backendNodeId: t.backendNodeId, executionContextId: contextId });
+  const { object: card } = await send<{ object: { objectId: string } }>(t.tabId, "DOM.resolveNode", { backendNodeId: surface, executionContextId: contextId });
+  const held = [object.objectId, card.objectId];
+  try {
+    // A native label that names this radio or checkbox is its own surface.
+    const label = await send<{ result: { value?: boolean } }>(t.tabId, "Runtime.callFunctionOn", {
+      objectId: object.objectId, functionDeclaration: "function (surface) { return surface instanceof HTMLLabelElement && surface.control === this; }",
+      arguments: [{ objectId: card.objectId }], returnByValue: true,
+    });
+    if (label.result.value === true) return true;
+    const path = await send<{ result: { objectId?: string; subtype?: string } }>(t.tabId, "Runtime.callFunctionOn", {
+      objectId: object.objectId, functionDeclaration: PATH_TO_SURFACE, arguments: [{ objectId: card.objectId }], returnByValue: false,
+    });
+    if (!path.result.objectId || path.result.subtype !== "array") return false;
+    held.push(path.result.objectId);
+    const { result } = await send<{ result: { name: string; value?: { objectId?: string } }[] }>(t.tabId, "Runtime.getProperties", {
+      objectId: path.result.objectId, ownProperties: true,
+    });
+    const elements = result.filter((p) => /^\d+$/.test(p.name)).sort((a, b) => Number(a.name) - Number(b.name)).map((p) => p.value?.objectId);
+    if (elements.length < 2 || elements.some((id) => !id)) return false;
+    held.push(...elements as string[]);
+    // The page's listeners are read on the page's own handle of the
+    // element: Chrome lists only those of the world a handle belongs to.
+    // Reading them runs no page code.
+    const listens = async (objectId: string) => {
+      const { node } = await send<{ node: { backendNodeId: number } }>(t.tabId, "DOM.describeNode", { objectId });
+      const { object: page } = await send<{ object: { objectId: string } }>(t.tabId, "DOM.resolveNode", { backendNodeId: node.backendNodeId });
+      held.push(page.objectId);
+      const { listeners } = await send<{ listeners: { type: string }[] }>(t.tabId, "DOMDebugger.getEventListeners", { objectId: page.objectId, depth: 0 });
+      return listeners.some((listener) => PRESS_EVENTS.has(listener.type));
+    };
+    for (const objectId of elements.slice(0, -1) as string[]) {
+      if (await listens(objectId)) return false;
+      const own = await send<{ result: { value?: boolean } }>(t.tabId, "Runtime.callFunctionOn", { objectId, functionDeclaration: OWN_ACTION, returnByValue: true });
+      if (own.result.value !== false) return false;
+    }
+    return await listens(elements[elements.length - 1]!);
+  } finally {
+    for (const objectId of held) await send(t.tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+  }
 }
 
 // Why a click wouldn't reach `t` right now, in the extension's own words, or
@@ -799,13 +875,16 @@ const OPTIONS_OF = `function (values) {
   const own = (id) => id ? this.ownerDocument.getElementById(id) : null;
   const ids = [this.getAttribute("aria-controls"), this.getAttribute("aria-owns"), this.getAttribute("list")].filter(Boolean).join(" ").split(/\\s+/);
   const scopes = [this, ...ids.map(own).filter(Boolean)];
-  // Lists anywhere on the page count only once this one was opened, and
-  // only when it names none of its own: otherwise another open list's
-  // option of the same name could be chosen in its place.
-  if (values[2] === true && scopes.length === 1 && this.getAttribute("role") !== "listbox") {
+  // Lists anywhere on the page count only once this one was opened, only
+  // when it names none of its own, and only those that showed after it was
+  // opened (LISTS_OPEN_BEFORE, this choice's own baseline by its key in
+  // values[3]): a list already open beside it is another
+  // field's, whose option of the same name must never be chosen in its place.
+  const before = globalThis.__cwwListsOpenBefore?.get(values[3]);
+  if (values[2] === true && before instanceof WeakSet && scopes.length === 1 && this.getAttribute("role") !== "listbox") {
     for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
       const r = box.getBoundingClientRect();
-      if (!scopes.includes(box) && r.width > 0 && r.height > 0) scopes.push(box);
+      if (!scopes.includes(box) && !before.has(box) && r.width > 0 && r.height > 0) scopes.push(box);
     }
   }
   const options = [];
@@ -821,6 +900,19 @@ const OPTIONS_OF = `function (values) {
   if (index >= 0) return pick ?? null;
   return { found: !!pick, disabled: !!pick && (pick.getAttribute("aria-disabled") === "true" || pick.matches(":disabled")), shown: candidates.length, names: candidates.slice(0, 30).map(text) };
 }`;
+// The lists showing before this element is opened, kept in the extension's
+// own world, so only one that shows after counts as the one it opened.
+const LISTS_OPEN_BEFORE = `function (key) {
+  const open = new WeakSet();
+  for (const box of this.ownerDocument.querySelectorAll('[role="listbox"], [role="menu"], [role="tree"], [role="grid"], datalist')) {
+    const r = box.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && getComputedStyle(box).visibility === "visible") open.add(box);
+  }
+  // Each choice keeps its own, so two at once never read each other's.
+  globalThis.__cwwListsOpenBefore ??= new Map();
+  globalThis.__cwwListsOpenBefore.set(key, open);
+}`;
+const FORGET_LISTS_OPEN_BEFORE = `function (key) { globalThis.__cwwListsOpenBefore?.delete(key); }`;
 const LIST_KINDS = new Set(["combobox", "listbox", "menu", "button", "textbox", "searchbox"]);
 
 async function chooseInDrawnList(t: Target, values: string[], dry: boolean, policy: Policy): Promise<object> {
@@ -839,55 +931,80 @@ async function chooseInDrawnList(t: Target, values: string[], dry: boolean, poli
   }
   const started = Date.now();
   const chosen: string[] = [];
-  for (const value of values) {
-    let opened = false;
-    let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, false]]);
-    if (!options.found) {
-      opened = true;
-      const field = t.facts.tag === "input" || t.facts.tag === "textarea" || (t.facts.attrs.contenteditable !== undefined && t.facts.attrs.contenteditable !== "false");
-      if (field) {
-        await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
-        await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [true]);
-        await send(t.tabId, "Input.insertText", { text: value });
-      } else if (t.facts.attrs["aria-expanded"] !== "true" || options.shown === 0) {
-        // The opener must not itself send something (a form's button).
-        const opens = submitReason(t.facts);
-        if (opens) wouldSubmit(opens);
-        const { surface, ...location } = await point(t, policy);
-        if (surface !== t.backendNodeId) {
-          const own = submitReason(await surfaceFacts(t.tabId, surface));
-          if (own) wouldSubmit(own);
-        }
-        await pressAt(t, policy, surface, location);
-      }
-      for (const until = Date.now() + 3_000; Date.now() < until;) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        allowedChanges(policy);
-        await still(t.tabId, policy);
-        options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, true]]);
-        if (options.found) break;
-      }
+  try {
+    // The lists showing before this choice first opened anything, taken
+    // once: a list it opened itself stays its own for the later values.
+    const baseline = { key: crypto.randomUUID(), taken: false };
+    try {
+      for (const value of values) chosen.push(await chooseOne(t, value, policy, baseline));
+    } finally {
+      if (baseline.taken) await callOn(t.tabId, t.backendNodeId, FORGET_LISTS_OPEN_BEFORE, [baseline.key]).catch(() => {});
     }
-    if (!options.found) {
-      throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” isn't one of the list's options${options.names?.length ? `: ${options.names.join(", ").slice(0, 1000)}` : " (no options showed when it opened)"}. Nothing was chosen for it; read the page again`);
-    }
-    if (options.disabled) throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” can't be chosen there`);
-    const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0, opened]]);
-    if (!option) throw new ToolError("page_error", "the option went away before it could be chosen; read the page again");
-    const o: Target = { tabId: t.tabId, backendNodeId: option, facts: await surfaceFacts(t.tabId, option) };
-    const reason = submitReason(o.facts);
-    if (reason) wouldSubmit(reason);
-    const { surface, ...location } = await point(o, policy);
-    // What the press lands on is judged too, as a click's card is.
-    if (surface !== o.backendNodeId) {
-      const own = submitReason(await surfaceFacts(t.tabId, surface));
-      if (own) wouldSubmit(own);
-    }
-    await pressAt(o, policy, surface, location);
-    chosen.push(o.facts.name.slice(0, 100) || value);
+  } catch (error) {
+    // Choices already clicked stay chosen; asking again could undo them in a
+    // list where a click toggles, so the answer names them.
+    if (!chosen.length) throw error;
+    const code = error instanceof ToolError ? error.code : "page_error";
+    const message = error instanceof ToolError ? error.message : "a later choice failed";
+    throw new ToolError(code, `${message} Already chosen before that: ${chosen.map((name) => `“${name}”`).join(", ")}. Read the list before choosing again: choosing those again may undo them.`);
   }
   const now = await settle(t.tabId, policy, started);
   return { dry_run: false, ...what, chosen, ...now };
+}
+
+// Open the list if `value` isn't showing, then click its option. Answers the
+// option's name as chosen.
+async function chooseOne(t: Target, value: string, policy: Policy, baseline: { key: string; taken: boolean }): Promise<string> {
+  // Once this choice opened a list, it looks there first for later values.
+  let opened = baseline.taken;
+  let options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, opened, baseline.key]]);
+  if (!options.found) {
+    opened = true;
+    if (!baseline.taken) {
+      await callOn(t.tabId, t.backendNodeId, LISTS_OPEN_BEFORE, [baseline.key]);
+      baseline.taken = true;
+    }
+    const field = t.facts.tag === "input" || t.facts.tag === "textarea" || (t.facts.attrs.contenteditable !== undefined && t.facts.attrs.contenteditable !== "false");
+    if (field) {
+      await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+      await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [true]);
+      await send(t.tabId, "Input.insertText", { text: value });
+    } else if (t.facts.attrs["aria-expanded"] !== "true" || options.shown === 0) {
+      // The opener must not itself send something (a form's button).
+      const opens = submitReason(t.facts);
+      if (opens) wouldSubmit(opens);
+      const { surface, ...location } = await point(t, policy);
+      if (surface !== t.backendNodeId) {
+        const own = submitReason(await surfaceFacts(t.tabId, surface));
+        if (own) wouldSubmit(own);
+      }
+      await pressAt(t, policy, surface, location);
+    }
+    for (const until = Date.now() + 3_000; Date.now() < until;) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      allowedChanges(policy);
+      await still(t.tabId, policy);
+      options = await callOn<any>(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, -1, true, baseline.key]]);
+      if (options.found) break;
+    }
+  }
+  if (!options.found) {
+    throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” isn't one of the list's options${options.names?.length ? `: ${options.names.join(", ").slice(0, 1000)}` : " (no options showed when it opened)"}. Nothing was chosen for it; read the page again`);
+  }
+  if (options.disabled) throw new ToolError("invalid_argument", `“${value.slice(0, 100)}” can't be chosen there`);
+  const option = await relatedNode(t.tabId, t.backendNodeId, OPTIONS_OF, [[value, 0, opened, baseline.key]]);
+  if (!option) throw new ToolError("page_error", "the option went away before it could be chosen; read the page again");
+  const o: Target = { tabId: t.tabId, backendNodeId: option, facts: await surfaceFacts(t.tabId, option) };
+  const reason = submitReason(o.facts);
+  if (reason) wouldSubmit(reason);
+  const { surface, ...location } = await point(o, policy);
+  // What the press lands on is judged too, as a click's card is.
+  if (surface !== o.backendNodeId) {
+    const own = submitReason(await surfaceFacts(t.tabId, surface));
+    if (own) wouldSubmit(own);
+  }
+  await pressAt(o, policy, surface, location);
+  return o.facts.name.slice(0, 100) || value;
 }
 
 const HREF = `function () { return this.href || this.src || this.currentSrc || this.getAttribute("href") || ""; }`;

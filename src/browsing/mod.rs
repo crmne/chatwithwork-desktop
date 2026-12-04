@@ -8,6 +8,7 @@ pub mod engine;
 pub mod host;
 pub mod install;
 pub mod local;
+pub mod script;
 pub mod settings;
 pub mod sites;
 pub mod tools;
@@ -34,3 +35,6 @@ mod pointer_tests;
 
 #[cfg(test)]
 mod outcome_tests;
+
+#[cfg(test)]
+mod script_tool_tests;

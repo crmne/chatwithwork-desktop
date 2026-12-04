@@ -591,6 +591,7 @@ pub fn question(
         R::BrowserBlockedSite { site, blocked: false } => ask("Unblock a site", format!("Remove the block on {site}? Chat with Work can use it when your browser mode and allowed sites permit it.")),
         R::BrowserSite { site, allowed: true } => ask("Allow a site", format!("Let Chat with Work use {site} in its browser tab group, with your sign-in there?")),
         R::BrowserChanges { changes: true } if !status.browser.changes => ask("Allow browser changes", "Let Chat with Work type, click and submit on the allowed sites? Each change asks for approval in Chat with Work.".into()),
+        R::BrowserScripts { scripts: true } if !status.browser.scripts => ask("Allow browser scripts", "Let Chat with Work run short programs in its tab group’s pages, on the allowed sites, with your sign-ins? A script can read and change what those pages hold, password and card fields included. Each one asks for your approval in Chat with Work unless you allow everything in that chat, and payments still ask on their own.".into()),
         R::BrowserStopped { stopped: false } if status.browser.stopped => ask("Resume browser sharing", "Let Chat with Work use the browser again, with the sites and actions you already allowed?".into()),
         _ => None,
     })
@@ -635,6 +636,7 @@ pub fn grant_context(
             | R::BrowserAskBeforeActions { ask: false }
             | R::BrowserBlockedSite { blocked: false, .. }
             | R::BrowserChanges { changes: true }
+            | R::BrowserScripts { scripts: true }
             | R::BrowserStopped { stopped: false }
             | R::BrowserEnabled { enabled: true }
     );
@@ -1657,6 +1659,7 @@ mod tests {
         for request in [
             R::BrowserAllSites { all_sites: true },
             R::BrowserAskBeforeActions { ask: false },
+            R::BrowserScripts { scripts: true },
             R::BrowserBlockedSite {
                 site: "example.com".into(),
                 blocked: false,
@@ -1667,6 +1670,7 @@ mod tests {
         for request in [
             R::BrowserAllSites { all_sites: false },
             R::BrowserAskBeforeActions { ask: true },
+            R::BrowserScripts { scripts: false },
             R::BrowserBlockedSite {
                 site: "example.com".into(),
                 blocked: true,

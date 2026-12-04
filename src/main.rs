@@ -420,6 +420,11 @@ enum BrowserCommand {
     AutomaticActions,
     /// Let Chat with Work only read pages again.
     DenyChanges,
+    /// Let Chat with Work also run short programs in its tab group's pages,
+    /// each one approved in Chat with Work. Payments still ask on their own.
+    AllowScripts,
+    /// Stop offering browser scripts (the default).
+    DenyScripts,
     /// Stop Chat with Work using the browser now, until `resume`.
     Stop,
     /// Let Chat with Work use the browser again.
@@ -2334,10 +2339,10 @@ fn browser(paths: &Paths, command: BrowserCommand) -> Result<()> {
             println!(
                 "Browser: {}{}{}",
                 if config.browser.enabled { "on" } else { "off" },
-                if config.browser.changes {
-                    ", reads and acts"
-                } else {
-                    ", reads only"
+                match (config.browser.changes, config.browser.scripts) {
+                    (true, true) => ", reads, acts and runs scripts",
+                    (true, false) => ", reads and acts",
+                    _ => ", reads only",
                 },
                 if config.browser.stopped {
                     ", stopped"
@@ -2446,6 +2451,22 @@ fn browser(paths: &Paths, command: BrowserCommand) -> Result<()> {
             println!(
                 "Chat with Work can now also open pages, click, type and choose in its tab \
                  group, on the sites you allow. Your Ask before browser actions setting still applies."
+            );
+        }
+        BrowserCommand::AllowScripts | BrowserCommand::DenyScripts => {
+            config.browser.scripts = matches!(command, BrowserCommand::AllowScripts);
+            config.save(paths)?;
+            println!(
+                "{}",
+                if !config.browser.scripts {
+                    "Chat with Work doesn't run scripts in your browser now."
+                } else if config.browser.changes {
+                    "Chat with Work can now also run short programs in its tab group's pages, \
+                     each one approved in Chat with Work. Payments still ask on their own."
+                } else {
+                    "Scripts are allowed, and run once you also allow actions \
+                     (`cww browser allow-changes`)."
+                }
             );
         }
         BrowserCommand::DenyChanges => {
