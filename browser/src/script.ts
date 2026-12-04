@@ -536,14 +536,23 @@ async function browserCommand(run: Run, method: string, params: Record<string, a
       const first = (await groupTabs())[0];
       const tab = await chrome.tabs.create({ url: "about:blank", active: false, ...(first ? { windowId: first.windowId } : {}) });
       try {
+        // The run may have ended while the tab was made: a tab it no
+        // longer owns is closed, never recorded, held or guarded.
+        owned(run);
         await addToGroup(tab.id!, groups[0]);
+        owned(run);
         run.tabs.set(tab.id!, sessionOf(tab.id!));
         hold(tab.id!, true);
         await learnTarget(tab.id!);
+        owned(run);
         await guard(run, tab.id!);
+        owned(run);
         if (url !== "about:blank") await chrome.tabs.update(tab.id!, { url });
       } catch (error) {
         run.tabs.delete(tab.id!);
+        const identifier = run.guards.get(tab.id!);
+        run.guards.delete(tab.id!);
+        if (identifier) await send(tab.id!, "Page.removeScriptToEvaluateOnNewDocument", { identifier }, { existingOnly: true, cleanup: true }).catch(() => {});
         hold(tab.id!, false);
         await chrome.tabs.remove(tab.id!).catch(() => {});
         throw error;
