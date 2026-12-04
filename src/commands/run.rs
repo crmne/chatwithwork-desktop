@@ -583,6 +583,11 @@ fn open_folders(dir: &std::path::Path) {
 /// links included.
 fn make_caches(caches: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(caches)?;
+    // A link here could lead anywhere, if the caches ever sat in a folder a
+    // run may change: only `<data>/caches` itself may be one.
+    if std::fs::symlink_metadata(caches)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a folder's caches are a link"));
+    }
     let real = caches.canonicalize()?;
     #[cfg(unix)]
     {
@@ -681,6 +686,8 @@ mod tests {
             real,
             "made once, kept after"
         );
+        std::os::unix::fs::symlink(&elsewhere, caches.join("linked")).unwrap();
+        assert!(make_caches(&caches.join("linked")).is_err(), "never a link");
     }
 
     #[cfg(unix)]

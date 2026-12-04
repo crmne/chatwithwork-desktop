@@ -488,6 +488,7 @@ pub const CACHES: &[(&str, &str)] = &[
     ("GOCACHE", "go/build"),
     ("npm_config_cache", "npm"),
     ("npm_config_store_dir", "pnpm"),
+    ("pnpm_config_store_dir", "pnpm"),
     ("BUN_INSTALL_CACHE_DIR", "bun"),
     ("UV_CACHE_DIR", "uv"),
     ("PIP_CACHE_DIR", "pip"),
