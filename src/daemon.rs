@@ -1234,13 +1234,19 @@ impl Daemon {
         }
     }
 
-    /// Exit and let the supervisor start a worker whose sandbox fits.
+    /// Exit and let the supervisor start a worker whose sandbox fits,
+    /// unless the daemon is already stopping: a stop asked for before
+    /// this, or while it decides, is never turned into a restart.
     fn restart_for_sandbox(&self, why: &str) {
+        RESTART_FOR_SANDBOX.store(true, Ordering::SeqCst);
+        if self.shutdown.is_cancelled() {
+            RESTART_FOR_SANDBOX.store(false, Ordering::SeqCst);
+            return;
+        }
         let mut entry = AuditEntry::event("restarting");
         entry.detail = Some(why.into());
         self.audit.append(&entry);
         self.reader.stop_indexing();
-        RESTART_FOR_SANDBOX.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
     }
 

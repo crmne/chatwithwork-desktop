@@ -454,6 +454,11 @@ impl Reader {
                 state.missing.push((id, path));
                 continue;
             }
+            if !path.is_dir() {
+                // No new worker would make it a folder.
+                tracing::warn!(root = %id, "root unavailable: not a directory");
+                continue;
+            }
             if crate::sandbox::plan().is_some_and(|plan| !plan.grants(&path, root.writable)) {
                 restart = true;
                 state.missing.push((id, path));

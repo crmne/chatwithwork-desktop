@@ -78,3 +78,25 @@ fn a_folder_that_exists_but_cant_be_opened_isnt_retried() {
     assert!(!reader.roots()[0].available);
     assert!(reader.appeared().is_empty());
 }
+
+#[test]
+fn a_file_where_the_folder_should_be_is_dropped_not_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let path = base.join("later");
+    let mut config = Config {
+        roots: vec![root(path.clone())],
+        ..Config::default()
+    };
+    config.index.enabled = false;
+    let reader = Reader::new(
+        &config,
+        &Paths::under(&base.join("cww")),
+        Changes::default(),
+    )
+    .unwrap();
+    fs::write(&path, "x").unwrap();
+    assert!(!reader.open_appeared(), "no new worker for a file");
+    assert!(reader.appeared().is_empty());
+    assert!(!reader.roots()[0].available);
+}

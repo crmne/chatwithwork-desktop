@@ -214,6 +214,13 @@ pub fn confine(plan: Plan) -> Status {
     // And this computer's memory, for commands' default memory limit.
     let _ = crate::config::default_command_memory_mb();
     let status = sys::confine(&plan);
+    // And the ones gone while the rules were made, which got none either.
+    let mut plan = plan;
+    let before = std::mem::take(&mut plan.missing);
+    plan = plan.note_missing();
+    plan.missing.extend(before);
+    plan.missing.sort();
+    plan.missing.dedup();
     let _ = PLAN.set(plan);
     let _ = STATUS.set(status.clone());
     status
