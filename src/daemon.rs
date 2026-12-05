@@ -1245,10 +1245,10 @@ impl Daemon {
     }
 
     /// A shared folder whose folder didn't exist yet is opened once it
-    /// does: checked every so often, and before calls (`Reader::
-    /// open_if_appeared`), which ask for a new worker when this one's
-    /// sandbox can't read it. Commands, which start in a sandbox of their
-    /// own, already found it; file tools now do too.
+    /// does: checked every so often here, and before every file tool call
+    /// (`Reader::open_appeared`). Where this worker's sandbox can't give
+    /// it its rights, a new worker starts. Commands, which start in a
+    /// sandbox of their own, already found it; file tools now do too.
     async fn open_appeared_roots(self: Arc<Self>, shutdown: CancellationToken) {
         loop {
             tokio::select! {
@@ -1258,19 +1258,13 @@ impl Daemon {
             }
             let _reloading = self.reloads.lock().await;
             let reader = Arc::clone(&self.reader);
-            let Ok(appeared) = tokio::task::spawn_blocking(move || reader.appeared()).await else {
-                continue;
-            };
-            if appeared.is_empty() {
-                continue;
-            }
-            if crate::sandbox::plan().is_some_and(|plan| !appeared.iter().all(|p| plan.reads(p))) {
-                self.restart_for_sandbox("to read a shared folder made since it started");
+            if tokio::task::spawn_blocking(move || reader.open_appeared())
+                .await
+                .unwrap_or(false)
+            {
+                self.restart_for_sandbox("to reach a shared folder made since it started");
                 return;
             }
-            let reader = Arc::clone(&self.reader);
-            let _ = tokio::task::spawn_blocking(move || reader.open_appeared()).await;
-            self.changes.bump();
         }
     }
 

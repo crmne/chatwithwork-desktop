@@ -378,8 +378,9 @@ pub struct Reader {
     indexer: Option<Indexer>,
     cache: Mutex<VecDeque<(CacheKey, Arc<String>)>>,
     /// Told when a folder made since the daemon started needs a new worker
-    /// to be read (`Reader::open_if_appeared`).
+    /// to be read (`Reader::open_appeared`).
     pub restart_wanted: tokio::sync::Notify,
+    changes: Changes,
 }
 
 impl Reader {
@@ -388,12 +389,13 @@ impl Reader {
         let indexer = config
             .index
             .enabled
-            .then(|| Indexer::start(paths.index_dir(), indexer_settings(&state), changes));
+            .then(|| Indexer::start(paths.index_dir(), indexer_settings(&state), changes.clone()));
         Ok(Self {
             state: RwLock::new(state),
             indexer,
             cache: Mutex::new(VecDeque::new()),
             restart_wanted: tokio::sync::Notify::new(),
+            changes,
         })
     }
 
@@ -407,10 +409,14 @@ impl Reader {
     pub fn reload(&self, config: &Config, paths: &Paths) -> Result<()> {
         let mut state = build_state(config, paths)?;
         state.index_enabled = self.indexer.is_some();
+        // The indexer's settings and the state change together: a folder
+        // opened meanwhile (`open_appeared`) can't send older ones.
+        let mut installed = self.state.write().expect("reader state");
         if let Some(indexer) = &self.indexer {
             indexer.configure(indexer_settings(&state));
         }
-        *self.state.write().expect("reader state") = state;
+        *installed = state;
+        drop(installed);
         self.cache.lock().expect("cache").clear();
         Ok(())
     }
@@ -427,39 +433,32 @@ impl Reader {
             .collect()
     }
 
-    /// Before a call: open the shared folders made since they were last
-    /// tried, or, when this process's sandbox can't read them, ask for a
-    /// new worker (`restart_wanted`).
-    pub fn open_if_appeared(&self) {
-        let appeared = self.appeared();
-        if appeared.is_empty() {
-            return;
-        }
-        if crate::sandbox::plan().is_some_and(|plan| !appeared.iter().all(|p| plan.reads(p))) {
-            self.restart_wanted.notify_one();
-        } else {
-            self.open_appeared();
-        }
-    }
-
-    /// Open the shared folders whose folder exists now, so file tools find
-    /// them as commands already do. A folder that exists but still can't
-    /// be opened isn't tried again until the next reload.
-    pub fn open_appeared(&self) {
+    /// Before a call, and every so often: open the shared folders made
+    /// since they were last tried, so file tools find them as commands
+    /// already do. One this process's sandbox can't give its rights stays
+    /// missing, and asks for a new worker (`restart_wanted`). One that
+    /// exists but still can't be opened isn't tried again until the next
+    /// reload. Returns whether a new worker is needed.
+    pub fn open_appeared(&self) -> bool {
         let mut state = self.state.write().expect("reader state");
         if !state.missing.iter().any(|(_, path)| path.exists()) {
-            return;
+            return false;
         }
         let missing = std::mem::take(&mut state.missing);
-        let mut opened = false;
+        let (mut opened, mut restart) = (false, false);
         for (id, path) in missing {
+            let Some(root) = state.configured.iter().find(|r| r.id == id).cloned() else {
+                continue;
+            };
             if !path.exists() {
                 state.missing.push((id, path));
                 continue;
             }
-            let Some(root) = state.configured.iter().find(|r| r.id == id).cloned() else {
+            if crate::sandbox::plan().is_some_and(|plan| !plan.grants(&path, root.writable)) {
+                restart = true;
+                state.missing.push((id, path));
                 continue;
-            };
+            }
             match RootHandle::open(&root) {
                 Ok(handle) => {
                     tracing::info!(root = %id, "root available");
@@ -472,9 +471,18 @@ impl Reader {
                 Err(e) => tracing::warn!(root = %id, "root unavailable: {e}"),
             }
         }
-        if opened && let Some(indexer) = &self.indexer {
-            indexer.configure(indexer_settings(&state));
+        if opened {
+            // Under the state lock, so a reload can't install other
+            // settings in between.
+            if let Some(indexer) = &self.indexer {
+                indexer.configure(indexer_settings(&state));
+            }
+            self.changes.bump();
         }
+        if restart {
+            self.restart_wanted.notify_one();
+        }
+        restart
     }
 
     /// The loan of folder `root` to the bot with ID `bot`, if it's lent to it.

@@ -40,7 +40,10 @@ fn a_folder_made_after_start_opens_once_it_exists() {
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("notes.txt"), "hello").unwrap();
     assert_eq!(reader.appeared(), vec![folder.clone()]);
-    reader.open_appeared();
+    assert!(
+        !reader.open_appeared(),
+        "no new worker needed outside a sandbox"
+    );
 
     assert!(reader.roots()[0].available);
     assert!(reader.appeared().is_empty());

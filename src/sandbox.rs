@@ -102,18 +102,26 @@ impl Plan {
         self
     }
 
-    /// Whether this process may read `path`, as it is now: under a shared
-    /// folder the sandbox gave it, or still missing, so nothing to read.
-    pub fn reads(&self, path: &std::path::Path) -> bool {
+    /// Whether this process has the rights a shared folder at `path`
+    /// needs, as it is now: read, and change too when `writable`, from a
+    /// folder the sandbox gave it; or the folder is still missing, so
+    /// there's nothing to grant yet.
+    pub fn grants(&self, path: &std::path::Path, writable: bool) -> bool {
+        let given = |allowed: &&PathBuf| !self.missing.contains(allowed);
         !path.exists()
-            || self
-                .roots
-                .iter()
-                .chain(&self.writable)
-                .filter(|allowed| !self.missing.contains(allowed))
-                .any(|allowed| path.starts_with(allowed))
+            || if writable {
+                self.writable
+                    .iter()
+                    .filter(given)
+                    .any(|a| path.starts_with(a))
+            } else {
+                self.roots
+                    .iter()
+                    .chain(&self.writable)
+                    .filter(given)
+                    .any(|a| path.starts_with(a))
+            }
     }
-
     pub fn with_helper(mut self, executable: PathBuf, modules: PathBuf) -> Self {
         self.helper = Some((executable, modules));
         self
@@ -154,7 +162,9 @@ impl Plan {
                 .iter()
                 .all(|root| self.roots.iter().any(|allowed| root.starts_with(allowed)))
             // A folder made since this process was confined needs a new one.
-            && roots.iter().all(|root| self.reads(root))
+            && roots
+                .iter()
+                .all(|root| self.grants(root, writable.contains(root)))
     }
 }
 
@@ -590,12 +600,33 @@ mod tests {
         // Still missing: nothing to read, no restart.
         assert!(plan.covers(&roots, &[]));
         std::fs::create_dir_all(&later).unwrap();
-        assert!(!plan.reads(&later));
+        assert!(!plan.grants(&later, false));
         assert!(!plan.covers(&roots, &[]));
         // A folder made inside one the sandbox gave is readable already.
         std::fs::create_dir_all(&nested).unwrap();
-        assert!(plan.reads(&nested));
+        assert!(plan.grants(&nested, false));
         assert!(plan.covers(&[here, nested], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_allows_changes_needs_write_rights_not_just_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let shared = base.join("shared");
+        let work = shared.join("work");
+        std::fs::create_dir_all(&shared).unwrap();
+        let plan = Plan {
+            roots: vec![shared.clone(), work.clone()],
+            ..Plan::default()
+        }
+        .with_changes(vec![work.clone()], Vec::new())
+        .note_missing();
+        std::fs::create_dir_all(&work).unwrap();
+        // Readable through `shared`, but its write rights were never given.
+        assert!(plan.grants(&work, false));
+        assert!(!plan.grants(&work, true));
+        assert!(!plan.covers(&[shared, work.clone()], &[work]));
     }
 
     #[test]
