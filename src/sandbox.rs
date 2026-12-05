@@ -104,11 +104,11 @@ impl Plan {
 
     /// Whether this process has the rights a shared folder at `path`
     /// needs, as it is now: read, and change too when `writable`, from a
-    /// folder the sandbox gave it; or the folder is still missing, so
-    /// there's nothing to grant yet.
+    /// folder the sandbox gave it; or there's no folder there (missing,
+    /// or something else), which no new worker would change.
     pub fn grants(&self, path: &std::path::Path, writable: bool) -> bool {
         let given = |allowed: &&PathBuf| !self.missing.contains(allowed);
-        !path.exists()
+        !path.is_dir()
             || if writable {
                 self.writable
                     .iter()
@@ -613,6 +613,20 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         assert!(plan.grants(&nested, false));
         assert!(plan.covers(&[here, nested], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_where_a_folder_was_missing_needs_no_new_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let later = tmp.path().canonicalize().unwrap().join("later");
+        let plan = Plan {
+            roots: vec![later.clone()],
+            ..Plan::default()
+        }
+        .note_missing();
+        std::fs::write(&later, "x").unwrap();
+        assert!(plan.covers(&[later], &[]));
     }
 
     #[cfg(target_os = "linux")]

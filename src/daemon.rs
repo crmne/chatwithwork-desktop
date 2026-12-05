@@ -1238,7 +1238,10 @@ impl Daemon {
     /// unless the daemon is already stopping: a stop asked for before
     /// this, or while it decides, is never turned into a restart.
     fn restart_for_sandbox(&self, why: &str) {
-        RESTART_FOR_SANDBOX.store(true, Ordering::SeqCst);
+        // Already restarting: asking again changes nothing.
+        if RESTART_FOR_SANDBOX.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if self.shutdown.is_cancelled() {
             RESTART_FOR_SANDBOX.store(false, Ordering::SeqCst);
             return;

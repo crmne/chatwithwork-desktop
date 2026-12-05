@@ -450,14 +450,18 @@ impl Reader {
             let Some(root) = state.configured.iter().find(|r| r.id == id).cloned() else {
                 continue;
             };
-            if !path.exists() {
-                state.missing.push((id, path));
-                continue;
-            }
-            if !path.is_dir() {
-                // No new worker would make it a folder.
-                tracing::warn!(root = %id, "root unavailable: not a directory");
-                continue;
+            match std::fs::metadata(&path) {
+                // Still missing, or gone again meanwhile.
+                Err(_) => {
+                    state.missing.push((id, path));
+                    continue;
+                }
+                Ok(found) if !found.is_dir() => {
+                    // No new worker would make it a folder.
+                    tracing::warn!(root = %id, "root unavailable: not a directory");
+                    continue;
+                }
+                Ok(_) => {}
             }
             if crate::sandbox::plan().is_some_and(|plan| !plan.grants(&path, root.writable)) {
                 restart = true;
