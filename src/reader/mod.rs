@@ -194,6 +194,11 @@ struct State {
     allow_hardlinks: bool,
     limits: Limits,
     index_enabled: bool,
+    index_watch: bool,
+    index_rescan: Duration,
+    /// Shared folders whose folder didn't exist when they were opened, by
+    /// ID: opened once it does (`Reader::open_appeared`).
+    missing: Vec<(String, std::path::PathBuf)>,
 }
 
 type CacheKey = (String, (u64, u64), i64, u64);
@@ -372,6 +377,9 @@ pub struct Reader {
     state: RwLock<State>,
     indexer: Option<Indexer>,
     cache: Mutex<VecDeque<(CacheKey, Arc<String>)>>,
+    /// Told when a folder made since the daemon started needs a new worker
+    /// to be read (`Reader::open_if_appeared`).
+    pub restart_wanted: tokio::sync::Notify,
 }
 
 impl Reader {
@@ -380,11 +388,12 @@ impl Reader {
         let indexer = config
             .index
             .enabled
-            .then(|| Indexer::start(paths.index_dir(), indexer_settings(&state, config), changes));
+            .then(|| Indexer::start(paths.index_dir(), indexer_settings(&state), changes));
         Ok(Self {
             state: RwLock::new(state),
             indexer,
             cache: Mutex::new(VecDeque::new()),
+            restart_wanted: tokio::sync::Notify::new(),
         })
     }
 
@@ -399,11 +408,73 @@ impl Reader {
         let mut state = build_state(config, paths)?;
         state.index_enabled = self.indexer.is_some();
         if let Some(indexer) = &self.indexer {
-            indexer.configure(indexer_settings(&state, config));
+            indexer.configure(indexer_settings(&state));
         }
         *self.state.write().expect("reader state") = state;
         self.cache.lock().expect("cache").clear();
         Ok(())
+    }
+
+    /// The folders of shared folders that were missing when they were
+    /// opened and exist now.
+    pub fn appeared(&self) -> Vec<std::path::PathBuf> {
+        let state = self.state.read().expect("reader state");
+        state
+            .missing
+            .iter()
+            .filter(|(_, path)| path.exists())
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
+    /// Before a call: open the shared folders made since they were last
+    /// tried, or, when this process's sandbox can't read them, ask for a
+    /// new worker (`restart_wanted`).
+    pub fn open_if_appeared(&self) {
+        let appeared = self.appeared();
+        if appeared.is_empty() {
+            return;
+        }
+        if crate::sandbox::plan().is_some_and(|plan| !appeared.iter().all(|p| plan.reads(p))) {
+            self.restart_wanted.notify_one();
+        } else {
+            self.open_appeared();
+        }
+    }
+
+    /// Open the shared folders whose folder exists now, so file tools find
+    /// them as commands already do. A folder that exists but still can't
+    /// be opened isn't tried again until the next reload.
+    pub fn open_appeared(&self) {
+        let mut state = self.state.write().expect("reader state");
+        if !state.missing.iter().any(|(_, path)| path.exists()) {
+            return;
+        }
+        let missing = std::mem::take(&mut state.missing);
+        let mut opened = false;
+        for (id, path) in missing {
+            if !path.exists() {
+                state.missing.push((id, path));
+                continue;
+            }
+            let Some(root) = state.configured.iter().find(|r| r.id == id).cloned() else {
+                continue;
+            };
+            match RootHandle::open(&root) {
+                Ok(handle) => {
+                    tracing::info!(root = %id, "root available");
+                    state.roots.push(Arc::new(handle));
+                    opened = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    state.missing.push((id, path));
+                }
+                Err(e) => tracing::warn!(root = %id, "root unavailable: {e}"),
+            }
+        }
+        if opened && let Some(indexer) = &self.indexer {
+            indexer.configure(indexer_settings(&state));
+        }
     }
 
     /// The loan of folder `root` to the bot with ID `bot`, if it's lent to it.
@@ -1066,10 +1137,16 @@ impl ChangeView {
 fn build_state(config: &Config, paths: &Paths) -> Result<State> {
     let deny = Arc::new(DenyList::from_config(&config.deny, paths)?);
     let mut roots = Vec::new();
+    let mut missing = Vec::new();
     for root in &config.roots {
         match RootHandle::open(root) {
             Ok(handle) => roots.push(Arc::new(handle)),
-            Err(e) => tracing::warn!(root = %root.id, "root unavailable: {e}"),
+            Err(e) => {
+                tracing::warn!(root = %root.id, "root unavailable: {e}");
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    missing.push((root.id.clone(), root.path.clone()));
+                }
+            }
         }
     }
     Ok(State {
@@ -1087,18 +1164,21 @@ fn build_state(config: &Config, paths: &Paths) -> Result<State> {
         allow_hardlinks: config.deny.allow_hardlinks,
         limits: config.limits.clone(),
         index_enabled: config.index.enabled,
+        index_watch: config.index.watch,
+        index_rescan: Duration::from_secs(config.index.rescan_secs.max(60)),
+        missing,
     })
 }
 
-fn indexer_settings(state: &State, config: &Config) -> IndexerSettings {
+fn indexer_settings(state: &State) -> IndexerSettings {
     IndexerSettings {
         roots: state.roots.clone(),
         deny: Arc::clone(&state.deny),
         allow_hardlinks: state.allow_hardlinks,
         max_file_bytes: state.limits.max_index_file_bytes,
-        watch: config.index.watch,
+        watch: state.index_watch,
         max_watches: watch::default_limit(),
-        rescan: Duration::from_secs(config.index.rescan_secs.max(60)),
+        rescan: state.index_rescan,
     }
 }
 
@@ -1163,6 +1243,8 @@ pub fn format_time(secs: i64) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+mod appear_tests;
 #[cfg(test)]
 mod upload_tests;
 

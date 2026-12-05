@@ -56,6 +56,10 @@ pub struct Plan {
     /// Trusted installed code only: exact executable and its immutable
     /// module directory. Never a shared folder or writable CWW state.
     pub helper: Option<(PathBuf, PathBuf)>,
+    /// Shared folders that didn't exist when the process was confined.
+    /// Landlock attaches a rule to a folder that exists, so the process
+    /// can't read one made later: a new worker has to start for it.
+    pub missing: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -76,7 +80,38 @@ impl Plan {
             socket: paths.socket_path(),
             keychain,
             helper: None,
+            missing: Vec::new(),
         }
+    }
+
+    /// Note the shared folders that don't exist now, which the sandbox
+    /// can't give this process (Landlock only: Seatbelt's rules name paths,
+    /// which a folder made later still matches).
+    pub fn note_missing(mut self) -> Self {
+        if cfg!(target_os = "linux") {
+            self.missing = self
+                .roots
+                .iter()
+                .chain(&self.writable)
+                .filter(|p| !p.exists())
+                .cloned()
+                .collect();
+            self.missing.sort();
+            self.missing.dedup();
+        }
+        self
+    }
+
+    /// Whether this process may read `path`, as it is now: under a shared
+    /// folder the sandbox gave it, or still missing, so nothing to read.
+    pub fn reads(&self, path: &std::path::Path) -> bool {
+        !path.exists()
+            || self
+                .roots
+                .iter()
+                .chain(&self.writable)
+                .filter(|allowed| !self.missing.contains(allowed))
+                .any(|allowed| path.starts_with(allowed))
     }
 
     pub fn with_helper(mut self, executable: PathBuf, modules: PathBuf) -> Self {
@@ -118,6 +153,8 @@ impl Plan {
             && roots
                 .iter()
                 .all(|root| self.roots.iter().any(|allowed| root.starts_with(allowed)))
+            // A folder made since this process was confined needs a new one.
+            && roots.iter().all(|root| self.reads(root))
     }
 }
 
@@ -160,6 +197,7 @@ pub fn disabled(reason: &str) {
 
 /// Confine this process. Must run before any other thread starts.
 pub fn confine(plan: Plan) -> Status {
+    let plan = plan.note_missing();
     // Read the system's watch quota while /proc/sys is still readable: the
     // confined daemon can't, and would guess too high.
     let _ = crate::reader::watch::default_limit();
@@ -535,6 +573,31 @@ mod sys {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_made_after_confining_needs_a_new_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (here, later) = (base.join("here"), base.join("bots/solco"));
+        std::fs::create_dir_all(&here).unwrap();
+        let nested = here.join("made-later");
+        let roots = vec![here.clone(), later.clone(), nested.clone()];
+        let plan = Plan {
+            roots: roots.clone(),
+            ..Plan::default()
+        }
+        .note_missing();
+        // Still missing: nothing to read, no restart.
+        assert!(plan.covers(&roots, &[]));
+        std::fs::create_dir_all(&later).unwrap();
+        assert!(!plan.reads(&later));
+        assert!(!plan.covers(&roots, &[]));
+        // A folder made inside one the sandbox gave is readable already.
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(plan.reads(&nested));
+        assert!(plan.covers(&[here, nested], &[]));
+    }
+
     #[test]
     fn seatbelt_helper_grant_is_one_executable_and_read_only_modules() {
         let plan = Plan::default().with_helper(
@@ -699,6 +762,7 @@ mod tests {
             socket: "/Users/u/.local/state/cww/cww.sock".into(),
             keychain: true,
             helper: None,
+            missing: Vec::new(),
         };
         let profile = seatbelt::profile(&plan);
         assert!(profile.contains(r#"(subpath "/Users/u/My \"odd\" folder")"#));

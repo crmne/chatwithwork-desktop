@@ -408,6 +408,10 @@ impl LocalFiles {
             self.inner.audit.append(&entry);
             return None;
         }
+        if READ_TOOLS.contains(&name) || CHANGE_TOOLS.contains(&name) {
+            // A folder made since it was last tried is found right away.
+            self.inner.reader.open_if_appeared();
+        }
         let args = Value::Object(args.unwrap_or_default());
         let mut entry = AuditEntry::event("tool");
         entry.tool = Some(name.to_string());
