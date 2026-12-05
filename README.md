@@ -55,7 +55,7 @@ Chat with Work in a window of its own, and `cww tui` in your terminal: chats, bo
 | Mac | [`.dmg`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-macOS-universal.dmg), or `brew install --cask crmne/tap/chat-with-work` |
 | Windows | [`.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi) ([Arm](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi)) |
 | Debian, Ubuntu | [`.deb`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.deb), then `sudo apt install ./Chat-with-Work-Desktop-*.deb` |
-| Fedora | `sudo dnf copr enable paolino/chatwithwork-desktop && sudo dnf install chatwithwork-desktop` |
+| Fedora | `sudo dnf install https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.rpm` (on Arm, `-aarch64.rpm`) |
 | Arch | `yay -S chatwithwork-desktop-bin` |
 | macOS or Linux, one line | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh \| sh` |
 

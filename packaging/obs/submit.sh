@@ -5,9 +5,9 @@
 #   submit.sh 0.16.2            # stage the new spec and archives in dist/obs and show the change
 #   submit.sh 0.16.2 --submit   # also commit them, which makes OBS rebuild and publish
 #
-# The spec and archives come from packaging/copr/submit.sh, which checks
+# The spec and archives come from packaging/rpm/srpm.sh, which checks
 # checksums.txt against its signature and the release key and the archives
-# against it, so OBS gets the same files as COPR. The previous version's
+# against it, so OBS gets the same files as the release. The previous version's
 # archives are removed from the package.
 #
 # The OBS login is the account `plenty`. It's read from OBS_USERNAME and
@@ -16,7 +16,7 @@
 # by you, removed on exit, and is never printed.
 #
 # OBS_ROOT points the script at another checkout (the tests use it with
-# stand-ins for the COPR script, osc and op-cache).
+# stand-ins for the source RPM script, osc and op-cache).
 set -euo pipefail
 version="${1:?version, e.g. 0.16.2}"
 version="${version#v}"
@@ -30,10 +30,10 @@ project="${OBS_PROJECT:-home:plenty}"
 package="chatwithwork-desktop"
 apiurl="${OBS_APIURL:-https://api.opensuse.org}"
 root="${OBS_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
-copr="$root/dist/copr"
+srpm="$root/dist/srpm"
 out="$root/dist/obs"
 
-"$root/packaging/copr/submit.sh" "$version"
+"$root/packaging/rpm/srpm.sh" "$version"
 
 username="${OBS_USERNAME:-$(op-cache read "op://Plenty/openSUSE/username")}"
 password="${OBS_PASSWORD:-$(op-cache read "op://Plenty/openSUSE/password")}"
@@ -62,9 +62,9 @@ rm -rf "$out" && mkdir -p "$out"
   { echo "couldn't check out $project/$package from $apiurl" >&2; exit 1; }
 work="$out/$package"
 find "$work" -maxdepth 1 \( -name 'cww-app-v*-unknown-linux-gnu.tar.gz' -o -name 'Chat-with-Work-Desktop-*-Linux-*.tar.gz' \) -delete
-cp "$copr/SPECS/$package.spec" "$work/"
-# The two Linux app archives COPR's script downloaded, as the release names them.
-cp "$copr"/SOURCES/*.tar.gz "$work/"
+cp "$srpm/SPECS/$package.spec" "$work/"
+# The two Linux app archives srpm.sh downloaded, as the release names them.
+cp "$srpm"/SOURCES/*.tar.gz "$work/"
 (cd "$work" && osc addremove >/dev/null && osc status)
 
 if $submit; then
