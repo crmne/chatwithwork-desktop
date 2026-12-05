@@ -851,7 +851,7 @@ pub fn run(
             let opener = handle.clone();
             std::thread::spawn(move || open(&opener, &first_open));
             if single {
-                crate::first_launch::ask_once(desktop.paths.clone());
+                crate::first_launch::check_at_launch(desktop.paths.clone());
             }
             start_updates(&desktop, receipt);
             #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "demo"))]

@@ -9,7 +9,8 @@ use crate::paths::Paths;
 pub struct AppState {
     /// The welcome page was finished or skipped.
     pub onboarded: bool,
-    /// The first launch asked for notification permission (first_launch.rs).
+    /// An earlier version asked for notification permission at first
+    /// launch; nothing asks at launch now (first_launch.rs).
     pub notifications_asked: bool,
     /// The release whose update notice was dismissed (update.rs), for a
     /// copy a package manager updates.

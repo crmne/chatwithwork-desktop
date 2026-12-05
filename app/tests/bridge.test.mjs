@@ -14,7 +14,7 @@ const template = readFileSync(new URL("../src/bridge.js", import.meta.url), "utf
   .replaceAll("__SETTINGS_PROOF__", JSON.stringify("test-proof"));
 
 // A page at `origin` whose app answers each invoke with `answer(command, args)`.
-function page({ origin = ORIGIN, answer = () => true, frame = false } = {}) {
+function page({ origin = ORIGIN, answer = () => true, frame = false, offer = false } = {}) {
   const calls = [];
   const listeners = {};
   const on = (target) => (type, listener) => (listeners[`${target}:${type}`] ||= []).push(listener);
@@ -36,9 +36,16 @@ function page({ origin = ORIGIN, answer = () => true, frame = false } = {}) {
   window.alert = () => assert.fail("the plugin's alert ran");
   window.confirm = () => assert.fail("the plugin's confirm ran");
   const document = { addEventListener: on("document") };
-  vm.runInNewContext(template, { window, document, URL, URLSearchParams, File, Element: class {}, HTMLFormElement: class {} });
-  const fire = (key) => (listeners[key] || []).forEach((listener) => listener({}));
-  return { window, calls, fire };
+  // A signed-in page of Chat with Work that offers notifications.
+  if (offer) {
+    document.documentElement = { dataset: {} };
+    document.querySelector = (selector) => (selector === "[data-controller~='notification-offer']" ? {} : null);
+  }
+  // Waits pass at once.
+  const setTimeout = (resolve) => resolve();
+  vm.runInNewContext(template, { window, document, URL, URLSearchParams, File, setTimeout, Element: class {}, HTMLFormElement: class {} });
+  const fire = (key) => Promise.all((listeners[key] || []).map((listener) => listener({})));
+  return { window, document, calls, fire };
 }
 
 // A form like the ones Rails draws, with a hidden _method field.
@@ -166,4 +173,54 @@ test("only the top frame gets placement, with app-supplied proof and actual view
   assert.equal(calls[0].args.proof, "test-proof");
   assert.deepEqual(calls[0].args.request.viewport, {width:1000,height:800});
   assert.equal(page({frame:true}).window.ChatWithWorkDesktop.preferences, undefined);
+});
+
+// Answers computer_notifications with each of `permissions` in turn, the
+// last one from then on.
+const permissions = (...answers) => (command) => {
+  if (command !== "computer_notifications") return true;
+  return { permission: answers.length > 1 ? answers.shift() : answers[0], connected: true };
+};
+const settled = () => new Promise((resolve) => setImmediate(resolve));
+const asked = (calls) => calls.filter(({ command, args }) => command === "computer_notifications" && args.ask);
+
+test("a page that offers notifications reads whether anyone decided, and asks nothing", async () => {
+  const { document, calls, fire } = page({ offer: true, answer: permissions("unavailable", "not_determined") });
+  await fire("document:turbo:load");
+  await settled();
+  assert.equal(document.documentElement.dataset.pushStatus, "default");
+  assert.deepEqual(asked(calls), []);
+  assert.ok(calls.every(({ command }) => command === "computer_notifications"));
+});
+
+test("Turn on asks the system, and the page hears its answer", async () => {
+  const { document, calls, fire } = page({ offer: true, answer: permissions("not_determined", "not_determined", "granted") });
+  await fire("document:turbo:load");
+  await settled();
+  await fire("document:notification-offer:accept");
+  await settled();
+  assert.equal(asked(calls).length, 1);
+  assert.equal(document.documentElement.dataset.pushStatus, "on");
+});
+
+test("a refusal reads as denied, and Linux's unknown as on", async () => {
+  for (const [permission, status] of [["denied", "denied"], ["unknown", "on"]]) {
+    const { document, fire } = page({ offer: true, answer: permissions(permission) });
+    await fire("document:turbo:load");
+    await settled();
+    assert.equal(document.documentElement.dataset.pushStatus, status, permission);
+  }
+});
+
+test("pages without the offer, and frames, never ask about notifications", async () => {
+  const plain = page();
+  await plain.fire("document:turbo:load");
+  await settled();
+  assert.deepEqual(plain.calls, []);
+
+  const frame = page({ offer: true, frame: true });
+  await frame.fire("document:turbo:load");
+  await frame.fire("document:notification-offer:accept");
+  await settled();
+  assert.deepEqual(frame.calls, []);
 });

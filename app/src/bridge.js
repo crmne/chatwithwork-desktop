@@ -95,6 +95,56 @@
     configurable: false,
   });
 
+  // Notifications. The page offers them in its own word before the
+  // system's prompt (Chat with Work's notification_offer_controller.js),
+  // only while nobody has decided, which it reads from data-push-status on
+  // <html> as it does in a browser. Here that comes from this computer:
+  // not_determined is "default", granted (or Linux's unknown, where nothing
+  // needs allowing) "on", denied "denied". Its Turn on dispatches
+  // notification-offer:accept, which asks the system; Not now asks
+  // nothing. The app itself never asks at launch (first_launch.rs).
+  if (window.top === window) {
+    const PUSH_STATUS = { not_determined: "default", granted: "on", unknown: "on", denied: "denied" };
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let permission = null;
+    const show = () => {
+      const status = PUSH_STATUS[permission];
+      if (status && document.documentElement) document.documentElement.dataset.pushStatus = status;
+    };
+    const read = async () => {
+      try {
+        permission = (await computer.notifications())?.permission ?? null;
+      } catch {
+        permission = null;
+      }
+      show();
+    };
+    // Until the agent's helper answers (it starts at launch), or while the
+    // system's prompt is open.
+    const settle = async (pending, tries) => {
+      for (let i = 0; i < tries; i++) {
+        await read();
+        if (!pending(permission)) return;
+        await wait(2000);
+      }
+    };
+    const offered = () => Boolean(document.querySelector?.("[data-controller~='notification-offer']"));
+    const notice = () => {
+      show();
+      if (offered() && !PUSH_STATUS[permission]) settle((p) => !PUSH_STATUS[p], 15);
+    };
+    document.addEventListener("turbo:load", notice);
+    window.addEventListener("DOMContentLoaded", notice);
+    document.addEventListener("notification-offer:accept", async () => {
+      try {
+        await computer.allowNotifications();
+      } catch {
+        return;
+      }
+      settle((p) => !PUSH_STATUS[p] || p === "not_determined", 60);
+    });
+  }
+
   // Dialogs. The dialog plugin's own script replaces window.alert() and
   // window.confirm() with calls these pages may not make, so a
   // data-turbo-confirm button did nothing and an alert showed nothing.
