@@ -220,12 +220,12 @@ cp "{served}" "$out"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((out / "lib").iterdir()) if (out / "lib").exists() else [], [])
 
-    def test_copr_spec_installs_what_the_arch_package_installs(self):
+    def test_rpm_spec_installs_what_the_arch_package_installs(self):
         # The spec's %install, with RPM's macros expanded as Fedora does, run
         # over each architecture's release archive: the same files as the AUR
         # package, every one listed in %files.
-        spec = (ROOT / "packaging/copr/chatwithwork-desktop.spec.in").read_text()
-        # submit.sh fills exactly these placeholders.
+        spec = (ROOT / "packaging/rpm/chatwithwork-desktop.spec.in").read_text()
+        # srpm.sh fills exactly these placeholders.
         self.assertEqual(set(re.findall(r"@[A-Z0-9_]+@", spec)),
                          {"@VERSION@", "@PKGREL@", "@LINUX_APP_AMD64_SHA256@", "@LINUX_APP_ARM64_SHA256@",
                           "@POSTINSTALL@", "@CHANGELOG_DATE@"})
@@ -310,13 +310,13 @@ cp "$TEST_RELEASE/$name" "$output"
         return result, install, data
 
     def obs_submit(self, *args, osc_fails=None):
-        """Run packaging/obs/submit.sh against stand-ins for the COPR script, osc and op-cache."""
+        """Run packaging/obs/submit.sh against stand-ins for the source RPM script, osc and op-cache."""
         root = self.work / "obs-root"
-        sources = root / "dist/copr/SOURCES"
-        executable(root / "packaging/copr/submit.sh", f"""#!/bin/sh
+        sources = root / "dist/srpm/SOURCES"
+        executable(root / "packaging/rpm/srpm.sh", f"""#!/bin/sh
 set -e
-mkdir -p "{sources}" "{root}/dist/copr/SPECS"
-echo "spec $1" > "{root}/dist/copr/SPECS/chatwithwork-desktop.spec"
+mkdir -p "{sources}" "{root}/dist/srpm/SPECS"
+echo "spec $1" > "{root}/dist/srpm/SPECS/chatwithwork-desktop.spec"
 for arch in x86_64 aarch64; do echo "$arch $1" > "{sources}/cww-app-v$1-$arch-unknown-linux-gnu.tar.gz"; done
 """)
         log = self.work / "osc.log"

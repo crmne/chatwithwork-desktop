@@ -1,6 +1,6 @@
-# Fedora COPR (paolino/chatwithwork-desktop) and openSUSE: the release's
-# complete Linux archive, with the same files as the release's .rpm.
-# Rendered and submitted by packaging/copr/submit.sh; see PACKAGING.md,
+# openSUSE's Build Service: the release's complete Linux archive, with the
+# same files as the release's .rpm. Rendered by packaging/rpm/srpm.sh and
+# submitted by packaging/obs/submit.sh; see PACKAGING.md,
 # "Package managers".
 %global debug_package %{nil}
 # The browser engine's files are hashed into its manifest, so nothing may

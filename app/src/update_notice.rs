@@ -56,7 +56,7 @@ impl From<ManagedUpdate> for Managed {
 /// How this copy was installed, as far as the computer tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installed {
-    /// A package manager with a repository: pacman and the AUR, COPR,
+    /// A package manager with a repository: pacman and the AUR,
     /// openSUSE's Build Service, Homebrew, Nix, Snap, cargo.
     Managed(Managed),
     /// The release's `.deb`: there's no APT repository to upgrade from.
@@ -187,8 +187,10 @@ pub fn installed(
                 ..
             },
         ) => {
-            // COPR and the Build Service stamp their own vendor; the
-            // release's .rpm says Plenty.
+            // The Build Service stamps its own vendor; the release's .rpm
+            // says Plenty. The Fedora COPR isn't updated any more (it
+            // stopped at 0.19.0), so its copies update from the release's
+            // .rpm, which has the same package name.
             let vendor = probe
                 .run(
                     "rpm",
@@ -201,7 +203,7 @@ pub fn installed(
                 )
                 .unwrap_or_default()
                 .to_lowercase();
-            if vendor == "plenty" {
+            if vendor == "plenty" || vendor.starts_with("fedora copr") {
                 Installed::Rpm
             } else if vendor.is_empty() {
                 // rpm didn't say: not known to be a repository install.
@@ -256,7 +258,7 @@ pub fn notice_from(
             let how = match (managed.manager, managed.command.is_some()) {
                 (Manager::Aur, _) => "Installed from the AUR. Update it with your AUR helper.",
                 (Manager::Pacman, _) => "Installed with pacman. Update it with pacman.",
-                (Manager::Dnf, _) => "Installed from COPR. Update it with dnf.",
+                (Manager::Dnf, _) => "Installed with dnf. Update it with dnf.",
                 (Manager::Zypper, _) => {
                     "Installed from openSUSE's Build Service. Update it with zypper."
                 }
@@ -359,7 +361,7 @@ fn shell_path(path: &Path, home: Option<&Path>) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// `CWW_DEMO_INSTALLED` (`aur`, `deb`, `copr`, `obs`, `rpm`, `homebrew`,
+/// `CWW_DEMO_INSTALLED` (`aur`, `deb`, `obs`, `rpm`, `homebrew`,
 /// `nix`, `flatpak`, `appimage`, `installer`, `pkg`) stands in for
 /// detection in --demo builds, for pictures of each notice.
 #[cfg(feature = "demo")]
@@ -373,10 +375,6 @@ fn demo() -> Option<Installed> {
     Some(match std::env::var("CWW_DEMO_INSTALLED").ok()?.as_str() {
         "aur" => managed(Manager::Aur, "yay -Syu chatwithwork-desktop-bin"),
         "deb" => Installed::Deb,
-        "copr" => managed(
-            Manager::Dnf,
-            "sudo dnf upgrade --refresh chatwithwork-desktop",
-        ),
         "obs" => managed(
             Manager::Zypper,
             "sudo zypper refresh && sudo zypper update chatwithwork-desktop",
@@ -497,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn rpm_vendors_tell_copr_and_obs_from_the_release_file() {
+    fn copr_copies_update_from_the_release_file() {
         let dnf = Unsupported::SystemPackage(fastframe_update::PackageManager::Dnf);
         let copr = Fake {
             vendor: Some("Fedora Copr - user paolino".into()),
@@ -506,7 +504,7 @@ mod tests {
         let command = "sudo dnf upgrade --refresh chatwithwork-desktop";
         assert_eq!(
             at(dnf.clone(), managed(Manager::Dnf, command), &copr),
-            Installed::Managed(managed(Manager::Dnf, command).unwrap())
+            Installed::Rpm
         );
         let file = Fake {
             vendor: Some("Plenty".into()),
