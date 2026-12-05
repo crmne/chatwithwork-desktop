@@ -107,16 +107,21 @@
     const PUSH_STATUS = { not_determined: "default", granted: "on", unknown: "on", denied: "denied" };
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     let permission = null;
+    // Only the latest read counts: an older one answering late never
+    // writes over what a newer one found (Turn on's answer included).
+    let reads = 0;
     const show = () => {
       const status = PUSH_STATUS[permission];
       if (status && document.documentElement) document.documentElement.dataset.pushStatus = status;
     };
     const read = async () => {
+      const mine = ++reads;
+      let answer = null;
       try {
-        permission = (await computer.notifications())?.permission ?? null;
-      } catch {
-        permission = null;
-      }
+        answer = (await computer.notifications())?.permission ?? null;
+      } catch {}
+      if (mine !== reads) return;
+      permission = answer;
       show();
     };
     // Until the agent's helper answers (it starts at launch), or while the
@@ -129,9 +134,11 @@
       }
     };
     const offered = () => Boolean(document.querySelector?.("[data-controller~='notification-offer']"));
+    // Read on every page that offers them: the person may have allowed
+    // them in Settings since.
     const notice = () => {
       show();
-      if (offered() && !PUSH_STATUS[permission]) settle((p) => !PUSH_STATUS[p], 15);
+      if (offered()) settle((p) => !PUSH_STATUS[p], 15);
     };
     document.addEventListener("turbo:load", notice);
     window.addEventListener("DOMContentLoaded", notice);

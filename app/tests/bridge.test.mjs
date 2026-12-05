@@ -224,3 +224,34 @@ test("pages without the offer, and frames, never ask about notifications", async
   await settled();
   assert.deepEqual(frame.calls, []);
 });
+
+test("each page that offers them reads again, so an allow from Settings counts", async () => {
+  const { document, fire } = page({ offer: true, answer: permissions("not_determined", "granted") });
+  await fire("document:turbo:load");
+  await settled();
+  assert.equal(document.documentElement.dataset.pushStatus, "default");
+  await fire("document:turbo:load");
+  await settled();
+  assert.equal(document.documentElement.dataset.pushStatus, "on");
+});
+
+test("a read that answers late never writes over a newer one", async () => {
+  let late;
+  const answers = ["granted"];
+  const { document, fire } = page({
+    offer: true,
+    answer: (command, args) => {
+      if (command !== "computer_notifications") return true;
+      if (!late) return new Promise((resolve) => { late = () => resolve({ permission: "not_determined" }); });
+      return args.ask ? {} : { permission: answers[0] };
+    },
+  });
+  fire("document:turbo:load");
+  await settled();
+  await fire("document:notification-offer:accept");
+  await settled();
+  assert.equal(document.documentElement.dataset.pushStatus, "on");
+  late();
+  await settled();
+  assert.equal(document.documentElement.dataset.pushStatus, "on");
+});
