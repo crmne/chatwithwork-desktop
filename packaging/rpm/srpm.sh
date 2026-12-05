@@ -1,28 +1,21 @@
 #!/usr/bin/env bash
-# Build Chat with Work Desktop's source RPM for Fedora COPR from a published
-# release, and submit it to paolino/chatwithwork-desktop.
+# Build Chat with Work Desktop's source RPM from a published release, for
+# openSUSE's Build Service (packaging/obs/submit.sh).
 #
-#   submit.sh 0.11.0            # render the spec and build the SRPM in dist/copr
-#   submit.sh 0.11.0 --submit   # also submit it (needs ~/.config/copr)
+#   srpm.sh 0.11.0              # render the spec and build the SRPM in dist/srpm
 #
 # checksums.txt is checked against its signature and the release key, the
 # archives against checksums.txt, and the spec's %prep checks them again, so
-# COPR's packages carry the same files as the release's .rpm. Builds run in a
+# the packages built from it carry the same files as the release's .rpm. Builds run in a
 # Fedora container; only Docker (or Podman) is needed on this machine.
 set -euo pipefail
 version="${1:?version, e.g. 0.11.0}"
 version="${version#v}"
-submit=false
-case "${2:-}" in
-  "") ;;
-  --submit) submit=true ;;
-  *) echo "unknown argument: $2 (expected --submit)" >&2; exit 2 ;;
-esac
+[ -z "${2:-}" ] || { echo "unknown argument: $2" >&2; exit 2; }
 pkgrel="${PKGREL:-1}"
 repo="crmne/chatwithwork-desktop"
-project="${COPR_PROJECT:-paolino/chatwithwork-desktop}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-out="$root/dist/copr"
+out="$root/dist/srpm"
 engine="$(command -v podman || command -v docker)"
 platform="linux/$(uname -m | sed -e s/x86_64/amd64/ -e s/aarch64/arm64/)"
 rm -rf "$out" && mkdir -p "$out/SOURCES" "$out/SPECS"
@@ -56,13 +49,16 @@ done
 # matches what was released. Releases from before the spec existed (0.11.0)
 # use this checkout's, and say so.
 spec_in="$out/chatwithwork-desktop.spec.in"
+# The spec moved from packaging/copr/ to packaging/rpm/ after 0.21.0.
 if ! gh api -H "Accept: application/vnd.github.raw" \
+    "repos/$repo/contents/packaging/rpm/chatwithwork-desktop.spec.in?ref=v$version" > "$spec_in" 2>/dev/null &&
+   ! gh api -H "Accept: application/vnd.github.raw" \
     "repos/$repo/contents/packaging/copr/chatwithwork-desktop.spec.in?ref=v$version" > "$spec_in" 2>/dev/null; then
-  echo "v$version has no packaging/copr spec; using this checkout's" >&2
+  echo "v$version has no rpm spec; using this checkout's" >&2
   # Its sources by the names that release has.
   sed -e "s|/Chat-with-Work-Desktop-%{version}-Linux-x86_64.tar.gz|/$(archive x86_64 | sed "s/$version/%{version}/g")|" \
       -e "s|/Chat-with-Work-Desktop-%{version}-Linux-aarch64.tar.gz|/$(archive aarch64 | sed "s/$version/%{version}/g")|" \
-      "$root/packaging/copr/chatwithwork-desktop.spec.in" > "$spec_in"
+      "$root/packaging/rpm/chatwithwork-desktop.spec.in" > "$spec_in"
 fi
 postinstall="$out/postinstall.sh"
 gh api -H "Accept: application/vnd.github.raw" \
@@ -96,11 +92,3 @@ fi
 srpm="$(ls "$out"/SRPMS/chatwithwork-desktop-"$version"-"$pkgrel".*.src.rpm)"
 echo "Built $srpm"
 
-if $submit; then
-  [ -f "$HOME/.config/copr" ] || { echo "No ~/.config/copr: get an API token at https://copr.fedorainfracloud.org/api/"; exit 1; }
-  "$engine" run --rm --platform "$platform" -v "$out:/work:Z" -v "$HOME/.config/copr:/root/.config/copr:ro,Z" \
-    registry.fedoraproject.org/fedora:latest bash -euc "
-      dnf -q -y install copr-cli >/dev/null
-      copr-cli build --nowait $project /work/SRPMS/$(basename "$srpm")
-    "
-fi
