@@ -50,7 +50,6 @@ chatwithwork-desktop-$v-1.aarch64.rpm|$name-$v-Linux-aarch64.rpm|$name-Linux-aar
 chatwithwork-desktop-$v-x86_64.flatpak|$name-$v-Linux-x86_64.flatpak||yes
 chatwithwork-desktop-$v-aarch64.flatpak|$name-$v-Linux-aarch64.flatpak||yes
 cww-installer.sh|$name-install.sh||yes
-cww-installer.ps1|$name-install.ps1||yes
 cww-v$v-macos-universal.tar.gz|$name-$v-macOS-universal.tar.gz||no
 cww-app-v$v-x86_64-unknown-linux-gnu.tar.gz|$name-$v-Linux-x86_64.tar.gz||yes
 cww-app-v$v-aarch64-unknown-linux-gnu.tar.gz|$name-$v-Linux-aarch64.tar.gz||yes

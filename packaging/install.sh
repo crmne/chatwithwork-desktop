@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install Chat with Work Desktop: the desktop app, the cww terminal
-# interface and the background agent.
+# Install Chat with Work Desktop on Linux: the desktop app, the cww
+# terminal interface and the background agent.
 #
 #   curl -fsSL https://chatwithwork.com/install | sh
 #   curl -fsSL https://chatwithwork.com/install | sh -s -- --dry-run   # print the commands, run none
@@ -18,23 +18,17 @@
 # (glibc older than 2.39, no WebKitGTK 4.1) the terminal-only archive. Those
 # don't update through the package manager; the installer says so.
 #
-# macOS 13.5 or later: Homebrew's cask (crmne/tap/chat-with-work) where
-# Homebrew is, else the release's notarized disk image, its signature and
-# notarization checked against Plenty's Team ID, copied to /Applications.
-# That copy updates itself.
-#
-# Windows: irm https://chatwithwork.com/install.ps1 | iex
+# Linux only: on a Mac or Windows it changes nothing and points at the
+# download, https://chatwithwork.com/desktop-app.
 #
 # Downloads are checked against the release's checksums.txt before anything
 # is installed. sudo is used only to add the repository and install the
-# package on Linux, or to write /Applications on a Mac where you can't, and
-# the installer says so first. Then it starts the background agent for you
+# package, and the installer says so first. Then it starts the background agent for you
 # (cww daemon install). Nothing is shared until you pair and choose a folder.
 #
 # Options, passed after sh -s --:
-#   --portable   install the portable archive in ~/.local/bin (Linux) or
-#                ~/Applications (macOS), without root and without updates
-#                from a package manager
+#   --portable   install the portable archive in ~/.local/bin, without
+#                root and without updates from a package manager
 #   --dry-run    print the commands it would run, and run none
 #
 # Environment: CWW_VERSION=1.2.3 installs that release's archive,
@@ -60,10 +54,8 @@ PKGS_URL="${CWW_PKGS_URL:-https://pkgs.plenty.is}"
 REPO_NAME=plenty
 KEY_FINGERPRINT=B0B95BF2B3E883399AD408210F7B5D50F63E25E8
 PACKAGE="${CWW_PACKAGE:-chatwithwork-desktop}"
-CASK=crmne/tap/chat-with-work
-# PlentyLabs' Apple Developer Team ID, which signs and notarizes the app.
-TEAM_ID=JPL7999US3
-APP_NAME="Chat with Work.app"
+# Where Mac and Windows download the app.
+DOWNLOAD_PAGE=https://chatwithwork.com/desktop-app
 # The desktop app is built against Ubuntu 24.04's C library.
 GLIBC_MAJOR=2
 GLIBC_MINOR=39
@@ -420,7 +412,7 @@ install_repository() {
   [ "$(id -u)" = 0 ] || replace_file_install
 }
 
-# --- Portable archives (Linux and macOS) ------------------------------------
+# --- Portable archives --------------------------------------------------------
 
 # release_base says where the release's files are.
 release_base() {
@@ -506,14 +498,10 @@ put_command() {
 install_portable() {
   kind=$1
   install_dir="${CWW_INSTALL_DIR:-$HOME/.local/bin}"
-  case "$PLATFORM" in
-    Linux)
-      case "$(uname -m)" in
-        x86_64 | amd64) target=x86_64-unknown-linux-gnu musl=x86_64-unknown-linux-musl system=Linux-x86_64 ;;
-        aarch64 | arm64) target=aarch64-unknown-linux-gnu musl=aarch64-unknown-linux-musl system=Linux-aarch64 ;;
-        *) die "no build for $(uname -m) Linux" ;;
-      esac ;;
-    Darwin) target=macos-universal system=macOS-universal; need ditto ;;
+  case "$(uname -m)" in
+    x86_64 | amd64) target=x86_64-unknown-linux-gnu musl=x86_64-unknown-linux-musl system=Linux-x86_64 ;;
+    aarch64 | arm64) target=aarch64-unknown-linux-gnu musl=aarch64-unknown-linux-musl system=Linux-aarch64 ;;
+    *) die "no build for $(uname -m) Linux" ;;
   esac
   if [ -n "$DRY_RUN" ]; then
     if [ "$kind" = terminal ]; then
@@ -530,12 +518,8 @@ install_portable() {
     prefix=cww target=$musl
     download_checked "^Chat-with-Work-Desktop-[0-9][^ ]*-${system}-terminal-only\\.tar\\.gz$" "^cww-v[^ ]*-${target}\\.tar\\.gz$" ||
       die "the release has no terminal build for $target"
-  elif [ "$PLATFORM" = Linux ]; then
-    prefix=cww-app
-    download_checked "^Chat-with-Work-Desktop-[0-9][^ ]*-${system}\\.tar\\.gz$" "^${prefix}-v[^ ]*-${target}\\.tar\\.gz$" ||
-      die "the release has no build for $target"
   else
-    prefix=cww
+    prefix=cww-app
     download_checked "^Chat-with-Work-Desktop-[0-9][^ ]*-${system}\\.tar\\.gz$" "^${prefix}-v[^ ]*-${target}\\.tar\\.gz$" ||
       die "the release has no build for $target"
   fi
@@ -549,54 +533,37 @@ install_portable() {
   tar -xzf "$WORK/$ASSET" -C "$WORK"
   dir="$WORK/$folder"
   [ -f "$dir/cww" ] || die "$ASSET has no cww binary"
-  if [ "$PLATFORM" = Linux ]; then
-    [ -f "$dir/cww-app.desktop" ] && [ -f "$dir/cww-app.svg" ] || die "$ASSET has no desktop launcher or icon"
-    if [ "$kind" = app ]; then
-      [ -f "$dir/browser-engine/current.json" ] || die "$ASSET has no bundled browser engine"
-      if ! "$dir/cww-app" --version >/dev/null 2>&1; then
-        WHY="The desktop app can't run here: Linux needs glibc $GLIBC_MAJOR.$GLIBC_MINOR or newer, WebKitGTK 4.1 and GTK 3."
-        note "$WHY Installing the terminal interface and background agent instead."
-        install_portable terminal
-        return 0
-      fi
+  [ -f "$dir/cww-app.desktop" ] && [ -f "$dir/cww-app.svg" ] || die "$ASSET has no desktop launcher or icon"
+  if [ "$kind" = app ]; then
+    [ -f "$dir/browser-engine/current.json" ] || die "$ASSET has no bundled browser engine"
+    if ! "$dir/cww-app" --version >/dev/null 2>&1; then
+      WHY="The desktop app can't run here: Linux needs glibc $GLIBC_MAJOR.$GLIBC_MINOR or newer, WebKitGTK 4.1 and GTK 3."
+      note "$WHY Installing the terminal interface and background agent instead."
+      install_portable terminal
+      return 0
     fi
-  else
-    [ -f "$dir/Chat with Work.app/Contents/MacOS/cww-app" ] || die "$ASSET has no desktop app"
-    [ -f "$dir/Chat with Work.app/Contents/Resources/browser-engine/current.json" ] || die "$ASSET has no bundled browser engine"
   fi
   mkdir -p "$install_dir"
   # Use absolute paths in launchers, even with a relative CWW_INSTALL_DIR.
   install_dir=$(cd "$install_dir" && pwd)
   engine_id=""
-  if [ "$PLATFORM" = Linux ]; then
-    [ -f "$dir/browser-engine/current.json" ] && install_engine "$dir/browser-engine"
-    put_command "$dir/cww" cww
-    if [ "$kind" = app ]; then
-      put_command "$dir/cww-app" cww-app
-    else
-      put_command "$dir/cww-notify" cww-notify
-    fi
-    data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
-    mkdir -p "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"
-    if [ "$kind" = app ]; then
-      desktop_entry "$dir/cww-app.desktop" "$install_dir/cww-app" " %u" > "$data_dir/applications/cww-app.desktop"
-    else
-      desktop_entry "$dir/cww-app.desktop" "$install_dir/cww" "" > "$data_dir/applications/cww-app.desktop"
-    fi
-    cp "$dir/cww-app.svg" "$data_dir/icons/hicolor/scalable/apps/cww-app.svg"
-    if command -v update-desktop-database >/dev/null 2>&1; then
-      update-desktop-database "$data_dir/applications" || true
-    fi
+  [ -f "$dir/browser-engine/current.json" ] && install_engine "$dir/browser-engine"
+  put_command "$dir/cww" cww
+  if [ "$kind" = app ]; then
+    put_command "$dir/cww-app" cww-app
   else
-    app_dir="$HOME/Applications"
-    mkdir -p "$app_dir"
-    staged_app=$(mktemp -d "$app_dir/.cww-install.XXXXXX")
-    ditto "$dir/$APP_NAME" "$staged_app/$APP_NAME"
-    rm -rf "${app_dir:?}/$APP_NAME"
-    mv "$staged_app/$APP_NAME" "$app_dir/$APP_NAME"
-    rmdir "$staged_app"
-    ln -sf "$app_dir/$APP_NAME/Contents/MacOS/cww" "$install_dir/cww"
-    ln -sf "$app_dir/$APP_NAME/Contents/MacOS/cww-app" "$install_dir/cww-app"
+    put_command "$dir/cww-notify" cww-notify
+  fi
+  data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
+  mkdir -p "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"
+  if [ "$kind" = app ]; then
+    desktop_entry "$dir/cww-app.desktop" "$install_dir/cww-app" " %u" > "$data_dir/applications/cww-app.desktop"
+  else
+    desktop_entry "$dir/cww-app.desktop" "$install_dir/cww" "" > "$data_dir/applications/cww-app.desktop"
+  fi
+  cp "$dir/cww-app.svg" "$data_dir/icons/hicolor/scalable/apps/cww-app.svg"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$data_dir/applications" || true
   fi
   say "Installed $("$install_dir/cww" --version) to $install_dir/cww"
   path_hint "$install_dir"
@@ -612,7 +579,7 @@ install_portable() {
       fi
     done
   fi
-  if [ "$PLATFORM" = Linux ] && [ "$kind" = terminal ]; then
+  if [ "$kind" = terminal ]; then
     say "Run cww for the terminal interface."
   fi
 }
@@ -645,119 +612,6 @@ start_agent() {
   return 1
 }
 
-# --- macOS ------------------------------------------------------------------
-
-# find_brew puts Homebrew on PATH where it is installed but the shell
-# doesn't know it, as over ssh, which skips the login profile.
-find_brew() {
-  command -v brew >/dev/null 2>&1 && return 0
-  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
-    if [ -x "$b" ]; then
-      PATH="$(dirname "$b"):$PATH"
-      export PATH
-      return 0
-    fi
-  done
-  return 1
-}
-
-# verify_app refuses an app whose signature isn't intact, isn't PlentyLabs'
-# (by Team ID), or that Gatekeeper wouldn't open (not notarized).
-verify_app() {
-  codesign --verify --deep --strict "$1" 2>"$WORK/codesign.log" ||
-    die "the app's signature doesn't verify, so nothing was installed." "$(cat "$WORK/codesign.log")"
-  team=$(codesign -dv --verbose=2 "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-  [ "$team" = "$TEAM_ID" ] ||
-    die "the app is signed by ${team:-no team}, not PlentyLabs ($TEAM_ID), so nothing was installed." \
-      "Report it at https://github.com/$REPO/issues."
-  spctl --assess --type execute "$1" 2>"$WORK/spctl.log" ||
-    die "Gatekeeper refuses the app (it isn't notarized), so nothing was installed." "$(cat "$WORK/spctl.log")"
-  ok "Checked the app's signature (PlentyLabs, $TEAM_ID) and notarization"
-}
-
-install_dmg() {
-  say "Installing Chat with Work Desktop on macOS, from the release's disk image"
-  target_app="/Applications/$APP_NAME"
-  as_root=""
-  if [ ! -w /Applications ] || { [ -e "$target_app" ] && [ ! -w "$target_app" ]; }; then
-    if [ "$(id -u)" != 0 ]; then
-      [ -n "$SUDO" ] || die "/Applications isn't yours to write, and sudo isn't here." "Install the portable copy in ~/Applications instead: sh -s -- --portable"
-      note "Writing to /Applications needs administrator rights: sudo may ask for your password."
-      as_root=$SUDO
-    fi
-  fi
-  if [ -n "$DRY_RUN" ]; then
-    show "download the release's Chat-with-Work-Desktop-X.Y.Z-macOS-universal.dmg and check it against checksums.txt"
-    show "hdiutil attach -nobrowse -readonly the disk image"
-    show "codesign --verify --deep --strict, TeamIdentifier $TEAM_ID, spctl --assess"
-    show "${as_root:+$as_root }ditto \"$APP_NAME\" \"$target_app\""
-  else
-    download_checked "^Chat-with-Work-Desktop-[0-9][^ ]*-macOS-universal\\.dmg$" "^Chat-with-Work-Desktop-macOS-universal\\.dmg$" ||
-      die "the release has no disk image for macOS"
-    mkdir "$WORK/mnt"
-    hdiutil attach -nobrowse -readonly -noautoopen -quiet -mountpoint "$WORK/mnt" "$WORK/$ASSET" ||
-      die "couldn't open $ASSET"
-    MOUNTED="$WORK/mnt"
-    [ -d "$WORK/mnt/$APP_NAME" ] || die "$ASSET has no $APP_NAME"
-    verify_app "$WORK/mnt/$APP_NAME"
-    staged="/Applications/.cww-install.$$"
-    $as_root rm -rf "$staged"
-    $as_root ditto "$WORK/mnt/$APP_NAME" "$staged/$APP_NAME"
-    $as_root rm -rf "$target_app"
-    $as_root mv "$staged/$APP_NAME" "$target_app"
-    $as_root rmdir "$staged"
-    hdiutil detach -quiet "$WORK/mnt" || true
-    MOUNTED=""
-    ok "Installed $("$target_app/Contents/MacOS/cww" --version) in /Applications; it updates itself"
-  fi
-  # The cww command, where an earlier run put it.
-  bin="$HOME/.local/bin"
-  run mkdir -p "$bin"
-  run ln -sf "$target_app/Contents/MacOS/cww" "$bin/cww"
-  run ln -sf "$target_app/Contents/MacOS/cww-app" "$bin/cww-app"
-  [ -n "$DRY_RUN" ] || path_hint "$bin"
-  CWW="$target_app/Contents/MacOS/cww"
-}
-
-install_brew() {
-  say "Installing Chat with Work Desktop on macOS, with Homebrew"
-  if brew list --cask chat-with-work >/dev/null 2>&1; then
-    quiet brew upgrade --cask chat-with-work
-  else
-    # Homebrew 5 loads formulae only from taps you trust; the cask needs
-    # the cww formula from the same tap. Naming the cask trusts it.
-    if brew commands 2>/dev/null | grep -qx trust; then
-      quiet brew trust --formula crmne/tap/cww
-    fi
-    quiet brew install --cask "$CASK"
-  fi
-  CWW="$(brew --prefix)/bin/cww"
-  [ -n "$DRY_RUN" ] || ok "$("$CWW" --version 2>/dev/null || echo "Chat with Work Desktop") installed with Homebrew; it updates with brew upgrade"
-  # The cask's formula puts cww on PATH: drop links an earlier run left.
-  for name in cww cww-app; do
-    link="$HOME/.local/bin/$name"
-    if [ -L "$link" ]; then
-      case "$(readlink "$link")" in *"/$APP_NAME/"*) run rm -f "$link" ;; esac
-    fi
-  done
-}
-
-install_darwin() {
-  # An app this installer copied from the disk image stays out of
-  # Homebrew's way: it updates itself.
-  if find_brew && ! { [ -d "/Applications/$APP_NAME" ] && ! brew list --cask chat-with-work >/dev/null 2>&1; }; then
-    install_brew
-  else
-    install_dmg
-  fi
-  # The copy an earlier run put in ~/Applications.
-  if [ -d "$HOME/Applications/$APP_NAME" ]; then
-    say "Removing the copy the installer put in ~/Applications earlier"
-    run rm -rf "${HOME:?}/Applications/$APP_NAME"
-  fi
-  start_agent || true
-}
-
 # --- main -------------------------------------------------------------------
 
 main() {
@@ -782,6 +636,16 @@ main() {
   COLOR=""
   [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ] && COLOR=1
 
+  # Linux only. Mac and Windows download the app, which updates itself;
+  # nothing here touches them.
+  PLATFORM=$(uname -s 2>/dev/null || echo unknown)
+  case "$PLATFORM" in
+    Linux) ;;
+    Darwin) die "this installer is for Linux. Chat with Work Desktop for Mac is a download: $DOWNLOAD_PAGE" "Nothing was changed." ;;
+    MINGW* | MSYS* | CYGWIN* | Windows*) die "this installer is for Linux. Chat with Work Desktop for Windows is a download: $DOWNLOAD_PAGE" "Nothing was changed." ;;
+    *) die "this installer is for Linux, and Chat with Work Desktop has no build for $PLATFORM. Mac and Windows: $DOWNLOAD_PAGE" "Nothing was changed." ;;
+  esac
+
   need uname
   need tar
   need mkdir
@@ -793,26 +657,14 @@ main() {
     SUDO=sudo
   fi
 
-  PLATFORM=$(uname -s)
-  case "$PLATFORM" in
-    Linux | Darwin) ;;
-    MINGW* | MSYS* | CYGWIN*)
-      die "on Windows, install Chat with Work Desktop from PowerShell:" "" \
-        "  irm https://chatwithwork.com/install.ps1 | iex" "" \
-        "or with the installer (.msi) from $RELEASES/latest" ;;
-    *) die "no build for $PLATFORM; on Windows use install.ps1 or the MSI" ;;
-  esac
 
   cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/cww-installer"
   mkdir -p "$cache_dir"
   WORK=$(mktemp -d "$cache_dir/download.XXXXXX")
-  MOUNTED=""
-  trap 'if [ -n "$MOUNTED" ]; then hdiutil detach -quiet "$MOUNTED" || true; fi; rm -rf "$WORK"' EXIT
+  trap 'rm -rf "$WORK"' EXIT
   trap 'exit 130' INT TERM
 
-  if [ "$PLATFORM" = Darwin ]; then
-    if [ -n "$PORTABLE" ]; then install_portable app; else install_darwin; fi
-  elif [ -n "$PORTABLE" ]; then
+  if [ -n "$PORTABLE" ]; then
     install_portable app
   else
     linux_route

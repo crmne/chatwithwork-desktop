@@ -3,7 +3,7 @@ One or two plain sentences on what this release changes for people.
 
 ## Download
 
-Pick one file for your computer. The other files on this page are for package managers, the one-line installers and the app's updater.
+Pick one file for your computer. The other files on this page are for package managers, the Linux one-line installer and the app's updater.
 
 | Your computer | Download |
 |---|---|

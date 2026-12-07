@@ -52,12 +52,12 @@ Chat with Work in a window of its own, and `cww tui` in your terminal: chats, bo
 
 | Your computer | Install |
 |---|---|
-| Linux or Mac, one line | `curl -fsSL https://chatwithwork.com/install \| sh` |
-| Windows, one line | `irm https://chatwithwork.com/install.ps1 \| iex` in PowerShell, or the [`.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi) ([Arm](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi)) |
-| Mac | [`.dmg`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-macOS-universal.dmg), or `brew install --cask crmne/tap/chat-with-work` |
+| Linux, one line | `curl -fsSL https://chatwithwork.com/install \| sh` |
+| Windows | Download the installer: [`.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi) ([Arm](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi)) |
+| Mac | Download the [`.dmg`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-macOS-universal.dmg), or `brew install --cask crmne/tap/chat-with-work` |
 | Arch, from the AUR | `yay -S chatwithwork-desktop-bin` |
 
-On Debian, Ubuntu, Fedora, openSUSE and Arch the one line adds Plenty's signed package repository, [pkgs.plenty.is](https://pkgs.plenty.is), and installs the `chatwithwork-desktop` package, which then updates with the rest of the system. Elsewhere it installs the portable app in your home folder and says so. On a Mac it uses Homebrew where you have it, else the notarized app in Applications, which updates itself.
+On Debian, Ubuntu, Fedora, openSUSE and Arch the one line adds Plenty's signed package repository, [pkgs.plenty.is](https://pkgs.plenty.is), and installs the `chatwithwork-desktop` package, which then updates with the rest of the system. Elsewhere it installs the portable app in your home folder and says so. The one line is for Linux only: on a Mac or Windows, download the app, which updates itself.
 
 Open **Chat with Work**, sign in, and choose what to share; nothing is shared until you do. The repository by hand, the `.deb` and `.rpm` files, Nix, Homebrew, AppImage, Flatpak, pairing, the background agent and updates: [docs/install.md](docs/install.md).
 

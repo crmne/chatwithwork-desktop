@@ -420,7 +420,7 @@ esac
             "cww-v1.2.3-aarch64-pc-windows-msvc.msi", "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz",
             "cww-v1.2.3-x86_64-unknown-linux-musl.tar.gz", "chatwithwork-desktop_1.2.3_amd64.deb",
             "chatwithwork-desktop-1.2.3-1.aarch64.rpm", "chatwithwork-desktop-1.2.3-x86_64.AppImage",
-            "chatwithwork-desktop-1.2.3-x86_64.flatpak", "cww-installer.sh", "cww-installer.ps1",
+            "chatwithwork-desktop-1.2.3-x86_64.flatpak", "cww-installer.sh",
             "checksums.txt",
         ]
 
@@ -441,7 +441,7 @@ esac
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64-terminal-only.tar.gz",
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.deb", "Chat-with-Work-Desktop-1.2.3-Linux-aarch64.rpm",
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.AppImage", "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.flatpak",
-            "Chat-with-Work-Desktop-install.sh", "Chat-with-Work-Desktop-install.ps1", "checksums.txt",
+            "Chat-with-Work-Desktop-install.sh", "checksums.txt",
         ]))
         self.assertEqual(plain["Chat-with-Work-Desktop-1.2.3-Windows-x64.msi"], "cww-v1.2.3-x86_64-pc-windows-msvc.msi")
 
@@ -451,7 +451,7 @@ esac
                     "cww-v1.2.3-x86_64-pc-windows-msvc.msi", "cww-v1.2.3-aarch64-pc-windows-msvc.msi",
                     "chatwithwork-desktop-1.2.3-x86_64.AppImage", "chatwithwork-desktop_1.2.3_amd64.deb",
                     "chatwithwork-desktop-1.2.3-1.aarch64.rpm", "chatwithwork-desktop-1.2.3-x86_64.flatpak",
-                    "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz", "cww-installer.sh", "cww-installer.ps1"):
+                    "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz", "cww-installer.sh"):
             self.assertIn(old, everything)
         # Nothing reads the old names of the other archives.
         for gone in ("cww-v1.2.3-macos-universal.tar.gz", "cww-v1.2.3-x86_64-unknown-linux-musl.tar.gz"):
@@ -502,43 +502,22 @@ esac
         engine_package.validate_payload(previous)
         engine_package.validate(install / "browser-engine")
 
-    def test_mac_installer_links_both_commands_into_the_same_bundle(self):
-        name = "cww-v9.8.7-macos-universal"
-        tree = self.work / name
-        contents = tree / "Chat with Work.app/Contents"
-        (contents / "MacOS").mkdir(parents=True)
-        shutil.copy(self.cww, contents / "MacOS/cww")
-        shutil.copy(self.bin / "cww-app", contents / "MacOS/cww-app")
-        shutil.copytree(self.engine, contents / "Resources/browser-engine")
-        (tree / "cww").symlink_to("Chat with Work.app/Contents/MacOS/cww")
-        release = self.work / "release"
-        release.mkdir()
-        archive = release / f"{name}.tar.gz"
-        with tarfile.open(archive, "w:gz") as out:
-            out.add(tree, arcname=name)
-        (release / "checksums.txt").write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
-        mocks = self.work / "mocks"
-        executable(mocks / "curl", '''#!/bin/sh
-while [ "$#" -gt 0 ]; do
-  case "$1" in https://*) name=${1##*/};; -o) shift; output=$1;; esac
-  shift
-done
-cp "$TEST_RELEASE/$name" "$output"
-''')
-        executable(mocks / "uname", '#!/bin/sh\necho Darwin\n')
-        executable(mocks / "id", '#!/bin/sh\necho 1000\n')
-        executable(mocks / "ditto", '#!/bin/sh\nmkdir -p "$2"\ncp -R "$1/." "$2/"\n')
-        home = self.work / "home"
-        install = home / "bin"
-        result = run("sh", str(ROOT / "packaging/install.sh"), env=dict(self.env,
-            PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home), CWW_INSTALL_DIR=str(install),
-            XDG_CACHE_HOME=str(self.work / "cache"), TEST_RELEASE=str(release),
-            CWW_DOWNLOAD_BASE="https://example.invalid/release"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for binary in ("cww", "cww-app"):
-            self.assertTrue((install / binary).is_symlink())
-            self.assertEqual((install / binary).resolve(), home / "Applications/Chat with Work.app/Contents/MacOS" / binary)
-        engine_package.validate(home / "Applications/Chat with Work.app/Contents/Resources/browser-engine")
+    def test_installer_changes_nothing_off_linux_and_points_at_the_download(self):
+        # The one line is for Linux. A Mac or Windows downloads the app.
+        for system, name in (("Darwin", "Mac"), ("MINGW64_NT-10.0", "Windows"), ("FreeBSD", "Mac and Windows")):
+            mocks = self.work / f"mocks-{system}"
+            executable(mocks / "uname", f'#!/bin/sh\necho {system}\n')
+            home = self.work / f"home-{system}"
+            home.mkdir()
+            result = run("sh", str(ROOT / "packaging/install.sh"), env=dict(self.env,
+                PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home),
+                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share")))
+            self.assertNotEqual(result.returncode, 0, system)
+            self.assertIn("this installer is for Linux", result.stderr)
+            self.assertIn(name, result.stderr)
+            self.assertIn("https://chatwithwork.com/desktop-app", result.stderr)
+            self.assertIn("Nothing was changed.", result.stderr)
+            self.assertEqual(list(home.iterdir()), [], system)
 
     def test_windows_fragment_includes_every_file_and_stable_user_components(self):
         from xml.etree import ElementTree
@@ -721,7 +700,12 @@ cp "$TEST_RELEASE/$name" "$output"
         install = (ROOT / "docs/install.md").read_text(encoding="utf-8")
         row = next(line for line in install.splitlines() if line.startswith("| Windows 10 and 11"))
         self.assertIn("releases/latest", row)
-        self.assertIn("releases/latest/download/Chat-with-Work-Desktop-install.ps1", install)
+        # Windows downloads the MSI: there is no command-line installer for it.
+        for path in ("README.md", "docs/install.md", "PACKAGING.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertNotIn("Chat-with-Work-Desktop-install.ps1", text, path)
+            self.assertNotIn("chatwithwork.com/install.ps1", text, path)
+            self.assertNotIn("irm ", text, path)
         self.assertIn("winget-pkgs/pull/460095", install)
 
     def test_readme_names_the_windows_that_runs_commands(self):

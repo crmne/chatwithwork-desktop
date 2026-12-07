@@ -571,10 +571,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Installer scripts
-        run: |
-          cp packaging/install.sh dist/cww-installer.sh
-          cp packaging/install.ps1 dist/cww-installer.ps1
+      - name: Installer script
+        run: cp packaging/install.sh dist/cww-installer.sh
       # The names people read, a copy without the version of each download
       # people pick (releases/latest/download/...), and, until the release
       # that drops them, the old names installed apps look for
