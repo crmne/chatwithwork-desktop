@@ -222,7 +222,7 @@ fn plenty_repository(manager: Manager, probe: &dyn Probe) -> bool {
 /// Whether `value` switches an entry off: `enabled=0` (dnf, zypper),
 /// `Enabled: no` (apt), `xa.disable=true` (Flatpak).
 fn switched_off(value: &str, key: &str) -> bool {
-    let value = value.to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
     if key == "xa.disable" {
         matches!(value.as_str(), "true" | "1" | "yes")
     } else {
@@ -262,7 +262,9 @@ fn deb822_stanzas(text: &str) -> Vec<Vec<(String, String)>> {
             continue;
         } else if line.starts_with(char::is_whitespace) {
             if let Some((_, value)) = stanzas.last_mut().and_then(|stanza| stanza.last_mut()) {
-                value.push(' ');
+                if !value.is_empty() {
+                    value.push(' ');
+                }
                 value.push_str(line.trim());
             }
         } else if let Some((key, value)) = line.split_once(':')
@@ -1025,6 +1027,10 @@ mod tests {
             (
                 "/etc/apt/sources.list.d/plenty.sources",
                 "types: deb\nuris: https://pkgs.plenty.is/apt\nenabled: No\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types:\n deb\nURIs: https://pkgs.plenty.is/apt\nEnabled:\n no\n",
             ),
         ] {
             let off = Fake {

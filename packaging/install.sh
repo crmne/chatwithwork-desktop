@@ -350,7 +350,7 @@ install_pacman() {
       /^\[/ { inside = ($0 == section); next }
       inside && /^[ \t]*SigLevel[ \t]*=/ { level = $0 }
       inside && /^[ \t]*Server[ \t]*=/ && index($0, server) { found = 1 }
-      END { exit !(found && level ~ /= *Required *$/) }
+      END { exit !(found && level ~ /=[ \t]*Required([ \t]|$)/ && level !~ /Never|Optional|TrustAll/) }
     ' "$PACMAN_CONF" ||
       die "$PACMAN_CONF already has a [$REPO_NAME] section, but it doesn't require signatures (SigLevel = Required) or doesn't point at $PKGS_URL/arch." \
         "Nothing was installed. Fix or remove that section, then run the installer again."

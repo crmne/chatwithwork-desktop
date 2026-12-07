@@ -920,12 +920,24 @@ cp "$TEST_SERVED/$name" "$output"
         self.assertIn("Nothing changed", result.stdout)
         self.assertFalse(any(c.startswith("sudo") for c in calls), calls)
 
+    def test_installer_keeps_a_plenty_section_that_requires_signatures_however_it_is_spaced(self):
+        def conf(root):
+            (root / "etc").mkdir(parents=True, exist_ok=True)
+            (root / "etc/pacman.conf").write_text("[options]\n\n[plenty]\nSigLevel =\tRequired\nServer = https://pkgs.plenty.is/arch/$arch\n")
+        served = self.work / "served-arch"
+        served.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "packaging/testdata/plenty.gpg", served / "plenty.asc")
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n', before=conf,
+                                                     served=served)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("append to", result.stdout)
+
     def test_installer_refuses_a_plenty_section_that_does_not_require_signatures(self):
         def conf(root):
             (root / "etc").mkdir(parents=True, exist_ok=True)
             (root / "etc/pacman.conf").write_text("[options]\n\n[plenty]\nSigLevel = Never\nServer = https://pkgs.plenty.is/arch/$arch\n")
         served = self.work / "served-arch"
-        served.mkdir()
+        served.mkdir(exist_ok=True)
         # The pinned key, under the name the pacman repository serves it.
         shutil.copy(ROOT / "packaging/testdata/plenty.gpg", served / "plenty.asc")
         result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n', before=conf,
