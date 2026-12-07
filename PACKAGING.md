@@ -223,14 +223,14 @@ The background agent's opt-in crash reports ([docs/configuration.md](docs/config
 
 `release.yml` checks the tag matches `Cargo.toml` and is on `main`, builds every target and the desktop app, signs what it has credentials for (the app bundle and its disk image are notarized and stapled too), attests the archives (`gh attestation verify <file> --repo crmne/chatwithwork-desktop`), and publishes the release with `checksums.txt` and the installers (see [Release assets](#release-assets)). Tags with a `-` (`v1.2.0-beta.1`) become draft prereleases and skip the package managers.
 
-For a stable tag, `packaging.yml` then runs the shared [native-packages](https://github.com/crmne/native-packages/tree/v0.15.0) workflow: it downloads the Linux archives, verifies them against `checksums.txt`, builds and attaches the `.deb`, `.rpm`, Arch package, Flatpak and AppImage, renders every recipe with the published checksums, pushes the AUR and Homebrew ones when enabled, and publishes the packages to Plenty's repositories (below) when `PUBLISH_HOSTED` is true. Its `repository` job then installs the release from pkgs.plenty.is with `packaging/install.sh` in clean Debian, Ubuntu, Fedora, openSUSE and Arch containers (`packaging/test-install-repository.sh`). It attaches the rendered recipes too, as `chatwithwork-desktop-X.Y.Z-packaging.tar.xz`; `tidy-release` takes them off the release again, and they stay in the run's `native-packages` artifact.
+For a stable tag, `packaging.yml` then runs the shared [native-packages](https://github.com/crmne/native-packages/tree/v0.16.1) workflow: it downloads the Linux archives, verifies them against `checksums.txt`, builds and attaches the `.deb`, `.rpm`, Arch package, Flatpak and AppImage, renders every recipe with the published checksums, pushes the AUR and Homebrew ones when enabled, and publishes the packages to Plenty's repositories (below) when `PUBLISH_HOSTED` is true. Its `repository` job then installs the release from pkgs.plenty.is with `packaging/install.sh` in clean Debian, Ubuntu, Fedora, openSUSE and Arch containers (`packaging/test-install-repository.sh`). It attaches the rendered recipes too, as `chatwithwork-desktop-X.Y.Z-packaging.tar.xz`; `tidy-release` takes them off the release again, and they stay in the run's `native-packages` artifact.
 
 ### Trying changes before a tag
 
 - `gh workflow run release.yml` builds and signs everything, uploading the files as workflow artifacts without publishing.
 - Any push or PR that touches packaging runs `packaging.yml` against the commit: static daemon and glibc GUI builds, `.deb`/`.rpm`/Arch packages, all recipes (with stand-ins for the macOS and Windows assets), and install tests on Ubuntu 24.04, Debian 13, Fedora 41 and latest, openSUSE Tumbleweed and Leap 16.0 (the `.rpm`), on amd64 and arm64, and Arch on amd64.
 - `CWW_PACKAGE=zapfast bash packaging/test-install-repository.sh debian:13-slim` runs the one-line installer against the live pkgs.plenty.is with another of its packages, before Chat with Work Desktop's is there.
-- Locally, with `gem install native-packages --version 0.15.0`, nFPM 2.47.0 and `bsdtar`:
+- Locally, with `gem install native-packages --version 0.16.1`, nFPM 2.47.0 and `bsdtar`:
 
   ```sh
   python3 packaging/test-packaging.py
