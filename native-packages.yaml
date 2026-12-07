@@ -1,9 +1,9 @@
-# Shared CLI: gem install native-packages --version 0.11.0
+# Shared CLI: gem install native-packages --version 0.15.0
 # See PACKAGING.md.
 ---
 schema: 1
 tool:
-  version: 0.12.0
+  version: 0.15.0
   nfpm: 2.47.0
 nfpm:
   name: chatwithwork-desktop
@@ -89,18 +89,61 @@ nfpm:
       - libsane1
       - cups-client
       - tesseract-ocr
+    # One RPM for Fedora and openSUSE, which name their packages
+    # differently: libraries by their soname capability, which both
+    # provide, as rpm's own dependency generator does (both release targets
+    # are 64-bit, so each carries the (64bit) mark), and programs by names
+    # both use. Fedora's iptables-nft provides iptables. Recommends that one
+    # distribution lacks are skipped there.
     rpm:
-      depends: [alsa-lib, pipewire-libs, libstdc++, libgcc, bubblewrap, slirp4netns, util-linux, iptables-nft]
-      # The tray item. EPEL carries it on Rocky and RHEL; without it the app
-      # runs without a tray item.
+      depends:
+      - libasound.so.2()(64bit)
+      - libpipewire-0.3.so.0()(64bit)
+      - libstdc++.so.6()(64bit)
+      - libgcc_s.so.1()(64bit)
+      - bubblewrap
+      - slirp4netns
+      - util-linux
+      - iptables
+      # The tray item (libayatana-appindicator-gtk3 on Fedora,
+      # libayatana-appindicator3-1 on openSUSE); without it the app runs
+      # without a tray item.
       recommends:
-      - libayatana-appindicator-gtk3
+      - libayatana-appindicator3.so.1()(64bit)
       - xdg-desktop-portal
       - gnome-keyring
-      - sane-backends-libs
+      - libsane.so.1()(64bit)
       - cups-client
       - sane-backends-drivers-scanners
       - tesseract
+      - tesseract-ocr
+    # The Arch package, for the pacman repository below. native-packages
+    # adds nothing to an Arch package's dependencies, so they are all named
+    # here, as the AUR's chatwithwork-desktop-bin names them. The AUR
+    # recipes (templates) are separate and unchanged; the package takes
+    # their place, so it conflicts with them.
+    archlinux:
+      depends:
+      - glibc
+      - gcc-libs
+      - alsa-lib
+      - libpipewire
+      - webkit2gtk-4.1
+      - gtk3
+      - libayatana-appindicator
+      - dbus
+      - bubblewrap
+      - slirp4netns
+      - util-linux
+      - iptables-nft
+      suggests:
+      - "org.freedesktop.secrets: store the device key in your keyring"
+      - "xdg-desktop-portal: native folder picker"
+      - "sane: scan with a USB scanner"
+      - "cups: print with your printers"
+      - "tesseract: make scans searchable (with tesseract-data-<language>)"
+      conflicts: [chatwithwork-desktop-bin, chatwithwork-desktop-git]
+      provides: [cww, cww-app]
   rpm:
     buildhost: github-actions
 # Windows code and installers are signed through Azure Artifact Signing as
@@ -144,6 +187,22 @@ flatpak:
   # WebKitGTK's DMABUF renderer paints a blank window with many drivers
   # inside the sandbox; flatpak override can turn it back on.
   - --env=WEBKIT_DISABLE_DMABUF_RENDERER=1
+  # Plenty's signed Flatpak repository at pkgs.plenty.is, shared with the
+  # other apps (see apt below). People add it with
+  #   flatpak remote-add --user --if-not-exists plenty https://pkgs.plenty.is/flatpak/plenty.flatpakrepo
+  #   flatpak install --user plenty com.chatwithwork.desktop
+  # The one-line installer never picks it: in the Flatpak the agent can't
+  # start at login or run commands (#138).
+  repository:
+    url: https://pkgs.plenty.is/flatpak
+    name: plenty
+    title: Plenty
+    signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+    bucket:
+      endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+      name: pkgs
+      prefix: flatpak
+      region: auto
 targets:
   linux-amd64:
     platform: linux
@@ -153,6 +212,7 @@ targets:
     formats:
     - deb
     - rpm
+    - archlinux
     - flatpak
     - appimage
     appimage:
@@ -168,6 +228,7 @@ targets:
     formats:
     - deb
     - rpm
+    - archlinux
     - flatpak
     - appimage
     appimage:
@@ -176,21 +237,23 @@ targets:
       local: dist/Chat-with-Work-Desktop-@VERSION@-Linux-aarch64.tar.gz
       release_asset: Chat-with-Work-Desktop-@VERSION@-Linux-aarch64.tar.gz
 # The packages that provide the libraries the app links (WebKitGTK and GTK
-# for its windows, D-Bus for single instance); ELF inspection adds them.
+# for its windows, D-Bus for single instance); ELF inspection adds them to
+# the .deb. The .rpm depends on each library's soname instead, which Fedora
+# and openSUSE both provide, so it needs no mapping.
 libraries:
-  libatomic.so.1: { deb: libatomic1, rpm: libatomic }
-  libstdc++.so.6: { deb: libstdc++6, rpm: libstdc++ }
-  libwebkit2gtk-4.1.so.0: { deb: libwebkit2gtk-4.1-0, rpm: webkit2gtk4.1 }
-  libjavascriptcoregtk-4.1.so.0: { deb: libjavascriptcoregtk-4.1-0, rpm: javascriptcoregtk4.1 }
-  libsoup-3.0.so.0: { deb: libsoup-3.0-0, rpm: libsoup3 }
-  libgtk-3.so.0: { deb: "libgtk-3-0t64 | libgtk-3-0", rpm: gtk3 }
-  libgdk-3.so.0: { deb: "libgtk-3-0t64 | libgtk-3-0", rpm: gtk3 }
-  libgdk_pixbuf-2.0.so.0: { deb: "libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0", rpm: gdk-pixbuf2 }
-  libcairo.so.2: { deb: libcairo2, rpm: cairo }
-  libglib-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0", rpm: glib2 }
-  libgobject-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0", rpm: glib2 }
-  libgio-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0", rpm: glib2 }
-  libdbus-1.so.3: { deb: libdbus-1-3, rpm: dbus-libs }
+  libatomic.so.1: { deb: libatomic1 }
+  libstdc++.so.6: { deb: libstdc++6 }
+  libwebkit2gtk-4.1.so.0: { deb: libwebkit2gtk-4.1-0 }
+  libjavascriptcoregtk-4.1.so.0: { deb: libjavascriptcoregtk-4.1-0 }
+  libsoup-3.0.so.0: { deb: libsoup-3.0-0 }
+  libgtk-3.so.0: { deb: "libgtk-3-0t64 | libgtk-3-0" }
+  libgdk-3.so.0: { deb: "libgtk-3-0t64 | libgtk-3-0" }
+  libgdk_pixbuf-2.0.so.0: { deb: "libgdk-pixbuf-2.0-0 | libgdk-pixbuf2.0-0" }
+  libcairo.so.2: { deb: libcairo2 }
+  libglib-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0" }
+  libgobject-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0" }
+  libgio-2.0.so.0: { deb: "libglib2.0-0t64 | libglib2.0-0" }
+  libdbus-1.so.3: { deb: libdbus-1-3 }
 release:
   repository: crmne/chatwithwork-desktop
   checksums: checksums.txt
@@ -288,4 +351,44 @@ repositories:
     publish: push
 # WinGet's recipes are rendered with the others (recipes/winget) and
 # submitted by hand with packaging/windows/winget-submit.sh; see PACKAGING.md.
+#
+# The signed repositories at https://pkgs.plenty.is that Linux machines
+# install and update Chat with Work Desktop from, shared with ZapFast, Takt
+# and Plenty's other apps under one name, "plenty": the .deb in apt, the
+# .rpm in dnf (zypper reads it too), the Arch package in pacman, and the
+# Flatpak above. packaging/install.sh adds them. Stable releases only:
+# native-packages never publishes a prerelease here, and packaging.yml
+# publishes only when the repository variable PUBLISH_HOSTED is true.
+# keep: the versions of each package a repository holds, so a bad release
+# can be rolled back.
+apt:
+  url: https://pkgs.plenty.is/apt
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: apt
+    region: auto
+dnf:
+  url: https://pkgs.plenty.is/rpm
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: rpm
+    region: auto
+pacman:
+  url: https://pkgs.plenty.is/arch
+  name: plenty
+  signing_key: B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+  keep: 5
+  bucket:
+    endpoint: https://7750c5bde5546d783eb87779b06ea410.r2.cloudflarestorage.com
+    name: pkgs
+    prefix: arch
+    region: auto
 version_file: Cargo.toml
