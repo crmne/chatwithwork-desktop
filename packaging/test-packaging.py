@@ -730,7 +730,7 @@ esac
         self.assertEqual(close.get("Target"), "cww-app.exe")
 
     def repository_installer(self, os_release, *args, glibc="2.41", served=None, pacman="", daemon_exit=0,
-                             ostree=False, extra_env=None):
+                             ostree=False, extra_env=None, before=None):
         """Run packaging/install.sh's Linux path with stand-ins for sudo and the package managers."""
         mocks = self.work / "repo-mocks"
         calls = self.work / "repo-calls"
@@ -763,6 +763,8 @@ cp "$TEST_SERVED/$name" "$output"
         if ostree:
             (root / "run").mkdir()
             (root / "run/ostree-booted").touch()
+        if before:
+            before(root)
         release = self.work / "os-release"
         release.write_text(os_release)
         home = self.work / "home"
@@ -784,7 +786,7 @@ cp "$TEST_SERVED/$name" "$output"
             (self.DEBIAN, "apt", "/etc/apt/sources.list.d/plenty.sources"),
             ('PRETTY_NAME="Ubuntu 24.04 LTS"\nID=ubuntu\nID_LIKE=debian\n', "apt", "URIs: https://pkgs.plenty.is/apt"),
             ('PRETTY_NAME="Fedora Linux 43"\nID=fedora\n', "dnf", "/etc/yum.repos.d/plenty.repo"),
-            ('PRETTY_NAME="openSUSE Tumbleweed"\nID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', "zypper", "addrepo"),
+            ('PRETTY_NAME="openSUSE Tumbleweed"\nID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', "zypper", "/etc/zypp/repos.d/plenty.repo"),
             ('PRETTY_NAME="Arch Linux"\nID=arch\n', "pacman", "pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8"),
             ('PRETTY_NAME="EndeavourOS"\nID=endeavouros\nID_LIKE=arch\n', "pacman", "https://pkgs.plenty.is/arch/plenty.asc"),
         ):
@@ -917,6 +919,20 @@ cp "$TEST_SERVED/$name" "$output"
         self.assertIn("installed from the AUR (chatwithwork-desktop-bin)", result.stdout)
         self.assertIn("Nothing changed", result.stdout)
         self.assertFalse(any(c.startswith("sudo") for c in calls), calls)
+
+    def test_installer_refuses_a_plenty_section_that_does_not_require_signatures(self):
+        def conf(root):
+            (root / "etc").mkdir(parents=True, exist_ok=True)
+            (root / "etc/pacman.conf").write_text("[options]\n\n[plenty]\nSigLevel = Never\nServer = https://pkgs.plenty.is/arch/$arch\n")
+        served = self.work / "served-arch"
+        served.mkdir()
+        # The pinned key, under the name the pacman repository serves it.
+        shutil.copy(ROOT / "packaging/testdata/plenty.gpg", served / "plenty.asc")
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n', before=conf,
+                                                     served=served)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("doesn't require signatures", result.stderr)
+        self.assertFalse(any("-S" in c.split() or "-Syu" in c.split() for c in calls), calls)
 
     def test_installer_tells_the_aurs_source_build_from_plentys_package_by_its_url(self):
         arch = 'PRETTY_NAME="Arch Linux"\nID=arch\n'

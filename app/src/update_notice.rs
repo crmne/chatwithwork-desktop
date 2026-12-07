@@ -180,14 +180,14 @@ fn plenty_repository(manager: Manager, probe: &dyn Probe) -> bool {
             deb822_stanzas(&text).iter().any(|entries| {
                 entries
                     .iter()
-                    .any(|(key, value)| key == "URIs" && value.contains(PKGS_HOST))
+                    .any(|(key, value)| key == "uris" && value.contains(PKGS_HOST))
                     // Binary packages come only from deb entries, not deb-src.
                     && entries.iter().any(|(key, value)| {
-                        key == "Types" && value.split_whitespace().any(|kind| kind == "deb")
+                        key == "types" && value.split_whitespace().any(|kind| kind == "deb")
                     })
                     && !entries
                         .iter()
-                        .any(|(key, value)| key == "Enabled" && switched_off(value, key))
+                        .any(|(key, value)| key == "enabled" && switched_off(value, key))
             })
         }),
         Manager::Dnf => ini(
@@ -250,19 +250,25 @@ fn ini_section(text: &str, header: &str) -> Option<Vec<(String, String)>> {
     found.then_some(entries)
 }
 
-/// The fields of each deb822 stanza (`Key: value`), without comments.
+/// The fields of each deb822 stanza (`Key: value`), without comments:
+/// keys in lowercase, since field names ignore case, and a value folded
+/// onto indented lines joined back into one.
 fn deb822_stanzas(text: &str) -> Vec<Vec<(String, String)>> {
-    let mut stanzas = vec![Vec::new()];
+    let mut stanzas: Vec<Vec<(String, String)>> = vec![Vec::new()];
     for line in text.lines() {
         if line.trim().is_empty() {
             stanzas.push(Vec::new());
         } else if line.starts_with('#') {
             continue;
+        } else if line.starts_with(char::is_whitespace) {
+            if let Some((_, value)) = stanzas.last_mut().and_then(|stanza| stanza.last_mut()) {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
         } else if let Some((key, value)) = line.split_once(':')
-            && !line.starts_with(char::is_whitespace)
             && let Some(stanza) = stanzas.last_mut()
         {
-            stanza.push((key.trim().to_owned(), value.trim().to_owned()));
+            stanza.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
         }
     }
     stanzas
@@ -879,6 +885,22 @@ mod tests {
             &apt,
         );
         assert!(matches!(deb, Installed::Repository(_)));
+        // Field names ignore case, and a value may fold onto the next line.
+        let folded = Fake {
+            files: HashMap::from([(
+                "/etc/apt/sources.list.d/plenty.sources",
+                "types: deb-src\n deb\nuris: https://pkgs.plenty.is/apt\nsuites: stable\ncomponents: main\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(matches!(
+            at(
+                Unsupported::SystemPackage(fastframe_update::PackageManager::Apt),
+                managed(Manager::Apt, command),
+                &folded
+            ),
+            Installed::Repository(_)
+        ));
         let notice = notice(&deb, "0.12.0", "x86_64", None);
         assert_eq!(notice.command.as_deref(), Some(command));
         assert!(notice.how.contains("Plenty's package repository"));
@@ -999,6 +1021,10 @@ mod tests {
             (
                 "/etc/apt/sources.list.d/plenty.sources",
                 "Types: deb-src\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "types: deb\nuris: https://pkgs.plenty.is/apt\nenabled: No\n",
             ),
         ] {
             let off = Fake {

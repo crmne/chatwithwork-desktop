@@ -39,7 +39,8 @@
 # by the same key, CWW_PACKAGE installs another of its packages,
 # CWW_OS_RELEASE reads another os-release file, CWW_GLIBC stands in for
 # the C library's version, and CWW_ROOT for /, where it looks for an
-# image-based system's marker, Omarchy's and the package's cww.
+# image-based system's marker, Omarchy's, pacman.conf and the package's
+# cww.
 #
 # Everything runs from main, called on the last line: a download cut short
 # defines nothing it runs, and any step that fails stops the installer with
@@ -56,6 +57,7 @@ REPO_NAME=plenty
 KEY_FINGERPRINT=B0B95BF2B3E883399AD408210F7B5D50F63E25E8
 PACKAGE="${CWW_PACKAGE:-chatwithwork-desktop}"
 ROOT="${CWW_ROOT:-}"
+PACMAN_CONF="$ROOT/etc/pacman.conf"
 # Where Mac and Windows download the app.
 DOWNLOAD_PAGE=https://chatwithwork.com/desktop-app
 # The desktop app is built against Ubuntu 24.04's C library.
@@ -293,9 +295,20 @@ EOF
 install_zypper() {
   get_key "$PKGS_URL/rpm/$REPO_NAME.asc"
   run $SUDO rpm --import "$WORK/key"
-  if [ -n "$DRY_RUN" ] || ! zypper --non-interactive repos "$REPO_NAME" >/dev/null 2>&1; then
-    quiet $SUDO zypper --non-interactive addrepo --refresh --gpgcheck-allow-unsigned-package "$PKGS_URL/rpm" "$REPO_NAME"
-  fi
+  # Written whole, like dnf's, so a plenty alias set up earlier can't keep
+  # its signature checks off: the metadata must be signed, the packages
+  # (the release's own files) needn't be.
+  put_file "/etc/zypp/repos.d/$REPO_NAME.repo" <<EOF
+[$REPO_NAME]
+name=Plenty
+enabled=1
+autorefresh=1
+baseurl=$PKGS_URL/rpm
+type=rpm-md
+gpgcheck=1
+repo_gpgcheck=1
+pkg_gpgcheck=0
+EOF
   added
   quiet $SUDO zypper --non-interactive refresh "$REPO_NAME"
   # From this repository even where openSUSE's Build Service installed it:
@@ -329,13 +342,25 @@ install_pacman() {
   quiet $SUDO pacman-key --init
   quiet $SUDO pacman-key --add "$WORK/key"
   quiet $SUDO pacman-key --lsign-key "$KEY_FINGERPRINT"
-  if ! grep -qxF "[$REPO_NAME]" /etc/pacman.conf 2>/dev/null; then
-    show "append to /etc/pacman.conf:"
+  if grep -qxF "[$REPO_NAME]" "$PACMAN_CONF" 2>/dev/null; then
+    # A section from an earlier run, or from another of Plenty's apps: it
+    # must require the key's signatures and point at the repository.
+    awk -v section="[$REPO_NAME]" -v server="$PKGS_URL/arch/" '
+      /^[ \t]*#/ { next }
+      /^\[/ { inside = ($0 == section); next }
+      inside && /^[ \t]*SigLevel[ \t]*=/ { level = $0 }
+      inside && /^[ \t]*Server[ \t]*=/ && index($0, server) { found = 1 }
+      END { exit !(found && level ~ /= *Required *$/) }
+    ' "$PACMAN_CONF" ||
+      die "$PACMAN_CONF already has a [$REPO_NAME] section, but it doesn't require signatures (SigLevel = Required) or doesn't point at $PKGS_URL/arch." \
+        "Nothing was installed. Fix or remove that section, then run the installer again."
+  else
+    show "append to $PACMAN_CONF:"
     # pacman expands $arch itself.
     # shellcheck disable=SC2016
     section=$(printf '\n[%s]\nSigLevel = Required\nServer = %s/arch/$arch\n' "$REPO_NAME" "$PKGS_URL")
     printf '%s\n' "$section" | sed '1d; s/^/    /'
-    [ -n "$DRY_RUN" ] || printf '%s\n' "$section" | $SUDO tee -a /etc/pacman.conf >/dev/null
+    [ -n "$DRY_RUN" ] || printf '%s\n' "$section" | $SUDO tee -a "$PACMAN_CONF" >/dev/null
   fi
   added
   if on_omarchy; then
