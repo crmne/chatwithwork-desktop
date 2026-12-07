@@ -37,8 +37,9 @@
 # XDG_DATA_HOME and XDG_CACHE_HOME place the launcher and the downloads.
 # For the lab and tests: CWW_PKGS_URL is another package repository signed
 # by the same key, CWW_PACKAGE installs another of its packages,
-# CWW_OS_RELEASE reads another os-release file, and CWW_GLIBC stands in for
-# the C library's version.
+# CWW_OS_RELEASE reads another os-release file, CWW_GLIBC stands in for
+# the C library's version, and CWW_ROOT for /, where it looks for an
+# image-based system's marker, Omarchy's and the package's cww.
 #
 # Everything runs from main, called on the last line: a download cut short
 # defines nothing it runs, and any step that fails stops the installer with
@@ -54,6 +55,7 @@ PKGS_URL="${CWW_PKGS_URL:-https://pkgs.plenty.is}"
 REPO_NAME=plenty
 KEY_FINGERPRINT=B0B95BF2B3E883399AD408210F7B5D50F63E25E8
 PACKAGE="${CWW_PACKAGE:-chatwithwork-desktop}"
+ROOT="${CWW_ROOT:-}"
 # Where Mac and Windows download the app.
 DOWNLOAD_PAGE=https://chatwithwork.com/desktop-app
 # The desktop app is built against Ubuntu 24.04's C library.
@@ -164,7 +166,7 @@ linux_route() {
     WHY="The desktop app needs glibc $GLIBC_MAJOR.$GLIBC_MINOR or newer, and $NAME has ${glibc:+glibc }${glibc:-another C library}."
     return 0
   fi
-  if [ -e /run/ostree-booted ]; then
+  if [ -e "$ROOT/run/ostree-booted" ]; then
     WHY="$NAME is image-based: its /usr is read-only, so no package can be installed."
     return 0
   fi
@@ -192,7 +194,8 @@ linux_route() {
     PM=""
     return 0
   fi
-  if [ -z "$SUDO" ] && [ "$(id -u)" != 0 ] && [ -z "$DRY_RUN" ]; then
+  # Tested directly, so a dry run takes the route a real run would.
+  if [ "$(id -u)" != 0 ] && ! command -v sudo >/dev/null 2>&1; then
     WHY="Adding the package repository needs root, and sudo isn't installed."
     PM=""
     return 0
@@ -260,31 +263,33 @@ install_dnf() {
   if ! command -v gpg >/dev/null 2>&1; then
     quiet $SUDO dnf install -y gnupg2
   fi
-  repo_url="$PKGS_URL/rpm/$REPO_NAME.repo"
   key_file=/etc/pki/rpm-gpg/RPM-GPG-KEY-$REPO_NAME
-  show "curl -fsSL $repo_url -o $WORK/$REPO_NAME.repo"
-  if [ -z "$DRY_RUN" ]; then
-    fetch "$repo_url" "$WORK/$REPO_NAME.repo" || die "couldn't download $repo_url." "Nothing was installed. Try again in a moment."
-    grep -q '^repo_gpgcheck *= *1' "$WORK/$REPO_NAME.repo" ||
-      die "$repo_url doesn't check the repository's signature (repo_gpgcheck=1), so it won't be added. Nothing was installed." \
-        "Report it at https://github.com/$REPO/issues."
-  fi
   # dnf trusts only the key checked here, from a local file, never one it
-  # downloads itself.
+  # downloads itself, and the repository file is written here, so nothing
+  # downloaded decides what dnf checks.
   get_key "$PKGS_URL/rpm/$REPO_NAME.asc"
   run $SUDO install -d -m 0755 /etc/pki/rpm-gpg
   run $SUDO install -m 0644 "$WORK/key" "$key_file"
-  show "point $REPO_NAME.repo's gpgkey at file://$key_file"
-  [ -n "$DRY_RUN" ] || sed -i.bak "s|^gpgkey *=.*|gpgkey=file://$key_file|" "$WORK/$REPO_NAME.repo"
-  run $SUDO install -m 0644 "$WORK/$REPO_NAME.repo" "/etc/yum.repos.d/$REPO_NAME.repo"
+  # repo_gpgcheck: the repository's metadata, which carries every
+  # package's checksum, must carry the key's signature. The packages are
+  # the release's own files, unsigned (gpgcheck=0).
+  put_file "/etc/yum.repos.d/$REPO_NAME.repo" <<EOF
+[$REPO_NAME]
+name=Plenty
+baseurl=$PKGS_URL/rpm
+enabled=1
+repo_gpgcheck=1
+gpgcheck=0
+gpgkey=file://$key_file
+EOF
   added
   quiet $SUDO dnf install -y "$PACKAGE"
   UPDATE="sudo dnf upgrade --refresh"
 }
 
 # install_zypper reads the same repository as dnf. rpm trusts the key
-# checked here; zypper checks the repository's signed metadata, which
-# carries every package's checksum.
+# checked here, and zypper trusts no other: its refresh fails on metadata
+# another key signed. The metadata carries every package's checksum.
 install_zypper() {
   get_key "$PKGS_URL/rpm/$REPO_NAME.asc"
   run $SUDO rpm --import "$WORK/key"
@@ -292,10 +297,16 @@ install_zypper() {
     quiet $SUDO zypper --non-interactive addrepo --refresh --gpgcheck-allow-unsigned-package "$PKGS_URL/rpm" "$REPO_NAME"
   fi
   added
-  # From this repository even where openSUSE's Build Service installed it
-  # (another vendor, which zypper otherwise keeps).
-  quiet $SUDO zypper --non-interactive --gpg-auto-import-keys refresh "$REPO_NAME"
-  quiet $SUDO zypper --non-interactive install --from "$REPO_NAME" "$PACKAGE"
+  quiet $SUDO zypper --non-interactive refresh "$REPO_NAME"
+  # From this repository even where openSUSE's Build Service installed it:
+  # zypper otherwise keeps a package with its vendor, and that copy would
+  # stop updating once its repository is removed. The same version is
+  # installed again only with --force.
+  force=""
+  if [ -z "$DRY_RUN" ] && vendor=$(rpm -q --qf '%{VENDOR}' "$PACKAGE" 2>/dev/null) && [ "$vendor" != Plenty ]; then
+    force=--force
+  fi
+  quiet $SUDO zypper --non-interactive install --allow-vendor-change $force --from "$REPO_NAME" "$PACKAGE"
   UPDATE="sudo zypper refresh && sudo zypper update"
   if [ -z "$DRY_RUN" ]; then
     obs=$(zypper --non-interactive repos --uri 2>/dev/null | grep 'home:/plenty' | head -n 1 | cut -d'|' -f2 | tr -d ' ')
@@ -309,7 +320,7 @@ install_zypper() {
 # on_omarchy says whether this Arch is Omarchy, which wants every system
 # upgrade to go through omarchy update and refuses pacman -Syu.
 on_omarchy() {
-  [ -e /usr/bin/omarchy-update-pacman-guard ] && return 0
+  [ -e "$ROOT/usr/bin/omarchy-update-pacman-guard" ] && return 0
   pacman -Qq omarchy omarchy-dev 2>/dev/null | grep -q .
 }
 
@@ -353,25 +364,38 @@ from_the_aur() {
   for aur in chatwithwork-desktop-bin chatwithwork-desktop-git; do
     pacman -Qq "$aur" >/dev/null 2>&1 && { printf '%s\n' "$aur"; return 0; }
   done
-  # The AUR's source package has the repository package's name, but no
-  # sync database lists it until the repository is added.
-  pacman -Qqm "$PACKAGE" >/dev/null 2>&1 && { printf '%s\n' "$PACKAGE"; return 0; }
-  return 1
+  # The AUR's source package has the repository package's name. Its URL
+  # tells them apart: the AUR recipe's is the GitHub repository, the
+  # package Plenty builds (in the repository, or the release's file) says
+  # https://chatwithwork.com.
+  [ "$PACKAGE" = chatwithwork-desktop ] || return 1
+  url=$(LC_ALL=C pacman -Qi "$PACKAGE" 2>/dev/null | sed -n 's/^URL *: *//p' | head -n 1)
+  [ -n "$url" ] || return 1
+  [ "$url" = https://chatwithwork.com ] && return 1
+  printf '%s\n' "$PACKAGE"
 }
 
 # replace_file_install removes what an earlier run of this installer (or
-# the app archive) put in the home folder, once the package is in: its
-# commands and browser engine would come first on PATH and its launcher
-# would open the old app. Only files it wrote are removed.
+# the app archive, set up by hand) put in the home folder, once the package
+# is in and its agent runs: its commands and browser engine would come
+# first on PATH and its launcher would open the old app. Only a folder the
+# launcher it wrote names is touched, and only Chat with Work Desktop's
+# files in it; a cww anywhere else is left alone, with a word.
 replace_file_install() {
   data="${XDG_DATA_HOME:-$HOME/.local/share}"
   entry="$data/applications/cww-app.desktop"
   old=""
   if [ -f "$entry" ]; then
-    old=$(sed -n 's/^Exec="\(.*\)\/cww-app" %u$/\1/p' "$entry" | head -n 1)
+    old=$(sed -n -e 's/^Exec="\(.*\)\/cww-app" %u$/\1/p' -e 's/^Exec="\(.*\)\/cww"$/\1/p' "$entry" | head -n 1)
   fi
-  [ -n "$old" ] || old="$HOME/.local/bin"
-  case "$old" in /usr/* | /opt/* | "") return 0 ;; esac
+  case "$old" in /usr/* | /opt/*) old="" ;; esac
+  if [ -z "$old" ]; then
+    if [ -f "$HOME/.local/bin/cww" ] && [ ! -L "$HOME/.local/bin/cww" ]; then
+      note "$HOME/.local/bin/cww isn't the package's, and may come before it on your PATH. If it's an older copy of Chat with Work Desktop, remove it:"
+      say "    rm \"$HOME/.local/bin/cww\""
+    fi
+    return 0
+  fi
   found=""
   for name in cww cww-app cww-notify; do
     [ -f "$old/$name" ] && [ ! -L "$old/$name" ] && found=1
@@ -382,11 +406,9 @@ replace_file_install() {
     if [ -f "$old/$name" ] && [ ! -L "$old/$name" ]; then run rm -f "$old/$name"; fi
   done
   if [ -f "$old/browser-engine/current.json" ]; then run rm -rf "$old/browser-engine"; fi
-  if [ -f "$entry" ] && grep -q "^Exec=\"$old/" "$entry"; then
-    run rm -f "$entry" "$data/icons/hicolor/scalable/apps/cww-app.svg"
-    if [ -z "$DRY_RUN" ] && command -v update-desktop-database >/dev/null 2>&1; then
-      update-desktop-database "$data/applications" 2>/dev/null || true
-    fi
+  run rm -f "$entry" "$data/icons/hicolor/scalable/apps/cww-app.svg"
+  if [ -z "$DRY_RUN" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$data/applications" 2>/dev/null || true
   fi
 }
 
@@ -404,12 +426,18 @@ install_repository() {
     zypper) install_zypper ;;
     pacman) install_pacman ;;
   esac
-  CWW=/usr/bin/cww
+  CWW="$ROOT/usr/bin/cww"
   if [ -z "$DRY_RUN" ]; then
     ok "$("$CWW" --version 2>/dev/null || echo "$PACKAGE") installed from Plenty's package repository; it updates with the rest of the system ($UPDATE)"
   fi
-  start_agent || true
-  [ "$(id -u)" = 0 ] || replace_file_install
+  # Another of the repository's apps (CWW_PACKAGE) leaves this one's
+  # copies alone, and a copy in the home folder stays until the agent runs
+  # from the package: its service may still start the old cww.
+  if start_agent; then
+    [ "$(id -u)" = 0 ] || [ "$PACKAGE" != chatwithwork-desktop ] || replace_file_install
+  elif [ "$(id -u)" != 0 ]; then
+    say "Any copy an earlier run put in your home folder stays until then: run this installer again once the agent starts."
+  fi
 }
 
 # --- Portable archives --------------------------------------------------------

@@ -45,12 +45,23 @@ docker run --rm --volume "$root/packaging/install.sh:/install.sh:ro" \
     esac
     if [ "$PACKAGE" = chatwithwork-desktop ]; then
       cww --version
-      [ -z "$VERSION" ] || cww --version | grep -F "$VERSION"
+      # Exactly the release asked for, so 0.22.0-beta.1 fails for 0.22.0.
+      [ -z "$VERSION" ] || [ "$(cww --version | awk "{ print \$2 }")" = "$VERSION" ]
       test -x /usr/bin/cww-app
     fi
+    # The repository as configured and the package installed.
+    state() {
+      case "$pm" in
+        apt) cat /etc/apt/sources.list.d/plenty.sources /etc/apt/keyrings/plenty.gpg; dpkg-query -W "$PACKAGE" ;;
+        dnf) cat /etc/yum.repos.d/plenty.repo; rpm -q "$PACKAGE" ;;
+        zypper) zypper --non-interactive repos --uri plenty; rpm -q --qf "%{NAME} %{VERSION} %{VENDOR}\n" "$PACKAGE" ;;
+        pacman) cat /etc/pacman.conf; pacman -Q "$PACKAGE" ;;
+      esac | sha256sum
+    }
+    before=$(state)
     # Again: nothing new to add, the same package.
     as_person > /tmp/second.log 2>&1 || { cat /tmp/second.log; exit 1; }
     grep -q "updates with the rest of the system" /tmp/second.log
-    test "$(grep -c "^\[plenty\]" /etc/pacman.conf 2>/dev/null || echo 0)" -le 1
+    [ "$(state)" = "$before" ] || { echo "The second run changed the repository or the package."; exit 1; }
     echo "Installed $PACKAGE from pkgs.plenty.is with $pm, twice."
   '

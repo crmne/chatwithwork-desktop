@@ -30,7 +30,7 @@ Each release also has these files with their version in the name (`Chat-with-Wor
 |---|---|---|
 | macOS 13.5 or later | `brew install --cask crmne/tap/chat-with-work`, or download the [`.dmg`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-macOS-universal.dmg) or the `.pkg` from the [latest release](https://github.com/crmne/chatwithwork-desktop/releases/latest) | **Chat with Work** in Applications. With the `.dmg`, drag the app to Applications first; its `cww` command is inside `Chat with Work.app/Contents/MacOS/`. |
 | Windows 10 and 11 | Download the installer from the [latest release](https://github.com/crmne/chatwithwork-desktop/releases/latest): [`Chat-with-Work-Desktop-Windows-x64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi), or [`Chat-with-Work-Desktop-Windows-arm64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi) on Arm. WinGet (`ChatWithWork.Desktop`) is [waiting for review](https://github.com/microsoft/winget-pkgs/pull/460095) and isn't available yet. | **Chat with Work** or **Chat with Work (Terminal)** in the Start menu. `cww` is also on your PATH. |
-| Debian 13+, Ubuntu 24.04+, Fedora, openSUSE Tumbleweed, Slowroll and Leap 16, Arch and the distributions built on them | The one line above, which adds [Plenty's package repository](#plentys-package-repository) and installs `chatwithwork-desktop`; or add the repository by hand. It updates with the rest of the system (`sudo apt upgrade`, `sudo dnf upgrade`, `sudo zypper update`, `sudo pacman -Syu`). | **Chat with Work** in the applications menu, or `cww`. |
+| Debian 13+, Ubuntu 24.04+, Fedora, openSUSE Tumbleweed, Slowroll and Leap 16, Arch and the distributions built on them | The one line above, which adds [Plenty's package repository](#plentys-package-repository) and installs `chatwithwork-desktop`; or add the repository by hand. It updates with the rest of the system (`sudo apt upgrade`, `sudo dnf upgrade`, `sudo zypper update`, `sudo pacman -Syu`, or `omarchy update` on Omarchy). | **Chat with Work** in the applications menu, or `cww`. |
 | Arch, from the AUR | `yay -S chatwithwork-desktop-bin` (or `chatwithwork-desktop` to build from source, `chatwithwork-desktop-git` for development builds). The one line leaves an AUR install with the AUR. | **Chat with Work** in the applications menu, or `cww` in a terminal. |
 | Debian, Ubuntu, without the repository | Download the `.deb`, then `sudo apt install ./Chat-with-Work-Desktop-*.deb`. The app tells you when a new version is out. | **Chat with Work** in the applications menu, or `cww`. |
 | Fedora, without the repository | `sudo dnf install https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.rpm` (on Arm, `-aarch64.rpm`). To update, run it again; the app tells you when a new version is out | **Chat with Work** in the applications menu, or `cww`. |
@@ -68,33 +68,41 @@ For Linux only. On a Mac or Windows it changes nothing, says the app is a downlo
 
 `curl -fsSL https://chatwithwork.com/install | sh`, the same as `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh | sh`. Add `sh -s -- --dry-run` to see every command it would run and run none.
 
-- **Debian 13+, Ubuntu 24.04+ and their derivatives (apt), Fedora (dnf), openSUSE Tumbleweed, Slowroll and Leap 16 (zypper), Arch and its derivatives (pacman):** it adds [Plenty's package repository](#plentys-package-repository), checks that the repository's signing key has the fingerprint written in the installer before anything trusts it, and installs `chatwithwork-desktop`, which then updates with the rest of the system. It says before it uses `sudo`, for that alone. On Omarchy it refreshes only the repository's list, so `omarchy update` keeps doing the rest. A copy the AUR installed stays with the AUR, and nothing changes. A copy an earlier run put in `~/.local/bin` is removed once the package is in, and the agent restarts on the package's `cww`.
+- **Debian 13+, Ubuntu 24.04+ and their derivatives (apt), Fedora (dnf), openSUSE Tumbleweed, Slowroll and Leap 16 (zypper), Arch and its derivatives (pacman):** it adds [Plenty's package repository](#plentys-package-repository), checks that the repository's signing key has the fingerprint written in the installer before anything trusts it, and installs `chatwithwork-desktop`, which then updates with the rest of the system. It says before it uses `sudo`, for that alone. On Omarchy it refreshes only the repository's list, so `omarchy update` keeps doing the rest. A copy the AUR installed stays with the AUR, and nothing changes. A copy an earlier run put in `~/.local/bin` (the folder its launcher names) is removed once the package is in and the agent runs on the package's `cww`; until the agent starts, it stays. A `cww` no launcher of the installer's names is left alone, with a note.
 - **Elsewhere** (older releases, Red Hat Enterprise Linux and its rebuilds, which have no WebKitGTK 4.1, image-based systems such as Silverblue, SteamOS, other distributions, or no `sudo`): it says why, and installs the portable app archive in your home folder, checked against the release's checksums, without root: `cww` and `cww-app` in `~/.local/bin` (or `$CWW_INSTALL_DIR`), the launcher and icon in `~/.local/share` (`XDG_DATA_HOME`). That copy doesn't update through your package manager: the app tells you when a new version is out, and running the line again updates it. Where the desktop app can't run (glibc older than 2.39, no WebKitGTK 4.1, or musl), it installs the terminal-only archive instead: `cww` and `cww-notify`.
 
 `--portable`, `CWW_VERSION=X.Y.Z`, `CWW_INSTALL_DIR` or `CWW_DOWNLOAD_BASE` (a mirror of a release's files) install the portable archive, as earlier versions of the installer did. Then it tries `cww daemon install`. It never installs the Flatpak: the agent can't start at login or run commands there ([#138](https://github.com/crmne/chatwithwork-desktop/issues/138)).
 
 ### Plenty's package repository
 
-Plenty publishes Chat with Work Desktop, with its other apps, to signed repositories at `https://pkgs.plenty.is`: every stable release, the last five versions kept. The signing key's fingerprint is `B0B9 5BF2 B3E8 8339 9AD4 0821 0F7B 5D50 F63E 25E8`. By hand, check the key's fingerprint before trusting it (`gpg --show-keys plenty.asc`), then:
+Plenty publishes Chat with Work Desktop, with its other apps, to signed repositories at `https://pkgs.plenty.is`: every stable release. The apt, dnf and pacman repositories keep the last five versions; the Flatpak repository serves only the newest, so `flatpak update` can't go back to an earlier one. The signing key's fingerprint is `B0B9 5BF2 B3E8 8339 9AD4 0821 0F7B 5D50 F63E 25E8`. By hand, download the key once, check that `gpg --show-keys` shows that fingerprint, and trust that same file:
 
 ```sh
 # Debian, Ubuntu
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSLo /etc/apt/keyrings/plenty.gpg https://pkgs.plenty.is/apt/plenty.gpg
-sudo curl -fsSLo /etc/apt/sources.list.d/plenty.sources https://pkgs.plenty.is/apt/plenty.sources
+curl -fsSLO https://pkgs.plenty.is/apt/plenty.gpg
+gpg --show-keys plenty.gpg
+sudo install -D -m 0644 plenty.gpg /etc/apt/keyrings/plenty.gpg
+printf 'Types: deb\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/plenty.gpg\n' | sudo tee /etc/apt/sources.list.d/plenty.sources
 sudo apt update && sudo apt install chatwithwork-desktop
 
 # Fedora
-sudo curl -fsSLo /etc/yum.repos.d/plenty.repo https://pkgs.plenty.is/rpm/plenty.repo
+curl -fsSLO https://pkgs.plenty.is/rpm/plenty.asc
+gpg --show-keys plenty.asc
+sudo install -D -m 0644 plenty.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-plenty
+printf '[plenty]\nname=Plenty\nbaseurl=https://pkgs.plenty.is/rpm\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-plenty\n' | sudo tee /etc/yum.repos.d/plenty.repo
 sudo dnf install chatwithwork-desktop
 
 # openSUSE
-sudo rpm --import https://pkgs.plenty.is/rpm/plenty.asc
-sudo zypper addrepo --refresh https://pkgs.plenty.is/rpm plenty
+curl -fsSLO https://pkgs.plenty.is/rpm/plenty.asc
+gpg --show-keys plenty.asc
+sudo rpm --import plenty.asc
+sudo zypper addrepo --refresh --gpgcheck-allow-unsigned-package https://pkgs.plenty.is/rpm plenty
 sudo zypper install chatwithwork-desktop
 
 # Arch
-curl -fsSL https://pkgs.plenty.is/arch/plenty.asc | sudo pacman-key --add -
+curl -fsSLO https://pkgs.plenty.is/arch/plenty.asc
+gpg --show-keys plenty.asc
+sudo pacman-key --add plenty.asc
 sudo pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8
 printf '\n[plenty]\nSigLevel = Required\nServer = https://pkgs.plenty.is/arch/$arch\n' | sudo tee -a /etc/pacman.conf
 sudo pacman -Syu chatwithwork-desktop
