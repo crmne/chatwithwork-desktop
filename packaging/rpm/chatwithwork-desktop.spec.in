@@ -53,6 +53,8 @@ Chat with Work in a window of its own, and a background agent (cww on the
 command line) that lets Chat with Work read, and with your approval change
 files and run commands, in the folders you share, and nothing else.
 Includes the applications-menu entry, icon and systemd user service.
+This is the last version on openSUSE's Build Service: later ones are on
+Plenty's package repository, pkgs.plenty.is.
 
 %prep
 %ifarch x86_64
@@ -85,6 +87,17 @@ install -Dm644 "$dir/README.md" "$dir/PROTOCOL.md" "$dir/SECURITY.md" -t %{build
 install -Dm644 "$dir/LICENSE" -t %{buildroot}%{_licensedir}/%{name}/
 
 %post
+# The Build Service gets one more release with this pointer, then no more
+# (PACKAGING.md, "openSUSE").
+cat <<'MOVED'
+Chat with Work Desktop is moving to Plenty's signed package repository,
+pkgs.plenty.is: this is the last version published on openSUSE's Build
+Service. Switch to it, and keep getting updates with zypper, with:
+
+  curl -fsSL https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh | sh
+
+then remove this repository (sudo zypper removerepo home_plenty).
+MOVED
 @POSTINSTALL@
 
 %files
