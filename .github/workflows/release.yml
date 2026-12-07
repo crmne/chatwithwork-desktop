@@ -178,7 +178,7 @@ jobs:
       # the windows-signing environment names a certificate profile.
       - name: Install native-packages
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
-        run: gem install native-packages --version 0.12.0 --no-document
+        run: gem install native-packages --version 0.16.1 --no-document
       - name: Sign in to Azure for code signing
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -258,7 +258,7 @@ jobs:
 
       - name: Attest release packages
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@51500464793687a52be65abb1b4dfc23639e3f48 # v0.12.0
+        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
         with:
           subject-path: |
             dist/*.tar.gz
@@ -333,7 +333,7 @@ jobs:
         with:
           ruby-version: '4.0'
       - name: Install native packaging
-        run: gem install native-packages --version 0.12.0 --no-document
+        run: gem install native-packages --version 0.16.1 --no-document
 
       - name: Sign and notarize the universal binary
         run: |
@@ -454,7 +454,7 @@ jobs:
 
       - name: Attest macOS packages
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@51500464793687a52be65abb1b4dfc23639e3f48 # v0.12.0
+        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
         with:
           subject-path: |
             dist/*.tar.gz
@@ -543,7 +543,7 @@ jobs:
 
       - name: Attest the desktop app archive
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@51500464793687a52be65abb1b4dfc23639e3f48 # v0.12.0
+        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
         with:
           subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@v7
@@ -571,10 +571,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Installer scripts
-        run: |
-          cp packaging/install.sh dist/cww-installer.sh
-          cp packaging/install.ps1 dist/cww-installer.ps1
+      - name: Installer script
+        run: cp packaging/install.sh dist/cww-installer.sh
       # The names people read, a copy without the version of each download
       # people pick (releases/latest/download/...), and, until the release
       # that drops them, the old names installed apps look for
@@ -601,7 +599,7 @@ jobs:
         env:
           CWW_UPDATE_SIGNING_KEY: ${{ secrets.CWW_UPDATE_SIGNING_KEY }}
         run: |
-          gem install native-packages --version 0.12.0 --no-document
+          gem install native-packages --version 0.16.1 --no-document
           native-packages sign-checksums dist/checksums.txt \
             --public-key app/assets/update-public-key.hex \
             --key-env CWW_UPDATE_SIGNING_KEY
@@ -682,11 +680,11 @@ jobs:
           CWW_UPDATE_SIGNING_KEY: ${{ secrets.CWW_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          gem install native-packages --version 0.12.0 --no-document
+          gem install native-packages --version 0.16.1 --no-document
           # This run's packages under their names people read, a copy without
           # the version for releases/latest/download/, and the old names.
           mkdir linux
-          find built -type f \( -name '*.AppImage' -o -name '*.AppImage.zsync' -o -name '*.deb' -o -name '*.rpm' -o -name '*.flatpak' \) \
+          find built -type f \( -name '*.AppImage' -o -name '*.AppImage.zsync' -o -name '*.deb' -o -name '*.rpm' -o -name '*.flatpak' -o -name '*.pkg.tar.zst' \) \
             -exec cp -p {} linux/ \;
           ls linux > native-names.txt
           bash packaging/release-names.sh linux "$VERSION" --stable --legacy
@@ -705,7 +703,7 @@ jobs:
             # A run that stopped between uploading checksums.txt and its
             # signature left new lines under the old signature: drop the
             # Linux packages' lines and check that against it.
-            grep -v -E '\.(AppImage|deb|rpm|flatpak|zsync)$' checksums.txt > checksums.base
+            grep -v -E '\.(AppImage|deb|rpm|flatpak|zsync|pkg\.tar\.zst)$' checksums.txt > checksums.base
             mv checksums.base checksums.txt
             bash ../packaging/verify-checksums.sh .
           fi

@@ -4,6 +4,14 @@ How to install Chat with Work Desktop, pair it, share folders and run its backgr
 
 ## Install
 
+**One line, Linux:**
+
+```sh
+curl -fsSL https://chatwithwork.com/install | sh
+```
+
+It fetches the latest release's installer, `Chat-with-Work-Desktop-install.sh`, described [below](#the-one-line-installer). On a Mac, download the `.dmg`; on Windows, download the installer (`.msi`). Both are in the table below, and both update themselves.
+
 The desktop packages include **Chat with Work**, the desktop app, **`cww`**, the terminal interface, and the background agent. Nothing is shared until you pair the computer and choose a folder. Linux and macOS run the daemon as `cww daemon run`; Windows also includes `cww-agent.exe` so the daemon runs without a console window.
 
 These links always download the latest version:
@@ -16,19 +24,20 @@ These links always download the latest version:
 | Fedora | [Chat-with-Work-Desktop-Linux-x86_64.rpm](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.rpm), on Arm [Chat-with-Work-Desktop-Linux-aarch64.rpm](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-aarch64.rpm) |
 | Any Linux | [Chat-with-Work-Desktop-Linux-x86_64.AppImage](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.AppImage), on Arm [Chat-with-Work-Desktop-Linux-aarch64.AppImage](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-aarch64.AppImage) |
 
-Each release also has these files with their version in the name (`Chat-with-Work-Desktop-X.Y.Z-macOS-universal.dmg`), which package managers and the app's updater use. Package managers and the one-line installers:
+Each release also has these files with their version in the name (`Chat-with-Work-Desktop-X.Y.Z-macOS-universal.dmg`), which package managers and the app's updater use. Package managers and the one-line installer:
 
 | Platform | Install | Open |
 |---|---|---|
 | macOS 13.5 or later | `brew install --cask crmne/tap/chat-with-work`, or download the [`.dmg`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-macOS-universal.dmg) or the `.pkg` from the [latest release](https://github.com/crmne/chatwithwork-desktop/releases/latest) | **Chat with Work** in Applications. With the `.dmg`, drag the app to Applications first; its `cww` command is inside `Chat with Work.app/Contents/MacOS/`. |
-| Windows 10 and 11 | Download the installer from the [latest release](https://github.com/crmne/chatwithwork-desktop/releases/latest): [`Chat-with-Work-Desktop-Windows-x64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi), or [`Chat-with-Work-Desktop-Windows-arm64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi) on Arm. Or run the PowerShell one-liner below. WinGet (`ChatWithWork.Desktop`) is [waiting for review](https://github.com/microsoft/winget-pkgs/pull/460095) and isn't available yet. | **Chat with Work** or **Chat with Work (Terminal)** in the Start menu. `cww` is also on your PATH. |
-| Arch | `yay -S chatwithwork-desktop-bin` (or `chatwithwork-desktop` to build from source, `chatwithwork-desktop-git` for development builds) | **Chat with Work** in the applications menu, or `cww` in a terminal. |
-| Debian, Ubuntu | Download the `.deb`, then `sudo apt install ./Chat-with-Work-Desktop-*.deb` | **Chat with Work** in the applications menu, or `cww`. |
-| Fedora | `sudo dnf install https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.rpm` (on Arm, `-aarch64.rpm`), which downloads and installs the release's `.rpm`. To update, run it again; the app tells you when a new version is out | **Chat with Work** in the applications menu, or `cww`. |
-| openSUSE Tumbleweed, Slowroll, Leap 16.0 | `sudo zypper addrepo https://download.opensuse.org/repositories/home:/plenty/openSUSE_Tumbleweed/home:plenty.repo` (or `.../openSUSE_Slowroll/...`, `.../16.0/...`), then `sudo zypper install chatwithwork-desktop` ([Open Build Service](https://build.opensuse.org/package/show/home:plenty/chatwithwork-desktop), updated with `zypper up`). The release's `.rpm` names Fedora's packages, so zypper can't install it. | **Chat with Work** in the applications menu, or `cww`. |
-| Other Linux | The one-line installer below, or the portable app archive. | **Chat with Work** in the applications menu, or `cww`. |
+| Windows 10 and 11 | Download the installer from the [latest release](https://github.com/crmne/chatwithwork-desktop/releases/latest): [`Chat-with-Work-Desktop-Windows-x64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-x64.msi), or [`Chat-with-Work-Desktop-Windows-arm64.msi`](https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Windows-arm64.msi) on Arm. WinGet (`ChatWithWork.Desktop`) is [waiting for review](https://github.com/microsoft/winget-pkgs/pull/460095) and isn't available yet. | **Chat with Work** or **Chat with Work (Terminal)** in the Start menu. `cww` is also on your PATH. |
+| Debian 13+, Ubuntu 24.04+, Fedora, openSUSE Tumbleweed, Slowroll and Leap 16, Arch and the distributions built on them | The one line above, which adds [Plenty's package repository](#plentys-package-repository) and installs `chatwithwork-desktop`; or add the repository by hand. It updates with the rest of the system (`sudo apt upgrade`, `sudo dnf upgrade`, `sudo zypper update`, `sudo pacman -Syu`, or `omarchy update` on Omarchy). | **Chat with Work** in the applications menu, or `cww`. |
+| Arch, from the AUR | `yay -S chatwithwork-desktop-bin` (or `chatwithwork-desktop` to build from source, `chatwithwork-desktop-git` for development builds). The one line leaves an AUR install with the AUR. | **Chat with Work** in the applications menu, or `cww` in a terminal. |
+| Debian, Ubuntu, without the repository | Download the `.deb`, then `sudo apt install ./Chat-with-Work-Desktop-*.deb`. The app tells you when a new version is out. | **Chat with Work** in the applications menu, or `cww`. |
+| Fedora, without the repository | `sudo dnf install https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-Linux-x86_64.rpm` (on Arm, `-aarch64.rpm`). To update, run it again; the app tells you when a new version is out | **Chat with Work** in the applications menu, or `cww`. |
+| openSUSE, from the Open Build Service | [`home:plenty/chatwithwork-desktop`](https://build.opensuse.org/package/show/home:plenty/chatwithwork-desktop) gets its last version with the next release; it tells you to switch to the repository with the one line. The `.rpm` installs on openSUSE too. | **Chat with Work** in the applications menu, or `cww`. |
+| Other Linux | The one line installs the portable app archive in your home folder, or the terminal-only one where the desktop app can't run. | **Chat with Work** in the applications menu, or `cww`. |
 | Any Linux, AppImage | Download `Chat-with-Work-Desktop-Linux-x86_64.AppImage` (or `-aarch64`), make it executable and run it. It uses your system's WebKitGTK 4.1 and GTK 3, and AppIndicator for its tray item when it's installed, like the `.deb`. AppImageUpdate and Gear Lever update it from its `.zsync` file. | The AppImage itself. See the note below about the background agent. |
-| Any Linux, Flatpak bundle | Download `Chat-with-Work-Desktop-X.Y.Z-Linux-x86_64.flatpak` (or `-aarch64`), then `flatpak install --user ./Chat-with-Work-Desktop-*.flatpak`. It runs on the GNOME 51 runtime from Flathub. | **Chat with Work** in the applications menu. See the note below: the agent needs a terminal there. |
+| Any Linux, Flatpak | From Plenty's Flatpak repository, which `flatpak update` updates: `flatpak remote-add --user --if-not-exists plenty https://pkgs.plenty.is/flatpak/plenty.flatpakrepo`, then `flatpak install --user plenty com.chatwithwork.desktop`. GNOME Software and Discover don't list it yet. Or download the bundle, `Chat-with-Work-Desktop-X.Y.Z-Linux-x86_64.flatpak` (or `-aarch64`), and `flatpak install --user ./Chat-with-Work-Desktop-*.flatpak`. It runs on the GNOME 51 runtime from Flathub. The one line never installs the Flatpak. | **Chat with Work** in the applications menu. See the note below: the agent needs a terminal there, and can't run commands. |
 | NixOS, Nix (Linux, Apple silicon macOS) | `nix profile install github:crmne/chatwithwork-desktop` | `cww-app` or `cww`; the package also carries desktop integration. |
 | Linux or macOS, Homebrew formula | `brew install crmne/tap/cww` | `cww-app` or `cww`. Add the Homebrew prefix's `share` directory to your desktop session's `XDG_DATA_DIRS` for menu discovery. |
 
@@ -40,10 +49,10 @@ Linux desktop binaries need glibc 2.39 or newer and WebKitGTK 4.1 (Ubuntu 24.04+
 
 | Installation | Startup |
 |---|---|
-| Windows MSI / PowerShell one-liner | The installer registers and starts the agent for your account, now and at every login. If that fails, the install still finishes (the one-liner warns): `cww status` says whether it runs, and `cww daemon install` or the app's **Start Background Agent** starts it. |
+| Windows MSI | The installer registers and starts the agent for your account, now and at every login. If that fails, the install still finishes: `cww status` says whether it runs, and `cww daemon install` or the app's **Start Background Agent** starts it. |
 | macOS `.pkg` | The installer tries to register and start the agent for the logged-in console user. If nobody is logged in, finish setup after login. |
 | Linux packages, Nix, Homebrew, portable app | Open the app and choose **Start Background Agent**, or run `cww daemon install` as your own user. System-wide package installation cannot choose which user account should run the agent. |
-| macOS / Linux one-line installer | Tries `cww daemon install` for the installing user and prints recovery instructions if no user service manager is available. |
+| Linux one-line installer | Tries `cww daemon install` for the installing user (never for root) and prints recovery instructions if no user service manager is available. |
 
 `cww daemon install` starts the agent now, enables it at future logins, and restarts an existing service to use the installed version. If automatic setup failed, run that command without `sudo`. On Linux, check it with `systemctl --user status cww.service`; after a package upgrade, restart it with `systemctl --user restart cww.service`. On any platform, `cww status` reports the agent's state. Without a user service manager, keep `cww daemon run` running in a terminal. Closing the desktop app does not stop the background service.
 
@@ -51,23 +60,61 @@ On Windows, uninstalling (Settings, Apps, or `msiexec /x`) closes the app and re
 
 **Updates**
 
-The Mac app from the `.dmg` and the Windows installer's app update themselves. At startup and once a day the app reads the latest release on GitHub, downloads it in the background, checks `checksums.txt` against its Ed25519 signature with the key built into the app and the download against `checksums.txt`, and installs it the next time the app starts, before any window opens, whatever its major version, when **Install updates automatically** (in **General**, on by default) is on; with the switch off, or for a release no newer than one you went back from, it waits for **Restart to Update** in the banner, the tray and **General**, which also installs one right away. Installing starts the new version, restarts the background agent when it still runs the old one (once no command is running), and puts the previous version back if the new one doesn't start within a minute. Nothing installs at a start while the agent is running a command. **Check Now** checks immediately. The AppImage updates itself the same way, from releases that sign it. A copy a package manager owns (Homebrew, the AUR, openSUSE's, `.deb` and `.rpm` packages, Nix, the Flatpak) or the Mac's `.pkg` never replaces itself, but still tells you when a new version is out: once the release's signed `checksums.txt` verifies, a banner in the Chat with Work window and **General** show the new version, its release notes, and how to update it the way you installed it: the command (for example `yay -Syu chatwithwork-desktop-bin`) with a Copy button, or for the `.pkg`, a link to the new one, and the tray offers **Update to X.Y.Z…** until you dismiss it. On the Mac and Windows the same banner offers **Restart to Update** once an update is downloaded. The app never runs the command itself. The check sends GitHub the app's name and version in its user agent and nothing else.
+The Mac app from the `.dmg` and the Windows installer's app update themselves. At startup and once a day the app reads the latest release on GitHub, downloads it in the background, checks `checksums.txt` against its Ed25519 signature with the key built into the app and the download against `checksums.txt`, and installs it the next time the app starts, before any window opens, whatever its major version, when **Install updates automatically** (in **General**, on by default) is on; with the switch off, or for a release no newer than one you went back from, it waits for **Restart to Update** in the banner, the tray and **General**, which also installs one right away. Installing starts the new version, restarts the background agent when it still runs the old one (once no command is running), and puts the previous version back if the new one doesn't start within a minute. Nothing installs at a start while the agent is running a command. **Check Now** checks immediately. The AppImage updates itself the same way, from releases that sign it. A copy a package manager owns (Plenty's package repository, Homebrew, the AUR, openSUSE's, `.deb` and `.rpm` packages, Nix, the Flatpak) or the Mac's `.pkg` never replaces itself, but still tells you when a new version is out: once the release's signed `checksums.txt` verifies, a banner in the Chat with Work window and **General** show the new version, its release notes, and how to update it the way you installed it: the command (for example `sudo apt update && sudo apt install --only-upgrade chatwithwork-desktop` where Plenty's repository is added, `flatpak update com.chatwithwork.desktop` from its Flatpak repository, or `yay -Syu chatwithwork-desktop-bin`) with a Copy button, or for the `.pkg`, a link to the new one, and the tray offers **Update to X.Y.Z…** until you dismiss it. On the Mac and Windows the same banner offers **Restart to Update** once an update is downloaded. The app never runs the command itself. The check sends GitHub the app's name and version in its user agent and nothing else.
 
-**One line, macOS or Linux, no root**
+### The one-line installer
+
+For Linux only. On a Mac or Windows it changes nothing, says the app is a download there, and points at [chatwithwork.com/desktop-app](https://chatwithwork.com/desktop-app).
+
+`curl -fsSL https://chatwithwork.com/install | sh`, the same as `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh | sh`. Add `sh -s -- --dry-run` to see every command it would run and run none.
+
+- **Debian 13+, Ubuntu 24.04+ and their derivatives (apt), Fedora (dnf), openSUSE Tumbleweed, Slowroll and Leap 16 (zypper), Arch and its derivatives (pacman):** it adds [Plenty's package repository](#plentys-package-repository), checks that the repository's signing key has the fingerprint written in the installer before anything trusts it, and installs `chatwithwork-desktop`, which then updates with the rest of the system. It says before it uses `sudo`, for that alone. On Omarchy it refreshes only the repository's list, so `omarchy update` keeps doing the rest. A copy the AUR installed stays with the AUR, and nothing changes. A copy an earlier run put in `~/.local/bin` (the folder its launcher names) is removed once the package is in and the agent runs on the package's `cww`; until the agent starts, it stays. A `cww` no launcher of the installer's names is left alone, with a note.
+- **Elsewhere** (older releases, Red Hat Enterprise Linux and its rebuilds, which have no WebKitGTK 4.1, image-based systems such as Silverblue, SteamOS, other distributions, or no `sudo`): it says why, and installs the portable app archive in your home folder, checked against the release's checksums, without root: `cww` and `cww-app` in `~/.local/bin` (or `$CWW_INSTALL_DIR`), the launcher and icon in `~/.local/share` (`XDG_DATA_HOME`). That copy doesn't update through your package manager: the app tells you when a new version is out, and running the line again updates it. Where the desktop app can't run (glibc older than 2.39, no WebKitGTK 4.1, or musl), it installs the terminal-only archive instead: `cww` and `cww-notify`.
+
+`--portable`, `CWW_VERSION=X.Y.Z`, `CWW_INSTALL_DIR` or `CWW_DOWNLOAD_BASE` (a mirror of a release's files) install the portable archive, as earlier versions of the installer did. Then it tries `cww daemon install`. It never installs the Flatpak: the agent can't start at login or run commands there ([#138](https://github.com/crmne/chatwithwork-desktop/issues/138)).
+
+### Plenty's package repository
+
+Plenty publishes Chat with Work Desktop, with its other apps, to signed repositories at `https://pkgs.plenty.is`: every stable release. The apt, dnf and pacman repositories keep the last five versions; the Flatpak repository serves only the newest, so `flatpak update` can't go back to an earlier one. The signing key's fingerprint is `B0B9 5BF2 B3E8 8339 9AD4 0821 0F7B 5D50 F63E 25E8`. By hand, download the key once, check that `gpg --show-keys` shows that fingerprint, and trust that same file:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh | sh
+# Debian, Ubuntu
+curl -fsSLO https://pkgs.plenty.is/apt/plenty.gpg
+gpg --show-keys plenty.gpg
+sudo install -D -m 0644 plenty.gpg /etc/apt/keyrings/plenty.gpg
+printf 'Types: deb\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/plenty.gpg\n' | sudo tee /etc/apt/sources.list.d/plenty.sources
+sudo apt update && sudo apt install chatwithwork-desktop
+
+# Fedora
+curl -fsSLO https://pkgs.plenty.is/rpm/plenty.asc
+gpg --show-keys plenty.asc
+sudo install -D -m 0644 plenty.asc /etc/pki/rpm-gpg/RPM-GPG-KEY-plenty
+printf '[plenty]\nname=Plenty\nbaseurl=https://pkgs.plenty.is/rpm\nenabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-plenty\n' | sudo tee /etc/yum.repos.d/plenty.repo
+sudo dnf install chatwithwork-desktop
+
+# openSUSE
+curl -fsSLO https://pkgs.plenty.is/rpm/plenty.asc
+gpg --show-keys plenty.asc
+sudo rpm --import plenty.asc
+sudo zypper addrepo --refresh --gpgcheck-allow-unsigned-package https://pkgs.plenty.is/rpm plenty
+# --allow-vendor-change moves a copy from openSUSE's Build Service to this
+# repository; add --force if that copy is already this version.
+sudo zypper install --allow-vendor-change --from plenty chatwithwork-desktop
+
+# Arch
+curl -fsSLO https://pkgs.plenty.is/arch/plenty.asc
+gpg --show-keys plenty.asc
+sudo pacman-key --add plenty.asc
+sudo pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+printf '\n[plenty]\nSigLevel = Required\nServer = https://pkgs.plenty.is/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu chatwithwork-desktop
+
+# Flatpak (the agent can't start at login or run commands in it, #138)
+flatpak remote-add --user --if-not-exists plenty https://pkgs.plenty.is/flatpak/plenty.flatpakrepo
+flatpak install --user plenty com.chatwithwork.desktop
 ```
 
-It checks release checksums, installs `cww` and `cww-app` into `~/.local/bin`, and registers the desktop launcher and icon on Linux. On macOS the app goes in `~/Applications`. Set `CWW_INSTALL_DIR` to change the command directory. The installer uses `XDG_DATA_HOME` for Linux desktop files and `XDG_CACHE_HOME` for temporary downloads, defaulting to `~/.local/share` and `~/.cache`.
-
-**One line, Windows**
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.ps1 | iex"
-```
-
-It checks that the background agent started, and warns when it didn't, with the reason the installer gave (over SSH, for example, the agent's logon task can't run without a desktop session).
+The packages need glibc 2.39 and WebKitGTK 4.1. The `.deb` and `.rpm` in the repository are the release's own files.
 
 Windows installers and programs are signed by PlentyLabs. While the signature builds a reputation, SmartScreen may still warn about a downloaded installer: choose **More info**, then **Run anyway**. The one-liner doesn't trigger it. macOS app downloads are signed with Developer ID and notarized; the `.pkg` needs the separate Installer signing identity.
 

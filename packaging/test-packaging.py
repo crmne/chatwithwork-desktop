@@ -420,7 +420,7 @@ esac
             "cww-v1.2.3-aarch64-pc-windows-msvc.msi", "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz",
             "cww-v1.2.3-x86_64-unknown-linux-musl.tar.gz", "chatwithwork-desktop_1.2.3_amd64.deb",
             "chatwithwork-desktop-1.2.3-1.aarch64.rpm", "chatwithwork-desktop-1.2.3-x86_64.AppImage",
-            "chatwithwork-desktop-1.2.3-x86_64.flatpak", "cww-installer.sh", "cww-installer.ps1",
+            "chatwithwork-desktop-1.2.3-x86_64.flatpak", "cww-installer.sh",
             "checksums.txt",
         ]
 
@@ -441,7 +441,7 @@ esac
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64-terminal-only.tar.gz",
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.deb", "Chat-with-Work-Desktop-1.2.3-Linux-aarch64.rpm",
             "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.AppImage", "Chat-with-Work-Desktop-1.2.3-Linux-x86_64.flatpak",
-            "Chat-with-Work-Desktop-install.sh", "Chat-with-Work-Desktop-install.ps1", "checksums.txt",
+            "Chat-with-Work-Desktop-install.sh", "checksums.txt",
         ]))
         self.assertEqual(plain["Chat-with-Work-Desktop-1.2.3-Windows-x64.msi"], "cww-v1.2.3-x86_64-pc-windows-msvc.msi")
 
@@ -451,7 +451,7 @@ esac
                     "cww-v1.2.3-x86_64-pc-windows-msvc.msi", "cww-v1.2.3-aarch64-pc-windows-msvc.msi",
                     "chatwithwork-desktop-1.2.3-x86_64.AppImage", "chatwithwork-desktop_1.2.3_amd64.deb",
                     "chatwithwork-desktop-1.2.3-1.aarch64.rpm", "chatwithwork-desktop-1.2.3-x86_64.flatpak",
-                    "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz", "cww-installer.sh", "cww-installer.ps1"):
+                    "cww-app-v1.2.3-x86_64-unknown-linux-gnu.tar.gz", "cww-installer.sh"):
             self.assertIn(old, everything)
         # Nothing reads the old names of the other archives.
         for gone in ("cww-v1.2.3-macos-universal.tar.gz", "cww-v1.2.3-x86_64-unknown-linux-musl.tar.gz"):
@@ -502,43 +502,22 @@ esac
         engine_package.validate_payload(previous)
         engine_package.validate(install / "browser-engine")
 
-    def test_mac_installer_links_both_commands_into_the_same_bundle(self):
-        name = "cww-v9.8.7-macos-universal"
-        tree = self.work / name
-        contents = tree / "Chat with Work.app/Contents"
-        (contents / "MacOS").mkdir(parents=True)
-        shutil.copy(self.cww, contents / "MacOS/cww")
-        shutil.copy(self.bin / "cww-app", contents / "MacOS/cww-app")
-        shutil.copytree(self.engine, contents / "Resources/browser-engine")
-        (tree / "cww").symlink_to("Chat with Work.app/Contents/MacOS/cww")
-        release = self.work / "release"
-        release.mkdir()
-        archive = release / f"{name}.tar.gz"
-        with tarfile.open(archive, "w:gz") as out:
-            out.add(tree, arcname=name)
-        (release / "checksums.txt").write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
-        mocks = self.work / "mocks"
-        executable(mocks / "curl", '''#!/bin/sh
-while [ "$#" -gt 0 ]; do
-  case "$1" in https://*) name=${1##*/};; -o) shift; output=$1;; esac
-  shift
-done
-cp "$TEST_RELEASE/$name" "$output"
-''')
-        executable(mocks / "uname", '#!/bin/sh\necho Darwin\n')
-        executable(mocks / "id", '#!/bin/sh\necho 1000\n')
-        executable(mocks / "ditto", '#!/bin/sh\nmkdir -p "$2"\ncp -R "$1/." "$2/"\n')
-        home = self.work / "home"
-        install = home / "bin"
-        result = run("sh", str(ROOT / "packaging/install.sh"), env=dict(self.env,
-            PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home), CWW_INSTALL_DIR=str(install),
-            XDG_CACHE_HOME=str(self.work / "cache"), TEST_RELEASE=str(release),
-            CWW_DOWNLOAD_BASE="https://example.invalid/release"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for binary in ("cww", "cww-app"):
-            self.assertTrue((install / binary).is_symlink())
-            self.assertEqual((install / binary).resolve(), home / "Applications/Chat with Work.app/Contents/MacOS" / binary)
-        engine_package.validate(home / "Applications/Chat with Work.app/Contents/Resources/browser-engine")
+    def test_installer_changes_nothing_off_linux_and_points_at_the_download(self):
+        # The one line is for Linux. A Mac or Windows downloads the app.
+        for system, name in (("Darwin", "Mac"), ("MINGW64_NT-10.0", "Windows"), ("FreeBSD", "Mac and Windows")):
+            mocks = self.work / f"mocks-{system}"
+            executable(mocks / "uname", f'#!/bin/sh\necho {system}\n')
+            home = self.work / f"home-{system}"
+            home.mkdir()
+            result = run("sh", str(ROOT / "packaging/install.sh"), env=dict(self.env,
+                PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home),
+                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share")))
+            self.assertNotEqual(result.returncode, 0, system)
+            self.assertIn("this installer is for Linux", result.stderr)
+            self.assertIn(name, result.stderr)
+            self.assertIn("https://chatwithwork.com/desktop-app", result.stderr)
+            self.assertIn("Nothing was changed.", result.stderr)
+            self.assertEqual(list(home.iterdir()), [], system)
 
     def test_windows_fragment_includes_every_file_and_stable_user_components(self):
         from xml.etree import ElementTree
@@ -721,7 +700,12 @@ cp "$TEST_RELEASE/$name" "$output"
         install = (ROOT / "docs/install.md").read_text(encoding="utf-8")
         row = next(line for line in install.splitlines() if line.startswith("| Windows 10 and 11"))
         self.assertIn("releases/latest", row)
-        self.assertIn("releases/latest/download/Chat-with-Work-Desktop-install.ps1", install)
+        # Windows downloads the MSI: there is no command-line installer for it.
+        for path in ("README.md", "docs/install.md", "PACKAGING.md"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertNotIn("Chat-with-Work-Desktop-install.ps1", text, path)
+            self.assertNotIn("chatwithwork.com/install.ps1", text, path)
+            self.assertNotIn("irm ", text, path)
         self.assertIn("winget-pkgs/pull/460095", install)
 
     def test_readme_names_the_windows_that_runs_commands(self):
@@ -744,6 +728,237 @@ cp "$TEST_RELEASE/$name" "$output"
         self.assertNotIn("NOT", actions["UnregisterDaemon"])
         close = wxs.find(".//u:CloseApplication", ns)
         self.assertEqual(close.get("Target"), "cww-app.exe")
+
+    def repository_installer(self, os_release, *args, glibc="2.41", served=None, pacman="", daemon_exit=0,
+                             ostree=False, extra_env=None, before=None):
+        """Run packaging/install.sh's Linux path with stand-ins for sudo and the package managers."""
+        mocks = self.work / "repo-mocks"
+        calls = self.work / "repo-calls"
+        if calls.exists():
+            calls.unlink()
+        served = served or ROOT / "packaging/testdata"
+        # Every download comes from the folder of served files, by name.
+        executable(mocks / "curl", '''#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in https://*) name=${1##*/};; -o) shift; output=$1;; esac
+  shift
+done
+[ -f "$TEST_SERVED/$name" ] || exit 22
+cp "$TEST_SERVED/$name" "$output"
+''')
+        executable(mocks / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
+        executable(mocks / "id", "#!/bin/sh\necho 1000\n")
+        # sudo records what it would run as root, and runs nothing.
+        for tool in ("sudo", "apt-get", "dnf", "zypper", "rpm"):
+            executable(mocks / tool, f'#!/bin/sh\necho "{tool} $*" >> "$TEST_REPO_CALLS"\n')
+        executable(mocks / "pacman", f'#!/bin/sh\necho "pacman $*" >> "$TEST_REPO_CALLS"\n{pacman}\nexit 1\n')
+        # The system's own files, never this computer's: the package's cww
+        # (a stand-in that records what it's asked) and the image-based
+        # system's marker.
+        root = self.work / "root"
+        if root.exists():
+            shutil.rmtree(root)
+        executable(root / "usr/bin/cww", '#!/bin/sh\necho "cww $*" >> "$TEST_REPO_CALLS"\n'
+                   f'[ "$1" = --version ] && echo "cww 0.0.0"\nexit {daemon_exit}\n')
+        if ostree:
+            (root / "run").mkdir()
+            (root / "run/ostree-booted").touch()
+        if before:
+            before(root)
+        release = self.work / "os-release"
+        release.write_text(os_release)
+        home = self.work / "home"
+        home.mkdir(exist_ok=True)
+        env = dict(self.env, PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home),
+                   XDG_DATA_HOME=str(home / ".local/share"), XDG_CACHE_HOME=str(self.work / "cache"),
+                   CWW_OS_RELEASE=str(release), CWW_GLIBC=glibc, CWW_ROOT=str(root), TEST_SERVED=str(served),
+                   TEST_REPO_CALLS=str(calls))
+        for name in ("CWW_VERSION", "CWW_DOWNLOAD_BASE", "CWW_INSTALL_DIR", "CWW_PKGS_URL", "CWW_PACKAGE"):
+            env.pop(name, None)
+        env.update(extra_env or {})
+        result = run("sh", str(ROOT / "packaging/install.sh"), *args, env=env)
+        return result, calls.read_text().splitlines() if calls.exists() else [], home
+
+    DEBIAN = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\n'
+
+    def test_installer_adds_the_repository_on_each_covered_distribution(self):
+        for os_release, manager, line in (
+            (self.DEBIAN, "apt", "/etc/apt/sources.list.d/plenty.sources"),
+            ('PRETTY_NAME="Ubuntu 24.04 LTS"\nID=ubuntu\nID_LIKE=debian\n', "apt", "URIs: https://pkgs.plenty.is/apt"),
+            ('PRETTY_NAME="Fedora Linux 43"\nID=fedora\n', "dnf", "/etc/yum.repos.d/plenty.repo"),
+            ('PRETTY_NAME="openSUSE Tumbleweed"\nID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', "zypper", "/etc/zypp/repos.d/plenty.repo"),
+            ('PRETTY_NAME="Arch Linux"\nID=arch\n', "pacman", "pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8"),
+            ('PRETTY_NAME="EndeavourOS"\nID=endeavouros\nID_LIKE=arch\n', "pacman", "https://pkgs.plenty.is/arch/plenty.asc"),
+        ):
+            with self.subTest(manager=manager, os_release=os_release.splitlines()[0]):
+                result, calls, _ = self.repository_installer(os_release, "--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"with {manager}", result.stdout)
+                self.assertIn(line, result.stdout)
+                self.assertIn("check that the key's fingerprint is B0B95BF2B3E883399AD408210F7B5D50F63E25E8", result.stdout)
+                self.assertIn("chatwithwork-desktop", result.stdout)
+                self.assertIn("/usr/bin/cww daemon install", result.stdout)
+                self.assertIn("Dry run: nothing changed.", result.stdout)
+                # Only pacman's own questions about what's installed run.
+                self.assertFalse([c for c in calls if not c.startswith("pacman -Q")], calls)
+
+    def test_installer_falls_back_to_the_archive_where_the_repository_does_not_reach(self):
+        for os_release, glibc, why, archive in (
+            ('PRETTY_NAME="Rocky Linux 10"\nID=rocky\nID_LIKE="rhel centos fedora"\n', "2.39",
+             "Red Hat Enterprise Linux", "Linux-x86_64.tar.gz"),
+            ('PRETTY_NAME="Debian GNU/Linux 12"\nID=debian\n', "2.36", "needs glibc 2.39", "terminal-only"),
+            ('PRETTY_NAME="Alpine Linux"\nID=alpine\n', "", "another C library", "terminal-only"),
+            ('PRETTY_NAME="Void Linux"\nID=void\n', "2.41", "Debian, Ubuntu, Fedora, openSUSE and Arch", "Linux-x86_64.tar.gz"),
+            ('PRETTY_NAME="Fedora Linux 43 (Silverblue)"\nID=fedora\n', "2.41", "image-based", "Linux-x86_64.tar.gz"),
+        ):
+            with self.subTest(os_release=os_release.splitlines()[0]):
+                result, calls, _ = self.repository_installer(os_release, "--dry-run", glibc=glibc,
+                                                             ostree="Silverblue" in os_release)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(why, result.stdout)
+                self.assertIn("won't update through your package manager", result.stdout)
+                self.assertIn(archive, result.stdout)
+                self.assertNotIn("pkgs.plenty.is", result.stdout)
+                self.assertEqual(calls, [])
+
+    def test_installer_refuses_a_repository_key_with_another_fingerprint(self):
+        served = self.work / "served"
+        served.mkdir()
+        gnupg = self.work / "gnupg"
+        gnupg.mkdir(mode=0o700)
+        made = run("gpg", "--homedir", str(gnupg), "--batch", "--passphrase", "", "--quick-gen-key",
+                   "Someone else <else@example.invalid>", "ed25519", "sign", "never")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        exported = subprocess.run(["gpg", "--homedir", str(gnupg), "--export"], capture_output=True, check=True)
+        (served / "plenty.gpg").write_bytes(exported.stdout)
+        result, calls, _ = self.repository_installer(self.DEBIAN, served=served)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't the one Chat with Work Desktop expects", result.stderr)
+        self.assertIn("Nothing was trusted or installed", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_installer_trusts_the_pinned_key_then_installs_and_replaces_an_earlier_file_install(self):
+        home = self.work / "home"
+        old = home / ".local/bin"
+        old.mkdir(parents=True)
+        for name in ("cww", "cww-app"):
+            executable(old / name, "#!/bin/sh\n")
+        (old / "browser-engine").mkdir()
+        (old / "browser-engine/current.json").write_text("{}")
+        executable(old / "someone-elses-tool", "#!/bin/sh\n")
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{old}/cww-app" %u\n')
+        result, calls, _ = self.repository_installer(self.DEBIAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Added https://pkgs.plenty.is, its signing key checked (B0B9...25E8)", result.stdout)
+        self.assertIn("sudo may ask for your password", result.stdout)
+        self.assertIn("sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y chatwithwork-desktop", calls)
+        self.assertTrue(any(c.endswith("/etc/apt/keyrings/plenty.gpg") for c in calls), calls)
+        self.assertTrue(any(c.endswith("/etc/apt/sources.list.d/plenty.sources") for c in calls), calls)
+        self.assertIn("cww daemon install", calls)
+        for name in ("cww", "cww-app", "browser-engine"):
+            self.assertFalse((old / name).exists(), name)
+        self.assertTrue((old / "someone-elses-tool").exists())
+        self.assertFalse((applications / "cww-app.desktop").exists())
+
+    def earlier_file_install(self):
+        home = self.work / "home"
+        old = home / ".local/bin"
+        old.mkdir(parents=True)
+        executable(old / "cww", "#!/bin/sh\n")
+        return home, old
+
+    def test_installer_finds_the_earlier_copy_in_a_folder_the_launcher_had_to_quote(self):
+        home = self.work / "home"
+        old = home / "bin%tools$x"
+        old.mkdir(parents=True)
+        executable(old / "cww", "#!/bin/sh\n")
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        quoted = str(old).replace("%", "%%").replace("$", "\\\\$")
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{quoted}/cww"\n')
+        result, _, _ = self.repository_installer(self.DEBIAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((old / "cww").exists())
+        self.assertFalse((applications / "cww-app.desktop").exists())
+
+    def test_installer_keeps_the_earlier_copy_while_the_agent_does_not_start_from_the_package(self):
+        home, old = self.earlier_file_install()
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{old}/cww"\n')
+        result, calls, _ = self.repository_installer(self.DEBIAN, daemon_exit=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cww daemon install", calls)
+        self.assertIn("stays until then", result.stdout)
+        self.assertTrue((old / "cww").exists())
+        self.assertTrue((applications / "cww-app.desktop").exists())
+
+    def test_installer_removes_no_cww_its_launcher_does_not_name(self):
+        home, old = self.earlier_file_install()
+        result, _, _ = self.repository_installer(self.DEBIAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((old / "cww").exists())
+        self.assertIn(f'rm "{old}/cww"', result.stdout)
+
+    def test_installer_installing_another_app_leaves_chat_with_works_copy_alone(self):
+        home, old = self.earlier_file_install()
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{old}/cww"\n')
+        result, calls, _ = self.repository_installer(self.DEBIAN, extra_env={"CWW_PACKAGE": "zapfast"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y zapfast", calls)
+        self.assertTrue((old / "cww").exists())
+
+    def test_installer_leaves_an_aur_install_with_the_aur(self):
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n',
+                                                     pacman='[ "$1 $2" = "-Qq chatwithwork-desktop-bin" ] && exit 0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("installed from the AUR (chatwithwork-desktop-bin)", result.stdout)
+        self.assertIn("Nothing changed", result.stdout)
+        self.assertFalse(any(c.startswith("sudo") for c in calls), calls)
+
+    def test_installer_keeps_a_plenty_section_that_requires_signatures_however_it_is_spaced(self):
+        def conf(root):
+            (root / "etc").mkdir(parents=True, exist_ok=True)
+            (root / "etc/pacman.conf").write_text("[options]\n\n[plenty]\nSigLevel =\tRequired\nServer = https://pkgs.plenty.is/arch/$arch\n")
+        served = self.work / "served-arch"
+        served.mkdir(exist_ok=True)
+        shutil.copy(ROOT / "packaging/testdata/plenty.gpg", served / "plenty.asc")
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n', before=conf,
+                                                     served=served)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("append to", result.stdout)
+
+    def test_installer_refuses_a_plenty_section_that_does_not_require_signatures(self):
+        def conf(root):
+            (root / "etc").mkdir(parents=True, exist_ok=True)
+            (root / "etc/pacman.conf").write_text("[options]\n\n[plenty]\nSigLevel = Never\nServer = https://pkgs.plenty.is/arch/$arch\n")
+        served = self.work / "served-arch"
+        served.mkdir(exist_ok=True)
+        # The pinned key, under the name the pacman repository serves it.
+        shutil.copy(ROOT / "packaging/testdata/plenty.gpg", served / "plenty.asc")
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n', before=conf,
+                                                     served=served)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("doesn't require signatures", result.stderr)
+        self.assertFalse(any("-S" in c.split() or "-Syu" in c.split() for c in calls), calls)
+
+    def test_installer_tells_the_aurs_source_build_from_plentys_package_by_its_url(self):
+        arch = 'PRETTY_NAME="Arch Linux"\nID=arch\n'
+        for url, from_aur in (("https://github.com/crmne/chatwithwork-desktop", True),
+                              ("https://chatwithwork.com", False)):
+            with self.subTest(url=url):
+                pacman = f'[ "$1 $2" = "-Qi chatwithwork-desktop" ] && {{ echo "Name            : chatwithwork-desktop"; echo "URL             : {url}"; exit 0; }}'
+                result, calls, _ = self.repository_installer(arch, "--dry-run", pacman=pacman)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if from_aur:
+                    self.assertIn("installed from the AUR (chatwithwork-desktop)", result.stdout)
+                else:
+                    self.assertIn("with pacman", result.stdout)
+                    self.assertIn("--needed --noconfirm chatwithwork-desktop", result.stdout)
 
 if __name__ == "__main__":
     unittest.main()

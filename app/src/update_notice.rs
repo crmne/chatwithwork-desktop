@@ -10,8 +10,10 @@
 //! it's dismissed. fastframe-update finds the package manager, the package
 //! and its command (`Updater::managed_update`); this file words them, and
 //! knows what only Chat with Work Desktop's releases are: the `.deb`, the
-//! release's own `.rpm` and the Flatpak come as files, with no repository
-//! to upgrade from.
+//! release's own `.rpm` and the Flatpak bundle come as files, with no
+//! repository to upgrade from, unless Plenty's package repository at
+//! pkgs.plenty.is is added (the one-line installer adds it), and then the
+//! package manager upgrades them from there.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -25,6 +27,13 @@ const DOWNLOADS: &str = "https://github.com/crmne/chatwithwork-desktop/releases/
 
 /// The README's one-line installer, for a copy it put there.
 pub const INSTALLER: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.sh | sh";
+
+/// Plenty's package repository, which every repository file this checks
+/// names.
+const PKGS_HOST: &str = "pkgs.plenty.is";
+
+/// The Flatpak's app ID (native-packages.yaml).
+const FLATPAK_ID: &str = "com.chatwithwork.desktop";
 
 /// What the notice says for this copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,7 +68,11 @@ pub enum Installed {
     /// A package manager with a repository: pacman and the AUR,
     /// openSUSE's Build Service, Homebrew, Nix, Snap, cargo.
     Managed(Managed),
-    /// The release's `.deb`: there's no APT repository to upgrade from.
+    /// From Plenty's package repository at pkgs.plenty.is (apt, dnf,
+    /// zypper, pacman or Flatpak's `plenty` remote): the package manager
+    /// upgrades it with the rest of the system.
+    Repository(Managed),
+    /// The release's `.deb`, with no APT repository to upgrade from.
     Deb,
     /// The release's own `.rpm`, installed from the file.
     Rpm,
@@ -83,6 +96,8 @@ pub trait Probe {
     fn var(&self, name: &str) -> Option<String>;
     /// The trimmed output of `program args`, when it ran and succeeded.
     fn run(&self, program: &str, args: &[&OsStr]) -> Option<String>;
+    /// The start of a small text file, when it can be read.
+    fn read(&self, path: &Path) -> Option<String>;
 }
 
 /// The real computer.
@@ -127,6 +142,158 @@ impl Probe for System {
         let output = output.trim().to_owned();
         (status.success() && !output.is_empty()).then_some(output)
     }
+
+    fn read(&self, path: &Path) -> Option<String> {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(64 * 1024)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    }
+}
+
+/// Whether Plenty's repository is set up for `manager` on this computer:
+/// the file the one-line installer (or the documented steps) writes, naming
+/// pkgs.plenty.is. With it there, the package manager upgrades this copy
+/// from the repository, however it was first installed.
+/// Only an active entry counts: commented lines are skipped, and a section
+/// or stanza switched off (`enabled=0`, `Enabled: no`) names nothing.
+fn plenty_repository(manager: Manager, probe: &dyn Probe) -> bool {
+    let read = |path: &str| probe.read(Path::new(path));
+    let ini = |path: &str, header: &str, url_key: &str, off_key: Option<&str>| {
+        read(path).is_some_and(|text| {
+            ini_section(&text, header).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(key, value)| key == url_key && value.contains(PKGS_HOST))
+                    && !entries.iter().any(|(key, value)| {
+                        Some(key.as_str()) == off_key && switched_off(value, key)
+                    })
+            })
+        })
+    };
+    match manager {
+        Manager::Apt => read("/etc/apt/sources.list.d/plenty.sources").is_some_and(|text| {
+            deb822_stanzas(&text).iter().any(|entries| {
+                entries
+                    .iter()
+                    .any(|(key, value)| key == "uris" && value.contains(PKGS_HOST))
+                    // Binary packages come only from deb entries, not deb-src.
+                    && entries.iter().any(|(key, value)| {
+                        key == "types" && value.split_whitespace().any(|kind| kind == "deb")
+                    })
+                    && !entries
+                        .iter()
+                        .any(|(key, value)| key == "enabled" && switched_off(value, key))
+            })
+        }),
+        Manager::Dnf => ini(
+            "/etc/yum.repos.d/plenty.repo",
+            "[plenty]",
+            "baseurl",
+            Some("enabled"),
+        ),
+        Manager::Zypper => ini(
+            "/etc/zypp/repos.d/plenty.repo",
+            "[plenty]",
+            "baseurl",
+            Some("enabled"),
+        ),
+        Manager::Pacman => ini("/etc/pacman.conf", "[plenty]", "Server", None),
+        // The user installation's remotes (the documented flatpak
+        // remote-add --user). Flatpak hides its own folder from the sandbox
+        // even with the home folder shared, so native-packages.yaml's
+        // finish_args let the app read this one file.
+        Manager::Flatpak => probe.var("HOME").is_some_and(|home| {
+            ini(
+                &format!("{home}/.local/share/flatpak/repo/config"),
+                "[remote \"plenty\"]",
+                "url",
+                Some("xa.disable"),
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `value` switches an entry off: `enabled=0` (dnf, zypper),
+/// `Enabled: no` (apt), `xa.disable=true` (Flatpak).
+fn switched_off(value: &str, key: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    if key == "xa.disable" {
+        matches!(value.as_str(), "true" | "1" | "yes")
+    } else {
+        matches!(value.as_str(), "0" | "no" | "false")
+    }
+}
+
+/// The `key=value` (or pacman's `Key = value`) lines of the INI section
+/// `header`, without comments; None when no active section has it.
+fn ini_section(text: &str, header: &str) -> Option<Vec<(String, String)>> {
+    let mut inside = false;
+    let mut found = false;
+    let mut entries = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            inside = line == header;
+            found |= inside;
+        } else if inside && let Some((key, value)) = line.split_once('=') {
+            entries.push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    found.then_some(entries)
+}
+
+/// The fields of each deb822 stanza (`Key: value`), without comments:
+/// keys in lowercase, since field names ignore case, and a value folded
+/// onto indented lines joined back into one.
+fn deb822_stanzas(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut stanzas: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            stanzas.push(Vec::new());
+        } else if line.starts_with('#') {
+            continue;
+        } else if line.starts_with(char::is_whitespace) {
+            if let Some((_, value)) = stanzas.last_mut().and_then(|stanza| stanza.last_mut()) {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                value.push_str(line.trim());
+            }
+        } else if let Some((key, value)) = line.split_once(':')
+            && let Some(stanza) = stanzas.last_mut()
+        {
+            stanza.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    stanzas
+}
+
+/// The command that upgrades this copy from Plenty's repository:
+/// fastframe-update's where it named one.
+fn repository_command(managed: &Managed) -> Option<String> {
+    let package = "chatwithwork-desktop";
+    let command = match managed.manager {
+        // The bundle's command would reinstall the file; the remote's is
+        // an update.
+        Manager::Flatpak => return Some(format!("flatpak update {FLATPAK_ID}")),
+        _ if managed.command.is_some() => return managed.command.clone(),
+        Manager::Apt => {
+            format!("sudo apt update && sudo apt install --only-upgrade {package}")
+        }
+        Manager::Dnf => format!("sudo dnf upgrade --refresh {package}"),
+        Manager::Zypper => format!("sudo zypper refresh && sudo zypper update {package}"),
+        Manager::Pacman => format!("sudo pacman -Syu {package}"),
+        _ => return None,
+    };
+    Some(command)
 }
 
 /// How the running copy was installed, given why it can't update itself
@@ -173,6 +340,13 @@ pub fn installed(
         }
     }
     match managed {
+        Some(
+            managed @ Managed {
+                manager:
+                    Manager::Apt | Manager::Dnf | Manager::Zypper | Manager::Pacman | Manager::Flatpak,
+                ..
+            },
+        ) if plenty_repository(managed.manager, probe) => Installed::Repository(managed),
         Some(Managed {
             manager: Manager::Apt,
             ..
@@ -275,6 +449,23 @@ pub fn notice_from(
             };
             (how, managed.command.clone(), None)
         }
+        Installed::Repository(managed) => {
+            let how = match managed.manager {
+                Manager::Apt => "Installed from Plenty's package repository. Update it with apt.",
+                Manager::Dnf => "Installed from Plenty's package repository. Update it with dnf.",
+                Manager::Zypper => {
+                    "Installed from Plenty's package repository. Update it with zypper."
+                }
+                Manager::Pacman => {
+                    "Installed from Plenty's package repository. Update it with pacman."
+                }
+                Manager::Flatpak => {
+                    "Installed from Plenty's Flatpak repository. Update it with flatpak."
+                }
+                _ => "Installed from Plenty's package repository. Update it there.",
+            };
+            (how, repository_command(managed), None)
+        }
         Installed::Deb => {
             let name = format!("Chat-with-Work-Desktop-{version}-Linux-{arch}.deb");
             (
@@ -361,7 +552,7 @@ fn shell_path(path: &Path, home: Option<&Path>) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// `CWW_DEMO_INSTALLED` (`aur`, `deb`, `obs`, `rpm`, `homebrew`,
+/// `CWW_DEMO_INSTALLED` (`aur`, `deb`, `repository`, `obs`, `rpm`, `homebrew`,
 /// `nix`, `flatpak`, `appimage`, `installer`, `pkg`) stands in for
 /// detection in --demo builds, for pictures of each notice.
 #[cfg(feature = "demo")]
@@ -375,6 +566,12 @@ fn demo() -> Option<Installed> {
     Some(match std::env::var("CWW_DEMO_INSTALLED").ok()?.as_str() {
         "aur" => managed(Manager::Aur, "yay -Syu chatwithwork-desktop-bin"),
         "deb" => Installed::Deb,
+        "repository" => Installed::Repository(Managed {
+            manager: Manager::Apt,
+            command: Some(
+                "sudo apt update && sudo apt install --only-upgrade chatwithwork-desktop".into(),
+            ),
+        }),
         "obs" => managed(
             Manager::Zypper,
             "sudo zypper refresh && sudo zypper update chatwithwork-desktop",
@@ -401,6 +598,7 @@ mod tests {
     struct Fake {
         vars: HashMap<&'static str, String>,
         vendor: Option<String>,
+        files: HashMap<&'static str, &'static str>,
     }
 
     impl Probe for Fake {
@@ -409,6 +607,11 @@ mod tests {
         }
         fn run(&self, program: &str, _: &[&OsStr]) -> Option<String> {
             (program == "rpm").then(|| self.vendor.clone()).flatten()
+        }
+        fn read(&self, path: &Path) -> Option<String> {
+            self.files
+                .get(path.to_str()?)
+                .map(|text| (*text).to_owned())
         }
     }
 
@@ -664,6 +867,231 @@ mod tests {
         );
     }
 
+    // What the one-line installer writes for each package manager.
+    const SOURCES: &str = "Types: deb\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/plenty.gpg\n";
+    const REPO: &str =
+        "[plenty]\nname=plenty\nbaseurl=https://pkgs.plenty.is/rpm\nenabled=1\nrepo_gpgcheck=1\n";
+    const PACMAN: &str = "[options]\nHoldPkg = pacman glibc\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[plenty]\nSigLevel = Required\nServer = https://pkgs.plenty.is/arch/$arch\n";
+    const REMOTES: &str = "[core]\nrepo_version=1\nmode=bare-user-only\n\n[remote \"plenty\"]\nurl=https://pkgs.plenty.is/flatpak\ngpg-verify=true\n";
+
+    #[test]
+    fn a_copy_from_plentys_repository_is_told_its_package_managers_command() {
+        let apt = Fake {
+            files: HashMap::from([("/etc/apt/sources.list.d/plenty.sources", SOURCES)]),
+            ..Fake::default()
+        };
+        let command = "sudo apt update && sudo apt install --only-upgrade chatwithwork-desktop";
+        let deb = at(
+            Unsupported::SystemPackage(fastframe_update::PackageManager::Apt),
+            managed(Manager::Apt, command),
+            &apt,
+        );
+        assert!(matches!(deb, Installed::Repository(_)));
+        // Field names ignore case, and a value may fold onto the next line.
+        let folded = Fake {
+            files: HashMap::from([(
+                "/etc/apt/sources.list.d/plenty.sources",
+                "types: deb-src\n deb\nuris: https://pkgs.plenty.is/apt\nsuites: stable\ncomponents: main\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(matches!(
+            at(
+                Unsupported::SystemPackage(fastframe_update::PackageManager::Apt),
+                managed(Manager::Apt, command),
+                &folded
+            ),
+            Installed::Repository(_)
+        ));
+        let notice = notice(&deb, "0.12.0", "x86_64", None);
+        assert_eq!(notice.command.as_deref(), Some(command));
+        assert!(notice.how.contains("Plenty's package repository"));
+        assert!(notice.how.contains("apt"));
+        assert!(notice.download.is_none());
+
+        let dnf = Unsupported::SystemPackage(fastframe_update::PackageManager::Dnf);
+        // The release's own .rpm says Plenty too: the repository file tells
+        // them apart.
+        let fedora = Fake {
+            vendor: Some("Plenty".into()),
+            files: HashMap::from([("/etc/yum.repos.d/plenty.repo", REPO)]),
+            ..Fake::default()
+        };
+        let command = "sudo dnf upgrade --refresh chatwithwork-desktop";
+        let rpm = at(dnf.clone(), managed(Manager::Dnf, command), &fedora);
+        let rpm = super::notice(&rpm, "0.12.0", "x86_64", None);
+        assert_eq!(rpm.command.as_deref(), Some(command));
+        assert!(rpm.how.contains("dnf"));
+        assert!(rpm.download.is_none());
+
+        let opensuse = Fake {
+            vendor: Some("Plenty".into()),
+            files: HashMap::from([("/etc/zypp/repos.d/plenty.repo", REPO)]),
+            ..Fake::default()
+        };
+        let command = "sudo zypper refresh && sudo zypper update chatwithwork-desktop";
+        let zypper = at(dnf, managed(Manager::Zypper, command), &opensuse);
+        assert_eq!(
+            super::notice(&zypper, "0.12.0", "x86_64", None).how,
+            "Installed from Plenty's package repository. Update it with zypper."
+        );
+
+        let arch = Fake {
+            files: HashMap::from([("/etc/pacman.conf", PACMAN)]),
+            ..Fake::default()
+        };
+        let pacman = at(
+            PACKAGE,
+            Some(Managed {
+                manager: Manager::Pacman,
+                command: None,
+            }),
+            &arch,
+        );
+        assert_eq!(
+            super::notice(&pacman, "0.12.0", "x86_64", None)
+                .command
+                .as_deref(),
+            Some("sudo pacman -Syu chatwithwork-desktop")
+        );
+    }
+
+    #[test]
+    fn a_flatpak_from_plentys_remote_is_told_flatpak_update() {
+        let mut remote = Fake {
+            files: HashMap::from([("/home/me/.local/share/flatpak/repo/config", REMOTES)]),
+            ..Fake::default()
+        };
+        remote.vars.insert("HOME", "/home/me".into());
+        let flatpak = at(
+            Unsupported::Flatpak,
+            managed(Manager::Flatpak, "flatpak update com.chatwithwork.desktop"),
+            &remote,
+        );
+        assert!(matches!(flatpak, Installed::Repository(_)));
+        let notice = notice(&flatpak, "0.12.0", "x86_64", None);
+        assert_eq!(
+            notice.command.as_deref(),
+            Some("flatpak update com.chatwithwork.desktop")
+        );
+        assert!(notice.download.is_none());
+        assert!(notice.how.contains("Flatpak repository"));
+    }
+
+    #[test]
+    fn a_repository_file_that_names_another_host_or_another_manager_counts_for_nothing() {
+        let elsewhere = Fake {
+            files: HashMap::from([(
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types: deb\nURIs: https://example.com/apt\n",
+            )]),
+            ..Fake::default()
+        };
+        let apt = Unsupported::SystemPackage(fastframe_update::PackageManager::Apt);
+        let command = "sudo apt update && sudo apt install --only-upgrade chatwithwork-desktop";
+        assert_eq!(
+            at(apt.clone(), managed(Manager::Apt, command), &elsewhere),
+            Installed::Deb
+        );
+        // The pacman repository says nothing about a .deb, nor about the AUR.
+        let arch = Fake {
+            files: HashMap::from([("/etc/pacman.conf", PACMAN)]),
+            ..Fake::default()
+        };
+        assert_eq!(
+            at(apt, managed(Manager::Apt, command), &arch),
+            Installed::Deb
+        );
+        assert!(matches!(
+            at(
+                PACKAGE,
+                managed(Manager::Aur, "yay -Syu chatwithwork-desktop-bin"),
+                &arch
+            ),
+            Installed::Managed(_)
+        ));
+        // A source that is switched off or commented out names nothing.
+        for (path, text) in [
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types: deb\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\nEnabled: no\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "# Types: deb\n# URIs: https://pkgs.plenty.is/apt\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types: deb-src\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "types: deb\nuris: https://pkgs.plenty.is/apt\nenabled: No\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types:\n deb\nURIs: https://pkgs.plenty.is/apt\nEnabled:\n no\n",
+            ),
+        ] {
+            let off = Fake {
+                files: HashMap::from([(path, text)]),
+                ..Fake::default()
+            };
+            let apt = Unsupported::SystemPackage(fastframe_update::PackageManager::Apt);
+            assert_eq!(
+                at(apt, managed(Manager::Apt, command), &off),
+                Installed::Deb,
+                "{text}"
+            );
+        }
+        let disabled = Fake {
+            vendor: Some("Plenty".into()),
+            files: HashMap::from([(
+                "/etc/yum.repos.d/plenty.repo",
+                "[plenty]\nbaseurl=https://pkgs.plenty.is/rpm\nenabled=0\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(!matches!(
+            at(
+                Unsupported::SystemPackage(fastframe_update::PackageManager::Dnf),
+                managed(
+                    Manager::Dnf,
+                    "sudo dnf upgrade --refresh chatwithwork-desktop"
+                ),
+                &disabled
+            ),
+            Installed::Repository(_)
+        ));
+        let commented = Fake {
+            files: HashMap::from([(
+                "/etc/pacman.conf",
+                "[options]\n\n#[plenty]\n#Server = https://pkgs.plenty.is/arch/$arch\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(!matches!(
+            at(
+                PACKAGE,
+                Some(Managed {
+                    manager: Manager::Pacman,
+                    command: None,
+                }),
+                &commented
+            ),
+            Installed::Repository(_)
+        ));
+        // A Flatpak bundle with no plenty remote stays a bundle.
+        assert_eq!(
+            at(
+                Unsupported::Flatpak,
+                managed(Manager::Flatpak, "flatpak update com.chatwithwork.desktop"),
+                &Fake::default()
+            ),
+            Installed::FlatpakBundle
+        );
+    }
+
     #[test]
     fn no_sentence_has_an_em_dash() {
         let mut installs = vec![
@@ -687,6 +1115,18 @@ mod tests {
             Manager::Cargo,
         ] {
             installs.push(Installed::Managed(Managed {
+                manager,
+                command: None,
+            }));
+        }
+        for manager in [
+            Manager::Apt,
+            Manager::Dnf,
+            Manager::Zypper,
+            Manager::Pacman,
+            Manager::Flatpak,
+        ] {
+            installs.push(Installed::Repository(Managed {
                 manager,
                 command: None,
             }));

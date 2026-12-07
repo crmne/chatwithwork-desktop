@@ -2,9 +2,14 @@ name: Packaging
 
 # Releases call this after the GitHub release exists: the shared
 # native-packages workflow downloads the complete Linux builds, checks them
-# against checksums.txt, builds .deb and .rpm, attaches them, renders the
-# AUR, Homebrew and WinGet recipes, and publishes the enabled ones. The
-# recipes archive it also attaches is removed again (tidy-release).
+# against checksums.txt, builds .deb, .rpm, the Arch package, the Flatpak
+# and the AppImage, attaches them, renders the AUR, Homebrew and WinGet
+# recipes, publishes the enabled ones, and, while the repository variable
+# PUBLISH_HOSTED is true, publishes the packages to Plenty's signed
+# repositories at pkgs.plenty.is (apt, dnf, pacman and flatpak in
+# native-packages.yaml). The recipes archive it also attaches is removed
+# again (tidy-release). The repository job then installs the release from
+# pkgs.plenty.is with packaging/install.sh in clean containers.
 #
 # Pushes and pull requests that touch packaging build the same packages
 # from this commit instead, and install them in clean containers.
@@ -40,6 +45,17 @@ on:
       HOMEBREW_TAP_GITHUB_TOKEN:
         required: false
       HOMEBREW_TAP_SSH_KEY:
+        required: false
+      # The signed repositories at pkgs.plenty.is: the repositories' OpenPGP
+      # key and the bucket's R2 credentials. Used only for a stable release
+      # while the variable PUBLISH_HOSTED is true.
+      NATIVE_PACKAGES_GPG_KEY:
+        required: false
+      NATIVE_PACKAGES_GPG_PASSPHRASE:
+        required: false
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
         required: false
 
 permissions:
@@ -198,7 +214,9 @@ jobs:
     needs: [inputs, merge-inputs, release-inputs]
     permissions:
       contents: write
-    uses: crmne/native-packages/.github/workflows/package.yml@51500464793687a52be65abb1b4dfc23639e3f48 # v0.12.0
+    # v0.16.1, which publishes the hosted repositories (apt, dnf, pacman and
+    # flatpak in native-packages.yaml) when PUBLISH_HOSTED is true.
+    uses: crmne/native-packages/.github/workflows/package.yml@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
     with:
       targets: linux-amd64,linux-arm64
       version: ${{ inputs.version || needs.inputs.outputs.version }}
@@ -246,8 +264,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        # Rocky and RHEL 10 ship no WebKitGTK 4.1, which the desktop app needs.
-        image: ['ubuntu:24.04', 'debian:13-slim', 'fedora:41', 'fedora:latest']
+        # Rocky and RHEL 10 ship no WebKitGTK 4.1, which the desktop app
+        # needs. openSUSE installs the same .rpm as Fedora. Arch's image is
+        # x86_64 only.
+        image: ['ubuntu:24.04', 'debian:13-slim', 'fedora:41', 'fedora:latest', 'opensuse/tumbleweed', 'opensuse/leap:16.0', 'archlinux:latest']
+        exclude:
+          - os: ubuntu-24.04-arm
+            image: 'archlinux:latest'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -258,3 +281,29 @@ jobs:
         env:
           IMAGE: ${{ matrix.image }}
         run: bash packaging/test-install.sh "$IMAGE" dist/native-packages
+
+  # The release as people install it: packaging/install.sh adds
+  # pkgs.plenty.is, checks its key's fingerprint, and installs the package
+  # the packaging job just published there, in clean containers. Only after
+  # a stable release that published to the repositories.
+  repository:
+    name: Install from pkgs.plenty.is (${{ matrix.os }}, ${{ matrix.image }})
+    needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' && inputs.publish == true && inputs.version != '' && !contains(inputs.version, '-') && vars.PUBLISH_HOSTED == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['ubuntu:24.04', 'debian:13-slim', 'fedora:latest', 'opensuse/tumbleweed', 'archlinux:latest']
+        exclude:
+          - os: ubuntu-24.04-arm
+            image: 'archlinux:latest'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install with the one-line installer
+        env:
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ inputs.version }}
+        run: bash packaging/test-install-repository.sh "$IMAGE" "${VERSION#v}"
