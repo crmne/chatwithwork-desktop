@@ -159,27 +159,109 @@ impl Probe for System {
 /// the file the one-line installer (or the documented steps) writes, naming
 /// pkgs.plenty.is. With it there, the package manager upgrades this copy
 /// from the repository, however it was first installed.
+/// Only an active entry counts: commented lines are skipped, and a section
+/// or stanza switched off (`enabled=0`, `Enabled: no`) names nothing.
 fn plenty_repository(manager: Manager, probe: &dyn Probe) -> bool {
-    let names_plenty = |path: &str, marker: &str| {
-        probe
-            .read(Path::new(path))
-            .is_some_and(|text| text.contains(marker) && text.contains(PKGS_HOST))
+    let read = |path: &str| probe.read(Path::new(path));
+    let ini = |path: &str, header: &str, url_key: &str, off_key: Option<&str>| {
+        read(path).is_some_and(|text| {
+            ini_section(&text, header).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(key, value)| key == url_key && value.contains(PKGS_HOST))
+                    && !entries.iter().any(|(key, value)| {
+                        Some(key.as_str()) == off_key && switched_off(value, key)
+                    })
+            })
+        })
     };
     match manager {
-        Manager::Apt => names_plenty("/etc/apt/sources.list.d/plenty.sources", "URIs:"),
-        Manager::Dnf => names_plenty("/etc/yum.repos.d/plenty.repo", "[plenty]"),
-        Manager::Zypper => names_plenty("/etc/zypp/repos.d/plenty.repo", "[plenty]"),
-        Manager::Pacman => names_plenty("/etc/pacman.conf", "[plenty]"),
+        Manager::Apt => read("/etc/apt/sources.list.d/plenty.sources").is_some_and(|text| {
+            deb822_stanzas(&text).iter().any(|entries| {
+                entries
+                    .iter()
+                    .any(|(key, value)| key == "URIs" && value.contains(PKGS_HOST))
+                    && !entries
+                        .iter()
+                        .any(|(key, value)| key == "Enabled" && switched_off(value, key))
+            })
+        }),
+        Manager::Dnf => ini(
+            "/etc/yum.repos.d/plenty.repo",
+            "[plenty]",
+            "baseurl",
+            Some("enabled"),
+        ),
+        Manager::Zypper => ini(
+            "/etc/zypp/repos.d/plenty.repo",
+            "[plenty]",
+            "baseurl",
+            Some("enabled"),
+        ),
+        Manager::Pacman => ini("/etc/pacman.conf", "[plenty]", "Server", None),
         // The user installation's remotes (the documented flatpak
-        // remote-add --user); the home folder is shared with the sandbox.
+        // remote-add --user). Flatpak hides its own folder from the sandbox
+        // even with the home folder shared, so native-packages.yaml's
+        // finish_args let the app read this one file.
         Manager::Flatpak => probe.var("HOME").is_some_and(|home| {
-            names_plenty(
+            ini(
                 &format!("{home}/.local/share/flatpak/repo/config"),
                 "[remote \"plenty\"]",
+                "url",
+                Some("xa.disable"),
             )
         }),
         _ => false,
     }
+}
+
+/// Whether `value` switches an entry off: `enabled=0` (dnf, zypper),
+/// `Enabled: no` (apt), `xa.disable=true` (Flatpak).
+fn switched_off(value: &str, key: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    if key == "xa.disable" {
+        matches!(value.as_str(), "true" | "1" | "yes")
+    } else {
+        matches!(value.as_str(), "0" | "no" | "false")
+    }
+}
+
+/// The `key=value` (or pacman's `Key = value`) lines of the INI section
+/// `header`, without comments; None when no active section has it.
+fn ini_section(text: &str, header: &str) -> Option<Vec<(String, String)>> {
+    let mut inside = false;
+    let mut found = false;
+    let mut entries = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            inside = line == header;
+            found |= inside;
+        } else if inside && let Some((key, value)) = line.split_once('=') {
+            entries.push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    found.then_some(entries)
+}
+
+/// The fields of each deb822 stanza (`Key: value`), without comments.
+fn deb822_stanzas(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut stanzas = vec![Vec::new()];
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            stanzas.push(Vec::new());
+        } else if line.starts_with('#') {
+            continue;
+        } else if let Some((key, value)) = line.split_once(':')
+            && !line.starts_with(char::is_whitespace)
+            && let Some(stanza) = stanzas.last_mut()
+        {
+            stanza.push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    stanzas
 }
 
 /// The command that upgrades this copy from Plenty's repository:
@@ -899,6 +981,65 @@ mod tests {
                 &arch
             ),
             Installed::Managed(_)
+        ));
+        // A source that is switched off or commented out names nothing.
+        for (path, text) in [
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types: deb\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\nEnabled: no\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "# Types: deb\n# URIs: https://pkgs.plenty.is/apt\n",
+            ),
+        ] {
+            let off = Fake {
+                files: HashMap::from([(path, text)]),
+                ..Fake::default()
+            };
+            let apt = Unsupported::SystemPackage(fastframe_update::PackageManager::Apt);
+            assert_eq!(
+                at(apt, managed(Manager::Apt, command), &off),
+                Installed::Deb,
+                "{text}"
+            );
+        }
+        let disabled = Fake {
+            vendor: Some("Plenty".into()),
+            files: HashMap::from([(
+                "/etc/yum.repos.d/plenty.repo",
+                "[plenty]\nbaseurl=https://pkgs.plenty.is/rpm\nenabled=0\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(!matches!(
+            at(
+                Unsupported::SystemPackage(fastframe_update::PackageManager::Dnf),
+                managed(
+                    Manager::Dnf,
+                    "sudo dnf upgrade --refresh chatwithwork-desktop"
+                ),
+                &disabled
+            ),
+            Installed::Repository(_)
+        ));
+        let commented = Fake {
+            files: HashMap::from([(
+                "/etc/pacman.conf",
+                "[options]\n\n#[plenty]\n#Server = https://pkgs.plenty.is/arch/$arch\n",
+            )]),
+            ..Fake::default()
+        };
+        assert!(!matches!(
+            at(
+                PACKAGE,
+                Some(Managed {
+                    manager: Manager::Pacman,
+                    command: None,
+                }),
+                &commented
+            ),
+            Installed::Repository(_)
         ));
         // A Flatpak bundle with no plenty remote stays a bundle.
         assert_eq!(

@@ -176,6 +176,10 @@ flatpak:
   # The agent reads, and with approval changes, the folders people share,
   # anywhere in their home folder.
   - --filesystem=home
+  # Flatpak hides its own folder even then: read only the user's remotes,
+  # so the update notice knows a copy from the plenty remote, which
+  # flatpak update updates (app/src/update_notice.rs).
+  - --filesystem=~/.local/share/flatpak/repo/config:ro
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
