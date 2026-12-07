@@ -684,7 +684,7 @@ jobs:
           # This run's packages under their names people read, a copy without
           # the version for releases/latest/download/, and the old names.
           mkdir linux
-          find built -type f \( -name '*.AppImage' -o -name '*.AppImage.zsync' -o -name '*.deb' -o -name '*.rpm' -o -name '*.flatpak' \) \
+          find built -type f \( -name '*.AppImage' -o -name '*.AppImage.zsync' -o -name '*.deb' -o -name '*.rpm' -o -name '*.flatpak' -o -name '*.pkg.tar.zst' \) \
             -exec cp -p {} linux/ \;
           ls linux > native-names.txt
           bash packaging/release-names.sh linux "$VERSION" --stable --legacy
@@ -703,7 +703,7 @@ jobs:
             # A run that stopped between uploading checksums.txt and its
             # signature left new lines under the old signature: drop the
             # Linux packages' lines and check that against it.
-            grep -v -E '\.(AppImage|deb|rpm|flatpak|zsync)$' checksums.txt > checksums.base
+            grep -v -E '\.(AppImage|deb|rpm|flatpak|zsync|pkg\.tar\.zst)$' checksums.txt > checksums.base
             mv checksums.base checksums.txt
             bash ../packaging/verify-checksums.sh .
           fi
