@@ -145,6 +145,9 @@ fn upload_filename(name: &str) -> String {
 /// with `sandbox::RESTART_CODE` and its supervisor starts it again.
 static RESTART_FOR_SANDBOX: AtomicBool = AtomicBool::new(false);
 
+/// How often a shared folder whose folder was missing is looked for again.
+const ROOT_RECHECK: Duration = Duration::from_secs(15);
+
 /// A package upgrade can replace the executable while its supervisor remains
 /// alive. Its command broker still parses settings using the old schema.
 const SUPERVISOR_VERSION: &str = "CWW_SUPERVISOR_VERSION";
@@ -681,6 +684,7 @@ async fn run_with_notifications(
     tokio::spawn(Arc::clone(&daemon).tell_of_asks(shutdown.clone()));
     tokio::spawn(Arc::clone(&daemon).apply_unattended_grants(granted, shutdown.clone()));
     tokio::spawn(Arc::clone(&daemon).publish_status(shutdown.clone()));
+    tokio::spawn(Arc::clone(&daemon).open_appeared_roots(shutdown.clone()));
     tokio::spawn(crate::printing::purge_print_files(
         daemon.paths.state_dir.join("printing"),
     ));
@@ -1230,6 +1234,49 @@ impl Daemon {
         }
     }
 
+    /// Exit and let the supervisor start a worker whose sandbox fits,
+    /// unless the daemon is already stopping: a stop asked for before
+    /// this, or while it decides, is never turned into a restart.
+    fn restart_for_sandbox(&self, why: &str) {
+        // Already restarting: asking again changes nothing.
+        if RESTART_FOR_SANDBOX.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.shutdown.is_cancelled() {
+            RESTART_FOR_SANDBOX.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut entry = AuditEntry::event("restarting");
+        entry.detail = Some(why.into());
+        self.audit.append(&entry);
+        self.reader.stop_indexing();
+        self.shutdown.cancel();
+    }
+
+    /// A shared folder whose folder didn't exist yet is opened once it
+    /// does: checked every so often here, and before every file tool call
+    /// (`Reader::open_appeared`). Where this worker's sandbox can't give
+    /// it its rights, a new worker starts. Commands, which start in a
+    /// sandbox of their own, already found it; file tools now do too.
+    async fn open_appeared_roots(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(ROOT_RECHECK) => {}
+                () = self.reader.restart_wanted.notified() => {}
+            }
+            let _reloading = self.reloads.lock().await;
+            let reader = Arc::clone(&self.reader);
+            if tokio::task::spawn_blocking(move || reader.open_appeared())
+                .await
+                .unwrap_or(false)
+            {
+                self.restart_for_sandbox("to reach a shared folder made since it started");
+                return;
+            }
+        }
+    }
+
     async fn reload(&self) -> Result<()> {
         let _reloading = self.reloads.lock().await;
         if self.organization.is_some() {
@@ -1255,13 +1302,7 @@ impl Daemon {
         {
             // The kernel won't let this process read the new folder, or
             // its write rights don't match the folders that allow changes.
-            // Exit and let the supervisor start a worker whose sandbox fits.
-            let mut entry = AuditEntry::event("restarting");
-            entry.detail = Some("to confine the daemon to the new set of folders".into());
-            self.audit.append(&entry);
-            self.reader.stop_indexing();
-            RESTART_FOR_SANDBOX.store(true, Ordering::SeqCst);
-            self.shutdown.cancel();
+            self.restart_for_sandbox("to confine the daemon to the new set of folders");
             return Ok(());
         }
         let reader = Arc::clone(&self.reader);
