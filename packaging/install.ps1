@@ -1,6 +1,7 @@
 # Install Chat with Work Desktop (cww) on Windows from the latest
 # GitHub release, without administrator rights.
 #
+#   irm https://chatwithwork.com/install.ps1 | iex
 #   powershell -ExecutionPolicy Bypass -c "irm https://github.com/crmne/chatwithwork-desktop/releases/latest/download/Chat-with-Work-Desktop-install.ps1 | iex"
 #
 # Downloads the MSI for this machine (x64 or arm64), checks it against the

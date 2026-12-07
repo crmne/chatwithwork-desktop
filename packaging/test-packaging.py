@@ -745,5 +745,128 @@ cp "$TEST_RELEASE/$name" "$output"
         close = wxs.find(".//u:CloseApplication", ns)
         self.assertEqual(close.get("Target"), "cww-app.exe")
 
+    def repository_installer(self, os_release, *args, glibc="2.41", served=None, pacman=""):
+        """Run packaging/install.sh's Linux path with stand-ins for sudo and the package managers."""
+        mocks = self.work / "repo-mocks"
+        calls = self.work / "repo-calls"
+        if calls.exists():
+            calls.unlink()
+        served = served or ROOT / "packaging/testdata"
+        # Every download comes from the folder of served files, by name.
+        executable(mocks / "curl", '''#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in https://*) name=${1##*/};; -o) shift; output=$1;; esac
+  shift
+done
+[ -f "$TEST_SERVED/$name" ] || exit 22
+cp "$TEST_SERVED/$name" "$output"
+''')
+        executable(mocks / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
+        executable(mocks / "id", "#!/bin/sh\necho 1000\n")
+        # sudo records what it would run as root, and runs nothing.
+        for tool in ("sudo", "apt-get", "dnf", "zypper", "rpm"):
+            executable(mocks / tool, f'#!/bin/sh\necho "{tool} $*" >> "$TEST_REPO_CALLS"\n')
+        executable(mocks / "pacman", f'#!/bin/sh\necho "pacman $*" >> "$TEST_REPO_CALLS"\n{pacman}\nexit 1\n')
+        release = self.work / "os-release"
+        release.write_text(os_release)
+        home = self.work / "home"
+        home.mkdir(exist_ok=True)
+        env = dict(self.env, PATH=f"{mocks}:{os.environ['PATH']}", HOME=str(home),
+                   XDG_DATA_HOME=str(home / ".local/share"), XDG_CACHE_HOME=str(self.work / "cache"),
+                   CWW_OS_RELEASE=str(release), CWW_GLIBC=glibc, TEST_SERVED=str(served),
+                   TEST_REPO_CALLS=str(calls))
+        for name in ("CWW_VERSION", "CWW_DOWNLOAD_BASE", "CWW_INSTALL_DIR", "CWW_PKGS_URL", "CWW_PACKAGE"):
+            env.pop(name, None)
+        result = run("sh", str(ROOT / "packaging/install.sh"), *args, env=env)
+        return result, calls.read_text().splitlines() if calls.exists() else [], home
+
+    DEBIAN = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\n'
+
+    def test_installer_adds_the_repository_on_each_covered_distribution(self):
+        for os_release, manager, line in (
+            (self.DEBIAN, "apt", "/etc/apt/sources.list.d/plenty.sources"),
+            ('PRETTY_NAME="Ubuntu 24.04 LTS"\nID=ubuntu\nID_LIKE=debian\n', "apt", "URIs: https://pkgs.plenty.is/apt"),
+            ('PRETTY_NAME="Fedora Linux 43"\nID=fedora\n', "dnf", "/etc/yum.repos.d/plenty.repo"),
+            ('PRETTY_NAME="openSUSE Tumbleweed"\nID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', "zypper", "addrepo"),
+            ('PRETTY_NAME="Arch Linux"\nID=arch\n', "pacman", "pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8"),
+            ('PRETTY_NAME="EndeavourOS"\nID=endeavouros\nID_LIKE=arch\n', "pacman", "https://pkgs.plenty.is/arch/plenty.asc"),
+        ):
+            with self.subTest(manager=manager, os_release=os_release.splitlines()[0]):
+                result, calls, _ = self.repository_installer(os_release, "--dry-run")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"with {manager}", result.stdout)
+                self.assertIn(line, result.stdout)
+                self.assertIn("check that the key's fingerprint is B0B95BF2B3E883399AD408210F7B5D50F63E25E8", result.stdout)
+                self.assertIn("chatwithwork-desktop", result.stdout)
+                self.assertIn("/usr/bin/cww daemon install", result.stdout)
+                self.assertIn("Dry run: nothing changed.", result.stdout)
+                # Only pacman's own questions about what's installed run.
+                self.assertFalse([c for c in calls if not c.startswith("pacman -Q")], calls)
+
+    def test_installer_falls_back_to_the_archive_where_the_repository_does_not_reach(self):
+        for os_release, glibc, why, archive in (
+            ('PRETTY_NAME="Rocky Linux 10"\nID=rocky\nID_LIKE="rhel centos fedora"\n', "2.39",
+             "Red Hat Enterprise Linux", "Linux-x86_64.tar.gz"),
+            ('PRETTY_NAME="Debian GNU/Linux 12"\nID=debian\n', "2.36", "needs glibc 2.39", "terminal-only"),
+            ('PRETTY_NAME="Alpine Linux"\nID=alpine\n', "", "another C library", "terminal-only"),
+            ('PRETTY_NAME="Void Linux"\nID=void\n', "2.41", "Debian, Ubuntu, Fedora, openSUSE and Arch", "Linux-x86_64.tar.gz"),
+        ):
+            with self.subTest(os_release=os_release.splitlines()[0]):
+                result, calls, _ = self.repository_installer(os_release, "--dry-run", glibc=glibc)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(why, result.stdout)
+                self.assertIn("won't update through your package manager", result.stdout)
+                self.assertIn(archive, result.stdout)
+                self.assertNotIn("pkgs.plenty.is", result.stdout)
+                self.assertEqual(calls, [])
+
+    def test_installer_refuses_a_repository_key_with_another_fingerprint(self):
+        served = self.work / "served"
+        served.mkdir()
+        gnupg = self.work / "gnupg"
+        gnupg.mkdir(mode=0o700)
+        made = run("gpg", "--homedir", str(gnupg), "--batch", "--passphrase", "", "--quick-gen-key",
+                   "Someone else <else@example.invalid>", "ed25519", "sign", "never")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        exported = subprocess.run(["gpg", "--homedir", str(gnupg), "--export"], capture_output=True, check=True)
+        (served / "plenty.gpg").write_bytes(exported.stdout)
+        result, calls, _ = self.repository_installer(self.DEBIAN, served=served)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("isn't the one Chat with Work Desktop expects", result.stderr)
+        self.assertIn("Nothing was trusted or installed", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_installer_trusts_the_pinned_key_then_installs_and_replaces_an_earlier_file_install(self):
+        home = self.work / "home"
+        old = home / ".local/bin"
+        old.mkdir(parents=True)
+        for name in ("cww", "cww-app"):
+            executable(old / name, "#!/bin/sh\n")
+        (old / "browser-engine").mkdir()
+        (old / "browser-engine/current.json").write_text("{}")
+        executable(old / "someone-elses-tool", "#!/bin/sh\n")
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{old}/cww-app" %u\n')
+        result, calls, _ = self.repository_installer(self.DEBIAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Added https://pkgs.plenty.is, its signing key checked (B0B9...25E8)", result.stdout)
+        self.assertIn("sudo may ask for your password", result.stdout)
+        self.assertIn("sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y chatwithwork-desktop", calls)
+        self.assertTrue(any(c.endswith("/etc/apt/keyrings/plenty.gpg") for c in calls), calls)
+        self.assertTrue(any(c.endswith("/etc/apt/sources.list.d/plenty.sources") for c in calls), calls)
+        for name in ("cww", "cww-app", "browser-engine"):
+            self.assertFalse((old / name).exists(), name)
+        self.assertTrue((old / "someone-elses-tool").exists())
+        self.assertFalse((applications / "cww-app.desktop").exists())
+
+    def test_installer_leaves_an_aur_install_with_the_aur(self):
+        result, calls, _ = self.repository_installer('PRETTY_NAME="Arch Linux"\nID=arch\n',
+                                                     pacman='[ "$1 $2" = "-Qq chatwithwork-desktop-bin" ] && exit 0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("installed from the AUR (chatwithwork-desktop-bin)", result.stdout)
+        self.assertIn("Nothing changed", result.stdout)
+        self.assertFalse(any(c.startswith("sudo") for c in calls), calls)
+
 if __name__ == "__main__":
     unittest.main()
