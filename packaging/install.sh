@@ -724,6 +724,11 @@ install_brew() {
   if brew list --cask chat-with-work >/dev/null 2>&1; then
     quiet brew upgrade --cask chat-with-work
   else
+    # Homebrew 5 loads formulae only from taps you trust; the cask needs
+    # the cww formula from the same tap. Naming the cask trusts it.
+    if brew commands 2>/dev/null | grep -qx trust; then
+      quiet brew trust --formula crmne/tap/cww
+    fi
     quiet brew install --cask "$CASK"
   fi
   CWW="$(brew --prefix)/bin/cww"
