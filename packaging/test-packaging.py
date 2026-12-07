@@ -867,6 +867,20 @@ cp "$TEST_SERVED/$name" "$output"
         executable(old / "cww", "#!/bin/sh\n")
         return home, old
 
+    def test_installer_finds_the_earlier_copy_in_a_folder_the_launcher_had_to_quote(self):
+        home = self.work / "home"
+        old = home / "bin%tools$x"
+        old.mkdir(parents=True)
+        executable(old / "cww", "#!/bin/sh\n")
+        applications = home / ".local/share/applications"
+        applications.mkdir(parents=True)
+        quoted = str(old).replace("%", "%%").replace("$", "\\\\$")
+        (applications / "cww-app.desktop").write_text(f'[Desktop Entry]\nExec="{quoted}/cww"\n')
+        result, _, _ = self.repository_installer(self.DEBIAN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((old / "cww").exists())
+        self.assertFalse((applications / "cww-app.desktop").exists())
+
     def test_installer_keeps_the_earlier_copy_while_the_agent_does_not_start_from_the_package(self):
         home, old = self.earlier_file_install()
         applications = home / ".local/share/applications"

@@ -181,6 +181,10 @@ fn plenty_repository(manager: Manager, probe: &dyn Probe) -> bool {
                 entries
                     .iter()
                     .any(|(key, value)| key == "URIs" && value.contains(PKGS_HOST))
+                    // Binary packages come only from deb entries, not deb-src.
+                    && entries.iter().any(|(key, value)| {
+                        key == "Types" && value.split_whitespace().any(|kind| kind == "deb")
+                    })
                     && !entries
                         .iter()
                         .any(|(key, value)| key == "Enabled" && switched_off(value, key))
@@ -991,6 +995,10 @@ mod tests {
             (
                 "/etc/apt/sources.list.d/plenty.sources",
                 "# Types: deb\n# URIs: https://pkgs.plenty.is/apt\n",
+            ),
+            (
+                "/etc/apt/sources.list.d/plenty.sources",
+                "Types: deb-src\nURIs: https://pkgs.plenty.is/apt\nSuites: stable\nComponents: main\n",
             ),
         ] {
             let off = Fake {

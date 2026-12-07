@@ -386,7 +386,7 @@ replace_file_install() {
   entry="$data/applications/cww-app.desktop"
   old=""
   if [ -f "$entry" ]; then
-    old=$(sed -n -e 's/^Exec="\(.*\)\/cww-app" %u$/\1/p' -e 's/^Exec="\(.*\)\/cww"$/\1/p' "$entry" | head -n 1)
+    old=$(sed -n -e 's/^Exec="\(.*\)\/cww-app" %u$/\1/p' -e 's/^Exec="\(.*\)\/cww"$/\1/p' "$entry" | head -n 1 | exec_path)
   fi
   case "$old" in /usr/* | /opt/*) old="" ;; esac
   if [ -z "$old" ]; then
@@ -491,6 +491,22 @@ desktop_entry() {
     }
     { print }
   ' "$1"
+}
+
+# exec_path undoes desktop_entry's quoting of a path, without evaluating it.
+exec_path() {
+  awk '{
+    out = ""
+    i = 1
+    while (i <= length($0)) {
+      c = substr($0, i, 1)
+      if (substr($0, i, 2) == "%%") { out = out "%"; i += 2 }
+      else if (substr($0, i, 4) == "\\\\\\\\") { out = out "\\"; i += 4 }
+      else if (substr($0, i, 2) == "\\\\" && index("\"`$", substr($0, i + 2, 1)) > 0) { out = out substr($0, i + 2, 1); i += 3 }
+      else { out = out c; i++ }
+    }
+    print out
+  }'
 }
 
 # install_engine puts a release's browser engine beside the commands:

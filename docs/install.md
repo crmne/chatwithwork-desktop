@@ -97,7 +97,9 @@ curl -fsSLO https://pkgs.plenty.is/rpm/plenty.asc
 gpg --show-keys plenty.asc
 sudo rpm --import plenty.asc
 sudo zypper addrepo --refresh --gpgcheck-allow-unsigned-package https://pkgs.plenty.is/rpm plenty
-sudo zypper install chatwithwork-desktop
+# --allow-vendor-change moves a copy from openSUSE's Build Service to this
+# repository; add --force if that copy is already this version.
+sudo zypper install --allow-vendor-change --from plenty chatwithwork-desktop
 
 # Arch
 curl -fsSLO https://pkgs.plenty.is/arch/plenty.asc
