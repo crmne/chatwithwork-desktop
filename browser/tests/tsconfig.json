@@ -6,5 +6,5 @@
     "outDir": "../build-tests",
     "noEmit": false
   },
-  "include": ["./*.test.ts", "../src/sites.ts", "../src/classify.ts", "../src/snapshot.ts", "../src/accept.ts", "../src/upload-marks.ts", "../src/tab-load.ts", "../src/direct/dpop.ts", "../src/direct/cable.ts", "../src/direct/client.ts", "../src/direct/settings.ts", "../src/direct/limits.ts", "../src/direct/tools.ts", "../src/direct/mcp.ts", "../src/direct/audit.ts", "../src/direct/definitions.ts", "../src/direct/files.ts"]
+  "include": ["./*.test.ts", "../src/sites.ts", "../src/classify.ts", "../src/snapshot.ts", "../src/accept.ts", "../src/upload-marks.ts", "../src/tab-load.ts", "../src/direct/dpop.ts", "../src/direct/cable.ts", "../src/direct/client.ts", "../src/direct/settings.ts", "../src/direct/limits.ts", "../src/direct/tools.ts", "../src/direct/mcp.ts", "../src/direct/audit.ts", "../src/direct/definitions.ts", "../src/direct/files.ts", "../src/direct/build-info.ts", "../src/direct/connection.ts", "../src/direct/keystore.ts"]
 }

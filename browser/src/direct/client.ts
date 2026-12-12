@@ -102,14 +102,17 @@ export class ServerClient {
   }
 }
 
-// The browser's own name, for the device's name in Settings: "Chrome on
-// this computer", or "Browser on this computer" when it doesn't say.
-export function browserName(brands: readonly { brand: string }[] | undefined): string {
+// The device's name in Settings: the browser and the system it runs on,
+// "Chrome on Linux", so two of a person's browsers tell apart (Settings has
+// no way to rename a computer). "Browser" or "this computer" where the
+// browser doesn't say.
+export function browserName(brands: readonly { brand: string }[] | undefined, platform?: string): string {
   const names: Record<string, string> = {
     "Google Chrome": "Chrome", "Microsoft Edge": "Edge", Brave: "Brave", Opera: "Opera", Vivaldi: "Vivaldi", Chromium: "Chromium",
   };
+  const systems: Record<string, string> = { Linux: "Linux", macOS: "macOS", Windows: "Windows", "Chrome OS": "ChromeOS", ChromeOS: "ChromeOS" };
   const known = (brands ?? []).map((entry) => names[entry.brand]).filter(Boolean);
   // Chromium is in every Chromium-family browser's list: a brand of its own wins.
   const name = known.find((entry) => entry !== "Chromium") ?? known[0] ?? "Browser";
-  return `${name} on this computer`;
+  return `${name} on ${systems[platform ?? ""] ?? "this computer"}`;
 }

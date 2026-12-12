@@ -11,7 +11,9 @@ import { forgetKey, newKey, storedKey } from "./keystore.js";
 import { handle } from "./mcp.js";
 import type { Environment } from "./tools.js";
 
-export const DEFAULT_SERVER = "https://chatwithwork.com";
+import { DEFAULT_SERVER, HOSTED_ALLOWED, HOSTED_HOSTS } from "./build-info.js";
+
+export { DEFAULT_SERVER };
 const ACCOUNT_KEY = "directAccount";
 const SERVER_KEY = "directServer";
 const PAIRING_KEY = "directPairing";
@@ -58,7 +60,7 @@ export async function serverAddress(): Promise<{ server: string; locked: boolean
     // No managed storage in this browser.
   }
   const stored = (await chrome.storage.local.get(SERVER_KEY))[SERVER_KEY];
-  return { server: typeof stored === "string" && validServer(stored) ? validServer(stored)! : DEFAULT_SERVER, locked: false };
+  return { server: typeof stored === "string" && validServer(stored) ? validServer(stored)! : validServer(DEFAULT_SERVER) ?? "http://localhost:3000", locked: false };
 }
 
 // An https origin, or http for localhost while developing; null otherwise.
@@ -67,6 +69,8 @@ export function validServer(text: string): string | null {
     const url = new URL(text.trim());
     const local = url.hostname === "localhost" || url.hostname.endsWith(".localhost") || url.hostname === "127.0.0.1";
     if (url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) return null;
+    // A development or test build never talks to the hosted service (build-info.ts).
+    if (!HOSTED_ALLOWED && HOSTED_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) return null;
     if (url.protocol === "https:" || (url.protocol === "http:" && local)) return url.origin;
     return null;
   } catch {
@@ -134,8 +138,8 @@ export class DirectConnection {
     const { server } = await serverAddress();
     try {
       const key = await newKey();
-      const brands = (navigator as Navigator & { userAgentData?: { brands: { brand: string }[] } }).userAgentData?.brands;
-      const pairing: Pairing = await new ServerClient(server, key).startPairing(browserName(brands), this.version);
+      const agent = (navigator as Navigator & { userAgentData?: { brands: { brand: string }[]; platform?: string } }).userAgentData;
+      const pairing: Pairing = await new ServerClient(server, key).startPairing(browserName(agent?.brands, agent?.platform), this.version);
       const stored: StoredPairing = {
         server, device_code: pairing.device_code, user_code: pairing.user_code, url: pairing.verification_uri_complete,
         interval: Math.max(5, pairing.interval || 5), expires_at: Date.now() + pairing.expires_in * 1000,

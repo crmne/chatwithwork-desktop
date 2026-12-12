@@ -8,7 +8,7 @@ import { chromium, expect, test, type BrowserContext, type Page } from "@playwri
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXTENSION_ID, extensionDir, inWorker, serve } from "./harness.js";
+import { EXTENSION_ID, extensionDir, inWorker, NO_HOSTED_SERVICE, serve } from "./harness.js";
 import { FakeServer } from "./fake-server.js";
 
 let home: string;
@@ -31,7 +31,7 @@ test.beforeEach(async () => {
   context = await chromium.launchPersistentContext(join(home, "profile"), {
     channel: "chromium",
     headless: process.env.HEADED !== "1",
-    args: [`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+    args: [NO_HOSTED_SERVICE, `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
   });
 });
 
@@ -64,12 +64,22 @@ async function signIn(): Promise<Page> {
   await popup.locator("#sign-in").focus();
   await popup.waitForTimeout(1_500);
   await expect(popup.locator("#server")).toHaveValue(server.origin);
+  // Fail closed: this build refuses the hosted service, and signs in only to the stand-in.
+  await popup.locator("#server").fill("https://chatwithwork.com");
+  await popup.locator("#server-save").click();
+  await expect(popup.locator("#account-problem")).toContainText("Use an https:// address");
+  await popup.locator("#server").fill(server.origin);
+  await popup.locator("#server-save").click();
+  await popup.waitForTimeout(1_500);
+  const chosen = await inWorker(context, async () => (await chrome.storage.local.get("directServer")).directServer);
+  expect(chosen).toBe(server.origin);
+  expect(new URL(String(chosen)).hostname).not.toMatch(/(^|\.)chatwithwork\.com$/);
   await popup.locator("#sign-in").click();
   await expect.poll(async () => `${await popup.locator("#user-code").textContent()} ${await popup.locator("#account-problem").textContent()} ${server.log.join(",")}`, { timeout: 15_000 }).toMatch(/^BCDF-GHJK/);
   // The approval page opened in a tab of its own.
   await expect.poll(() => server.approvalPageSeen).toBe(true);
   expect(server.pairing).toMatchObject({ platform: "browser", scope: "desktop:serve", client_version: "0.2.0" });
-  expect(server.pairing!.name).toMatch(/ on this computer$/);
+  expect(server.pairing!.name).toMatch(/^Chromium on (Linux|macOS|Windows)$/);
   server.approved = true;
   await expect.poll(() => server.subscribed, { timeout: 20_000 }).toBe(true);
   await expect(popup.locator("#organization")).toContainText("Connected to Plenty");

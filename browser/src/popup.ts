@@ -104,7 +104,7 @@ function renderDirect(state: PopupState): void {
   $("signed-in").hidden = !signedIn;
   $("user-code").textContent = direct.userCode ?? "";
   $("organization").textContent = direct.organization ? `Connected to ${direct.organization} on ${new URL(direct.server).host}` : new URL(direct.server).host;
-  $("account-problem").textContent = state.problem ?? direct.message ?? "";
+  $("account-problem").textContent = problem ?? direct.message ?? "";
   const server = $("server") as HTMLInputElement;
   if (document.activeElement !== server) server.value = direct.server;
   server.disabled = direct.serverLocked;
@@ -196,8 +196,13 @@ async function change(next: Partial<Settings>): Promise<void> {
   render((await chrome.runtime.sendMessage({ type: "settings", settings: { ...current.settings, ...next } })) as PopupState);
 }
 
+// What the last thing pressed couldn't do, until something else is pressed.
+let problem: string | null = null;
+
 async function ask(type: string, extra: Record<string, unknown> = {}): Promise<void> {
-  render((await chrome.runtime.sendMessage({ type, ...extra })) as PopupState);
+  const state = (await chrome.runtime.sendMessage({ type, ...extra })) as PopupState;
+  if (type !== "state") problem = state.problem ?? null;
+  render(state);
 }
 
 $("sign-in").addEventListener("click", () => void ask("sign_in"));

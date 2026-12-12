@@ -106,10 +106,10 @@ test("the token client signs over the server's nonce, retrying once when asked, 
   assert.equal(proofs[2].nonce, "n2");
 });
 
-test("the device is named for its browser", () => {
-  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Google Chrome" }, { brand: "Not=A?Brand" }]), "Chrome on this computer");
-  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Microsoft Edge" }]), "Edge on this computer");
-  assert.equal(browserName([{ brand: "Chromium" }]), "Chromium on this computer");
+test("the device is named for its browser and system, so two tell apart", () => {
+  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Google Chrome" }, { brand: "Not=A?Brand" }], "Linux"), "Chrome on Linux");
+  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Microsoft Edge" }], "Windows"), "Edge on Windows");
+  assert.equal(browserName([{ brand: "Chromium" }], "macOS"), "Chromium on macOS");
   assert.equal(browserName(undefined), "Browser on this computer");
 });
 
@@ -307,4 +307,17 @@ test("a download goes into the chat's files under its grant, with its SHA-256, f
   elsewhere.env.files = chatFiles(device);
   await assert.rejects(callTool("browser_download", { url: "https://evil.example/a.pdf", name: "x.pdf", dry_run: true }, person, elsewhere.env),
     (e: unknown) => e instanceof ToolError && e.code === "site_not_allowed");
+});
+
+import { DEFAULT_SERVER, HOSTED_ALLOWED } from "../src/direct/build-info.js";
+import { validServer } from "../src/direct/connection.js";
+
+test("a development or test build never defaults to, or accepts, the hosted service", () => {
+  assert.equal(HOSTED_ALLOWED, false);
+  assert.equal(new URL(DEFAULT_SERVER).hostname, "localhost");
+  for (const hosted of ["https://chatwithwork.com", "https://staging.chatwithwork.com", "https://www.chatwithwork.com"]) {
+    assert.equal(validServer(hosted), null, hosted);
+  }
+  assert.equal(validServer("https://chatwithwork.example.com"), "https://chatwithwork.example.com");
+  assert.equal(validServer("http://localhost:3000"), "http://localhost:3000");
 });
