@@ -9,9 +9,15 @@ import { cancelEngine, engineEvents, engineMethods } from "./engine.js";
 import { halt } from "./cdp.js";
 import { browserStopped, ToolError } from "./errors.js";
 import { groupTabs } from "./group.js";
-import { fileAccess, uploadMethods } from "./uploads.js";
+import { directUploadMethods, fileAccess, uploadMethods } from "./uploads.js";
 import { positionalMethods } from "./positional.js";
 import { cancelScript, scriptEvents, scriptMethods } from "./script.js";
+import { DirectConnection } from "./direct/connection.js";
+import { Limiter, limitsFrom } from "./direct/limits.js";
+import { DEFAULTS, loadSettings, normalize, saveSettings, type Settings } from "./direct/settings.js";
+import { recent } from "./direct/audit.js";
+import { chatFiles } from "./direct/files.js";
+import type { Environment } from "./direct/tools.js";
 
 export const HOST = "com.chatwithwork.desktop";
 const RECONNECT_ALARM = "reconnect";
@@ -34,6 +40,49 @@ const state = {
 
 let port: chrome.runtime.Port | null = null;
 let connectionGeneration = 0;
+// Whether the native host answered on the current port: Chat with Work
+// Desktop is installed. A port that closes before it answers means there's
+// no Desktop, and the extension connects on its own (direct/), if the person
+// signed in there. One browser is never two devices: while Desktop answers,
+// the direct connection stays closed.
+let nativeAnswered = false;
+let mode: "desktop" | "direct" | "unknown" = "unknown";
+
+// What the person chose in the menu for the direct connection.
+let settings: Settings = DEFAULTS;
+const limiter = new Limiter();
+const environment: Environment = {
+  settings: () => settings,
+  stopped: () => state.stopped,
+  limiter,
+  method: (name, params, policy) => runMethod(name, params, policy),
+};
+const direct = new DirectConnection(environment, chrome.runtime.getManifest().version, () => void refreshBadge());
+environment.files = chatFiles(direct);
+
+async function loadDirect(): Promise<void> {
+  settings = await loadSettings();
+  try {
+    limiter.limits = limitsFrom(await chrome.storage.managed.get(null));
+  } catch {
+    // No managed policy in this browser.
+  }
+}
+const directLoaded = loadDirect();
+
+function useDirect(): void {
+  if (mode === "direct") return;
+  mode = "direct";
+  void directLoaded.then(() => direct.start());
+  void refreshBadge();
+}
+
+function useDesktop(): void {
+  if (mode === "desktop") return;
+  mode = "desktop";
+  direct.stop();
+  void refreshBadge();
+}
 
 async function loadStopped(): Promise<void> {
   const stored = await chrome.storage.local.get("stopped");
@@ -53,13 +102,21 @@ async function connect(): Promise<void> {
     next = chrome.runtime.connectNative(HOST);
   } catch (error) {
     state.error = String((error as Error)?.message ?? error);
+    useDirect();
     scheduleReconnect();
     return;
   }
   port = next;
+  nativeAnswered = false;
   state.native = "connected";
   state.error = "";
-  next.onMessage.addListener((message) => void onMessage(message));
+  next.onMessage.addListener((message) => {
+    if (!nativeAnswered) {
+      nativeAnswered = true;
+      useDesktop();
+    }
+    void onMessage(message);
+  });
   next.onDisconnect.addListener(() => {
     state.error = chrome.runtime.lastError?.message ?? "";
     connectionGeneration++;
@@ -67,6 +124,8 @@ async function connect(): Promise<void> {
     port = null;
     state.native = "disconnected";
     state.daemon = "unknown";
+    // The host never answered: there's no Desktop here.
+    if (!nativeAnswered) useDirect();
     void refreshBadge();
     scheduleReconnect();
   });
@@ -148,36 +207,51 @@ async function onMessage(message: any): Promise<void> {
 }
 
 const READS = new Set(["tabs", "read", "screenshot", "look", "wait"]);
+// The direct connection reaches the methods of single actions only: the
+// bundled engine and scripts are Desktop's, and `fetch` (a download's bytes)
+// only through the chat's files (direct/files.ts).
+const DIRECT_METHODS = new Set(["tabs", "read", "look", "scroll", "wait", "hover", "wheel", "open", "back", "close", "select", "click", "type", "click_at", "drag", "press", "fetch", "upload_bytes"]);
+// Methods only the direct connection reaches: an upload of bytes the
+// extension holds, never one the daemon could ask for.
+const directMethods = { ...methods, ...directUploadMethods };
+
+// One of the extension's methods, with the rules in `policy`; throws a
+// ToolError. Stop pressed while it ran: what it found doesn't go out.
+async function runMethod(method: string, params: unknown, policy: Policy, viaDirect = true): Promise<unknown> {
+  await loaded;
+  const stopped = () => state.stopped || policy.stopped || (!viaDirect && state.policy.stopped) || (viaDirect && (mode !== "direct" || !settings.enabled));
+  if (stopped() && method !== "engine_cancel") throw browserStopped();
+  if (viaDirect && !DIRECT_METHODS.has(method)) throw new ToolError("invalid_argument", `unknown method ${method.slice(0, 40)}`);
+  const table: Record<string, typeof methods[string]> = viaDirect ? directMethods : methods;
+  const run = Object.hasOwn(table, method) ? table[method] : undefined;
+  if (!run) throw new ToolError("invalid_argument", `unknown method ${method.slice(0, 40)}`);
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new ToolError("invalid_argument", "params must be an object");
+  }
+  state.busy++;
+  void refreshBadge();
+  try {
+    let result: unknown;
+    try {
+      result = await run(params as Record<string, unknown>, policy);
+    } catch (error) {
+      // A read that another extension's frame broke midway (the browser let
+      // go of the tab as the frame loaded) is read once more: it changes
+      // nothing, and the frame is out of the tab by then.
+      if (!READS.has(method) || !(error instanceof ToolError) || !/another extension's frame|attachment ended|not attached|Cannot find context|context was destroyed/i.test(error.message)) throw error;
+      result = await run(params as Record<string, unknown>, policy);
+    }
+    if (stopped() && method !== "engine_cancel") throw browserStopped();
+    return result;
+  } finally {
+    state.busy--;
+    setTimeout(() => void refreshBadge(), 1500);
+  }
+}
 
 async function answer(method: string, params: unknown): Promise<{ result: unknown } | { error: { code: string; message: string } }> {
-  await loaded;
   try {
-    if ((state.stopped || state.policy.stopped) && method !== "engine_cancel") throw browserStopped();
-    const run = Object.hasOwn(methods, method) ? methods[method] : undefined;
-    if (!run) throw new ToolError("invalid_argument", `unknown method ${method.slice(0, 40)}`);
-    if (!params || typeof params !== "object" || Array.isArray(params)) {
-      throw new ToolError("invalid_argument", "params must be an object");
-    }
-    state.busy++;
-    void refreshBadge();
-    try {
-      let result: unknown;
-      try {
-        result = await run(params as Record<string, unknown>, state.policy);
-      } catch (error) {
-        // A read that another extension's frame broke midway (the browser let
-        // go of the tab as the frame loaded) is read once more: it changes
-        // nothing, and the frame is out of the tab by then.
-        if (!READS.has(method) || !(error instanceof ToolError) || !/another extension's frame|attachment ended|not attached|Cannot find context|context was destroyed/i.test(error.message)) throw error;
-        result = await run(params as Record<string, unknown>, state.policy);
-      }
-      // Stop pressed while the call ran: what it found doesn't go out.
-      if ((state.stopped || state.policy.stopped) && method !== "engine_cancel") throw browserStopped();
-      return { result };
-    } finally {
-      state.busy--;
-      setTimeout(() => void refreshBadge(), 1500);
-    }
+    return { result: await runMethod(method, params, state.policy, false) };
   } catch (error) {
     if (error instanceof ToolError) return { error: { code: error.code, message: error.message } };
     return { error: { code: "internal", message: String((error as Error)?.message ?? error).slice(0, 300) } };
@@ -186,8 +260,8 @@ async function answer(method: string, params: unknown): Promise<{ result: unknow
 
 
 async function refreshBadge(): Promise<void> {
-  const off = state.stopped || state.policy.stopped;
-  const ready = state.native === "connected" && state.daemon === "connected";
+  const off = state.stopped || (mode === "direct" ? !settings.enabled : state.policy.stopped);
+  const ready = mode === "direct" ? direct.snapshot().status === "connected" : state.native === "connected" && state.daemon === "connected";
   let text = "";
   let color = "#71717a";
   let title = "Chat with Work";
@@ -197,7 +271,7 @@ async function refreshBadge(): Promise<void> {
   } else if (!ready) {
     text = "!";
     color = "#d97706";
-    title = "Chat with Work: Chat with Work Desktop isn't connected";
+    title = mode === "direct" ? "Chat with Work: not connected" : "Chat with Work: Chat with Work Desktop isn't connected";
   } else if (state.busy > 0) {
     text = "ON";
     color = "#16a34a";
@@ -210,10 +284,12 @@ async function refreshBadge(): Promise<void> {
 
 async function setStopped(stopped: boolean): Promise<void> {
   state.stopped = stopped;
-  await Promise.all([chrome.storage.local.set({ stopped }), halt(state.stopped || state.policy.stopped, stopAll)]);
+  await Promise.all([chrome.storage.local.set({ stopped }), halt(state.stopped || (mode === "direct" ? !settings.enabled : state.policy.stopped), stopAll)]);
   post({ event: "state", stopped });
   await refreshBadge();
 }
+
+let menuQueue: Promise<void> = Promise.resolve();
 
 // The popup's questions.
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -221,10 +297,19 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("popup.html"))) {
     return false;
   }
-  void (async () => {
+  // Stop never waits behind anything.
+  if (message?.type === "stop") void setStopped(true);
+  // One at a time, in the order the menu sent them: a server saved, then Sign in, signs in there.
+  menuQueue = menuQueue.then(async () => {
+    let problem: string | null = null;
     if (message?.type === "stop") await setStopped(true);
     if (message?.type === "resume") await setStopped(false);
     if (message?.type === "reconnect") await connect();
+    if (message?.type === "sign_in" && mode === "direct") await direct.signIn();
+    if (message?.type === "cancel_sign_in") await direct.cancelPairing();
+    if (message?.type === "sign_out") await direct.signOut();
+    if (message?.type === "server" && typeof message.server === "string") problem = await direct.setServer(message.server);
+    if (message?.type === "settings" && message.settings) await changeSettings(normalize(message.settings));
     // The browser's own page for this extension, where its file access switch is.
     if (message?.type === "file_access") {
       await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }).catch(() => {});
@@ -243,14 +328,33 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       tabs: tabs.length,
       fileAccess: await fileAccess(),
       version: chrome.runtime.getManifest().version,
+      mode,
+      direct: direct.snapshot(),
+      settings,
+      audit: mode === "direct" ? await recent(8) : [],
+      problem,
     });
-  })();
+  }).catch(() => {});
   return true;
 });
 
+// The menu's switches, saved here and only here. Turning the browser off
+// detaches at once, as Stop does.
+async function changeSettings(next: Settings): Promise<void> {
+  settings = next;
+  await saveSettings(next);
+  await halt(state.stopped || !next.enabled, stopAll);
+  await refreshBadge();
+}
+
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === RECONNECT_ALARM) void connect();
+  if (alarm.name === RECONNECT_ALARM) {
+    void connect();
+    if (mode === "direct") void direct.wake();
+  }
 });
+// A worker that slept comes back to its socket within the alarm's period.
+void chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
 chrome.runtime.onStartup.addListener(() => void connect());
 chrome.runtime.onInstalled.addListener(() => void connect());
 

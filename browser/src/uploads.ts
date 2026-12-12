@@ -21,7 +21,7 @@
 import { about, only, readableText, pageUploads, still, type Method, type Params, type Policy } from "./actions.js";
 import { accepts, fileOrdinal, UPLOAD_WORDS } from "./accept.js";
 import { allowedChanges, described, dryRun, flag, point, pressAt, preview, settle, target, type Target } from "./changes.js";
-import { cleanUp, nextEvent, send } from "./cdp.js";
+import { cleanUp, isolatedContext, nextEvent, send } from "./cdp.js";
 import { isSensitiveField, submitReason } from "./classify.js";
 import { ToolError } from "./errors.js";
 import type { UploadMark } from "./upload-marks.js";
@@ -40,6 +40,136 @@ interface UploadFile {
   name: string;
   size: number;
   mime_type: string;
+}
+
+// A file whose bytes the extension holds, when it connects without
+// Chat with Work Desktop: one of the chat's files, fetched from Chat with
+// Work and checked by size and SHA-256 before it gets here (direct/files.ts).
+// No path on the computer: the bytes reach the page in its own world, as
+// File objects, the way a page's own script would make them.
+export interface BytesFile {
+  name: string;
+  size: number;
+  mime_type: string;
+  bytes?: Uint8Array;
+}
+
+// How the files reach the page: by path, which only the browser's file
+// access switch allows, or by bytes.
+interface Hand {
+  set(tabId: number, backendNodeId: number): Promise<void>;
+  drop(t: Target, location: { x: number; y: number }): Promise<void>;
+  needsFileAccess: boolean;
+}
+
+function byPath(files: UploadFile[]): Hand {
+  return {
+    set: (tabId, backendNodeId) => setFiles(tabId, backendNodeId, files),
+    drop: async (t, location) => {
+      const data = { items: [], files: files.map((f) => f.path), dragOperationsMask: 1 };
+      for (const type of ["dragEnter", "dragOver", "drop"]) {
+        await send(t.tabId, "Input.dispatchDragEvent", { type, ...location, data }).catch((error) => {
+          throw notAllowed(error) ? fileAccessOff() : error;
+        });
+      }
+    },
+    needsFileAccess: true,
+  };
+}
+
+// Base64 in pieces small enough for one debugger message.
+const CHUNK_BYTES = 3 * 1024 * 1024;
+
+const BUILD_FILES = `function (holder, meta) {
+  const transfer = new DataTransfer();
+  meta.forEach((file, index) => {
+    const parts = (holder[index] || []).map((chunk) => Uint8Array.from(atob(chunk), (c) => c.charCodeAt(0)));
+    transfer.items.add(new File(parts, file.name, { type: file.type }));
+  });
+  return transfer;
+}`;
+
+const SET_FILES = `function (transfer) {
+  this.files = transfer.files;
+  this.dispatchEvent(new Event("input", { bubbles: true }));
+  this.dispatchEvent(new Event("change", { bubbles: true }));
+}`;
+
+const DROP_FILES = `function (transfer, x, y) {
+  for (const type of ["dragenter", "dragover", "drop"]) {
+    this.dispatchEvent(new DragEvent(type, { dataTransfer: transfer, bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y }));
+  }
+}`;
+
+function base64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+// The files as a DataTransfer in the extension's own world of the page,
+// whose objects the page's scripts can't reach or change. Returns its id
+// there and the world's.
+async function transferOf(tabId: number, files: BytesFile[]): Promise<{ contextId: number; transfer: string }> {
+  const contextId = await isolatedContext(tabId);
+  const holder = await send<{ result: { objectId: string } }>(tabId, "Runtime.evaluate", { expression: "[]", contextId, returnByValue: false });
+  const holderId = holder.result.objectId;
+  for (const [index, file] of files.entries()) {
+    const bytes = file.bytes;
+    if (!bytes || bytes.length !== file.size) throw new ToolError("conflict", "a file isn't the one approved; nothing was uploaded");
+    for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
+      await send(tabId, "Runtime.callFunctionOn", {
+        objectId: holderId,
+        functionDeclaration: "function (index, chunk) { (this[index] = this[index] || []).push(chunk); }",
+        arguments: [{ value: index }, { value: base64(bytes.subarray(at, at + CHUNK_BYTES)) }],
+      });
+    }
+  }
+  const built = await send<{ result: { objectId: string }; exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", {
+    objectId: holderId,
+    functionDeclaration: BUILD_FILES,
+    arguments: [{ objectId: holderId }, { value: files.map((file) => ({ name: file.name, type: file.mime_type })) }],
+  });
+  if (built.exceptionDetails) throw new ToolError("page_error", "the browser couldn't make the files for the page; nothing was uploaded");
+  return { contextId, transfer: built.result.objectId };
+}
+
+async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[]): Promise<void> {
+  const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId, executionContextId: contextId });
+  const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args });
+  if (result.exceptionDetails) throw new ToolError("page_error", "the page refused the files; nothing was uploaded");
+}
+
+function byBytes(files: BytesFile[]): Hand {
+  return {
+    set: async (tabId, backendNodeId) => {
+      const { contextId, transfer } = await transferOf(tabId, files);
+      await onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }]);
+    },
+    drop: async (t, location) => {
+      const { contextId, transfer } = await transferOf(t.tabId, files);
+      await onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }]);
+    },
+    needsFileAccess: false,
+  };
+}
+
+const MAX_BYTES_FILE = 50 * 1024 * 1024;
+
+function checkBytesFiles(value: unknown, dry: boolean): BytesFile[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_FILES) {
+    throw new ToolError("invalid_argument", `files must list 1 to ${MAX_FILES} files`);
+  }
+  return value.map((file) => {
+    const ok =
+      file && typeof file === "object" &&
+      typeof file.name === "string" && file.name.length > 0 && file.name.length <= 255 && !/[\/\\]/.test(file.name) &&
+      Number.isSafeInteger(file.size) && file.size > 0 && file.size <= MAX_BYTES_FILE &&
+      typeof file.mime_type === "string" && file.mime_type.length <= 200 &&
+      (dry || file.bytes instanceof Uint8Array);
+    if (!ok) throw new ToolError("invalid_argument", "each file needs the name, size and type Chat with Work checked");
+    return { name: file.name, size: file.size, mime_type: file.mime_type, bytes: dry ? undefined : file.bytes };
+  });
 }
 
 export async function fileAccess(): Promise<boolean> {
@@ -128,7 +258,7 @@ async function fieldFor(t: Target, drop: boolean): Promise<Field> {
   );
 }
 
-function checkAgainst(field: Field, files: UploadFile[]): void {
+function checkAgainst(field: Field, files: { name: string; size: number; mime_type: string }[]): void {
   if (field.disabled) throw new ToolError("invalid_argument", "that upload field is disabled");
   if (field.multiple === false && files.length > 1) {
     throw new ToolError("invalid_argument", "that field takes one file; upload them one at a time, or find a field that takes several");
@@ -183,7 +313,7 @@ async function setFiles(tabId: number, backendNodeId: number, files: UploadFile[
 // Press the page's own button with the file chooser intercepted, and give
 // the field that asked the files. The chooser is intercepted only for this
 // one press, so the person's own pickers in the tab are left alone.
-async function throughChooser(t: Target, policy: Policy, files: UploadFile[]): Promise<number> {
+async function throughChooser(t: Target, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand): Promise<number> {
   const { surface, ...location } = await point(t, policy);
   await send(t.tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
   const opened = nextEvent<{ backendNodeId?: number; mode?: string }>(t.tabId, "Page.fileChooserOpened", CHOOSER_WAIT_MS);
@@ -211,7 +341,7 @@ async function throughChooser(t: Target, policy: Policy, files: UploadFile[]): P
     checkAgainst({ kind: "field", label: "", accept: attrs.accept || undefined, multiple: event.mode !== "selectSingle" }, files);
     allowedChanges(policy);
     await still(t.tabId, policy);
-    await setFiles(t.tabId, event.backendNodeId, files);
+    await hand.set(t.tabId, event.backendNodeId);
     return event.backendNodeId;
   } finally {
     opened.cancel();
@@ -222,22 +352,17 @@ async function throughChooser(t: Target, policy: Policy, files: UploadFile[]): P
 }
 
 // Drop the files on the element, as if dragged there from the computer.
-async function dropOn(t: Target, policy: Policy, files: UploadFile[]): Promise<void> {
+async function dropOn(t: Target, policy: Policy, hand: Hand): Promise<void> {
   const { surface, ...location } = await point(t, policy);
   void surface;
-  const data = { items: [], files: files.map((f) => f.path), dragOperationsMask: 1 };
   allowedChanges(policy);
   await still(t.tabId, policy);
-  for (const type of ["dragEnter", "dragOver", "drop"]) {
-    await send(t.tabId, "Input.dispatchDragEvent", { type, ...location, data }).catch((error) => {
-      throw notAllowed(error) ? fileAccessOff() : error;
-    });
-  }
+  await hand.drop(t, location);
 }
 
 // What the page shows about the upload now: lines that name one of the
 // files, and alerts, as browser_read would show them.
-async function shows(tabId: number, files: UploadFile[]): Promise<string[]> {
+async function shows(tabId: number, files: { name: string }[]): Promise<string[]> {
   const text = await readableText(tabId).catch(() => "");
   const names = files.map((f) => f.name.toLowerCase());
   const lines = text
@@ -253,6 +378,19 @@ const upload: Method = async (params: Params, policy: Policy) => {
   only(params, ["tab", "ref", "files", "drop", "dry_run"]);
   allowedChanges(policy);
   const files = checkFiles(params.files);
+  return handOver(params, policy, files, byPath(files));
+};
+
+// The same upload with bytes the extension holds (BytesFile), for the
+// direct connection only: never a method the daemon can call.
+const uploadBytes: Method = async (params: Params, policy: Policy) => {
+  only(params, ["tab", "ref", "files", "drop", "dry_run"]);
+  allowedChanges(policy);
+  const files = checkBytesFiles(params.files, dryRun(params));
+  return handOver(params, policy, files, byBytes(files));
+};
+
+async function handOver(params: Params, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand): Promise<unknown> {
   const drop = flag(params, "drop", false);
   const dry = dryRun(params);
   const t = await target(params, policy);
@@ -283,7 +421,7 @@ const upload: Method = async (params: Params, policy: Policy) => {
       throw new ToolError("would_submit", `that button may send something (${reason}); point the upload at its file field instead`);
     }
   }
-  if (!(await fileAccess())) throw fileAccessOff();
+  if (hand.needsFileAccess && !(await fileAccess())) throw fileAccessOff();
   const what = {
     target: described(t.facts),
     field: {
@@ -305,11 +443,11 @@ const upload: Method = async (params: Params, policy: Policy) => {
   let input: number | undefined;
   if (field.kind === "field") {
     input = field.input!;
-    await setFiles(t.tabId, input, files);
+    await hand.set(t.tabId, input);
   } else if (field.kind === "button") {
-    input = await throughChooser(t, policy, files);
+    input = await throughChooser(t, policy, files, hand);
   } else {
-    await dropOn(t, policy, files);
+    await dropOn(t, policy, hand);
   }
   // The page holds what was approved, by name and size.
   let chosen: { name: string; size: number }[] = [];
@@ -325,6 +463,7 @@ const upload: Method = async (params: Params, policy: Policy) => {
   const settled = await settle(t.tabId, policy, started) as { allowed?: boolean; closed?: boolean };
   const left = settled.allowed === false || settled.closed === true;
   return { dry_run: false, ...what, ...settled, chosen, ...(left ? {} : { shows: await shows(t.tabId, files) }) };
-};
+}
 
 export const uploadMethods: Record<string, Method> = { upload };
+export const directUploadMethods: Record<string, Method> = { upload_bytes: uploadBytes };

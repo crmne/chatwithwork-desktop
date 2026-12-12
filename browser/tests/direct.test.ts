@@ -1,0 +1,310 @@
+// The direct connection's own parts, without a browser: DPoP proofs, the
+// Action Cable framing, the token client's nonce round trip, the MCP
+// answers, and the checks around each tool call.
+
+import assert from "node:assert/strict";
+import { createPublicKey, verify } from "node:crypto";
+import { test } from "node:test";
+import { Cable, IDENTIFIER, offeredProtocols, socketUrl } from "../src/direct/cable.js";
+import { browserName, OAuthError, ServerClient } from "../src/direct/client.js";
+import { generatePair, keyFromPair, proof } from "../src/direct/dpop.js";
+import { Limiter } from "../src/direct/limits.js";
+import { callerFrom, handle, result, toolList } from "../src/direct/mcp.js";
+import { DEFAULTS, normalize, siteEntry, type Settings } from "../src/direct/settings.js";
+import { callTool, tabsAnswer, type Environment } from "../src/direct/tools.js";
+import { clean } from "../src/direct/audit.js";
+import { ToolError } from "../src/errors.js";
+
+function decode(part: string): Record<string, unknown> {
+  return JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+}
+
+test("a proof is an EdDSA dpop+jwt the server can verify with the key in its header, bound to the token", async () => {
+  const key = await keyFromPair(await generatePair());
+  const jwt = await proof(key, "get", "wss://chatwithwork.com/desktop?x=1", { nonce: "n1", accessToken: "token" });
+  const [header, claims, signature] = jwt.split(".");
+  const head = decode(header);
+  assert.deepEqual(head, { typ: "dpop+jwt", alg: "EdDSA", jwk: { kty: "OKP", crv: "Ed25519", x: key.publicKey } });
+  const body = decode(claims);
+  assert.equal(body.htm, "GET");
+  assert.equal(body.htu, "wss://chatwithwork.com/desktop", "no query");
+  assert.equal(body.nonce, "n1");
+  assert.equal(body.ath, Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("token"))).toString("base64url"));
+  const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.publicKey }, format: "jwk" });
+  assert.ok(verify(null, Buffer.from(`${header}.${claims}`), publicKey, Buffer.from(signature, "base64url")));
+});
+
+test("the private key can't be exported", async () => {
+  const pair = await generatePair();
+  await assert.rejects(crypto.subtle.exportKey("pkcs8", pair.privateKey));
+});
+
+test("the token and proof go as subprotocols after Action Cable's, never in the URL", () => {
+  const offered = offeredProtocols({ accessToken: "eyJ+abc/def==--0123", proof: "a.b.c", version: "0.2.0" });
+  assert.equal(offered[0], "actioncable-v1-json");
+  assert.equal(offered[1], `cww.token.${Buffer.from("eyJ+abc/def==--0123").toString("base64url")}`);
+  assert.ok(offered.every((protocol) => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(protocol)), "every one a valid token");
+  assert.equal(socketUrl("https://chatwithwork.com"), "wss://chatwithwork.com/desktop");
+  assert.equal(socketUrl("http://localhost:3000"), "ws://localhost:3000/desktop");
+});
+
+class FakeSocket {
+  sent: string[] = [];
+  readyState = 1 as const;
+  protocol = "actioncable-v1-json";
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  send(data: string) { this.sent.push(data); }
+  close() {}
+  hear(frame: unknown) { this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent); }
+}
+
+test("the socket subscribes to Desktop::Channel only, hands on its JSON-RPC, and wraps what it sends", () => {
+  const socket = new FakeSocket();
+  const heard: unknown[] = [];
+  let ready = false;
+  const ends: unknown[] = [];
+  const cable = new Cable("wss://x/desktop", { accessToken: "t", proof: "p", version: "0.2.0" },
+    { onMessage: (m) => heard.push(m), onReady: () => { ready = true; }, onEnd: (e) => ends.push(e) }, () => socket);
+  socket.hear({ type: "welcome" });
+  assert.deepEqual(JSON.parse(socket.sent[0]), { command: "subscribe", identifier: IDENTIFIER });
+  socket.hear({ type: "confirm_subscription", identifier: IDENTIFIER });
+  assert.ok(ready);
+  socket.hear({ type: "ping", message: 1 });
+  socket.hear({ identifier: IDENTIFIER, message: { jsonrpc: "2.0", id: 7, method: "tools/list" } });
+  socket.hear({ identifier: JSON.stringify({ channel: "Other" }), message: { id: 8, method: "tools/list" } });
+  socket.hear({ identifier: IDENTIFIER, message: { jsonrpc: "2.0", id: "ping-1", result: {} } });
+  assert.deepEqual(heard, [{ jsonrpc: "2.0", id: 7, method: "tools/list" }]);
+  cable.send({ jsonrpc: "2.0", id: 7, result: {} });
+  assert.deepEqual(JSON.parse(socket.sent[1]), { command: "message", identifier: IDENTIFIER, data: JSON.stringify({ jsonrpc: "2.0", id: 7, result: {} }) });
+  socket.onclose?.({ code: 4003, reason: "revoked" } as CloseEvent);
+  assert.deepEqual(ends, [{ kind: "unauthorized", reason: "revoked" }]);
+  cable.close();
+});
+
+test("the token client signs over the server's nonce, retrying once when asked, and says OAuth errors by code", async () => {
+  const key = await keyFromPair(await generatePair());
+  const proofs: Record<string, unknown>[] = [];
+  let calls = 0;
+  const fake = (async (_url: string, init: RequestInit) => {
+    calls++;
+    const headers = init.headers as Record<string, string>;
+    proofs.push(decode(headers.DPoP.split(".")[1]));
+    assert.equal(init.credentials, "omit");
+    if (calls === 1) return new Response(JSON.stringify({ error: "use_dpop_nonce" }), { status: 400, headers: { "DPoP-Nonce": "n1" } });
+    if (calls === 2) return new Response(JSON.stringify({ access_token: "a", expires_in: 600, device_id: "9" }), { status: 200, headers: { "DPoP-Nonce": "n2" } });
+    return new Response(JSON.stringify({ error: "invalid_grant", error_description: "Unknown or revoked refresh token", reason: "revoked" }), { status: 400 });
+  }) as typeof fetch;
+  const client = new ServerClient("https://chatwithwork.com", key, fake);
+  const tokens = await client.refresh("r");
+  assert.equal(tokens.access_token, "a");
+  assert.equal(proofs[0].nonce, undefined);
+  assert.equal(proofs[1].nonce, "n1");
+  await assert.rejects(client.refresh("r"), (error: unknown) => error instanceof OAuthError && error.code === "invalid_grant" && error.reason === "revoked");
+  assert.equal(proofs[2].nonce, "n2");
+});
+
+test("the device is named for its browser", () => {
+  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Google Chrome" }, { brand: "Not=A?Brand" }]), "Chrome on this computer");
+  assert.equal(browserName([{ brand: "Chromium" }, { brand: "Microsoft Edge" }]), "Edge on this computer");
+  assert.equal(browserName([{ brand: "Chromium" }]), "Chromium on this computer");
+  assert.equal(browserName(undefined), "Browser on this computer");
+});
+
+test("settings start closed, keep only what they know, and sites are hosts or origins", () => {
+  assert.deepEqual(normalize(undefined), DEFAULTS);
+  assert.equal(DEFAULTS.changes, false);
+  assert.equal(DEFAULTS.ask, true);
+  assert.equal(DEFAULTS.bots, false);
+  assert.deepEqual(normalize({ sites: ["github.com", 3], extra: true, ask: "no" }).sites, ["github.com"]);
+  assert.equal(siteEntry(" GitHub.com/ "), "github.com");
+  assert.equal(siteEntry("http://localhost:3000"), "http://localhost:3000");
+  assert.equal(siteEntry("https://github.com/crmne"), null);
+  assert.equal(siteEntry("*.github.com"), null);
+  assert.equal(siteEntry("https://user:pw@github.com"), null);
+  assert.equal(siteEntry("file:///etc"), null);
+});
+
+// An environment whose extension answers with `answer`.
+function environment(overrides: Partial<Settings> = {}, answer: (method: string, params: Record<string, unknown>) => unknown = () => ({})) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  let settings: Settings = { ...DEFAULTS, sites: ["github.com"], changes: true, ...overrides };
+  let stopped = false;
+  const env: Environment = {
+    settings: () => settings,
+    stopped: () => stopped,
+    limiter: new Limiter(),
+    method: async (method, params) => {
+      calls.push({ method, params });
+      return answer(method, params);
+    },
+  };
+  return { env, calls, set: (next: Partial<Settings>) => { settings = { ...settings, ...next }; }, stop: () => { stopped = true; } };
+}
+
+const person = { chat: "42", automatic: false };
+
+test("the tools offered follow the menu: nothing while off, reads only until actions are allowed", () => {
+  const { env, set } = environment({ changes: false });
+  const names = () => toolList(env).map((tool) => (tool as { name: string }).name);
+  assert.deepEqual(names(), ["browser_tabs", "browser_read", "browser_screenshot", "browser_scroll", "browser_wait", "browser_hover"]);
+  set({ changes: true });
+  assert.ok(names().includes("browser_click"));
+  assert.ok(!names().includes("browser_script"), "scripts are Desktop's");
+  const click = toolList(env).find((tool) => (tool as { name: string }).name === "browser_click") as Record<string, unknown>;
+  assert.deepEqual(click._meta, { "com.chatwithwork/writeWhen": { submits: false } });
+  assert.deepEqual(click.annotations, { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+  set({ ask: false });
+  const automatic = toolList(env).find((tool) => (tool as { name: string }).name === "browser_open") as Record<string, unknown>;
+  assert.deepEqual(automatic._meta, { "com.chatwithwork/browserAutoApprove": true });
+  set({ enabled: false });
+  assert.deepEqual(names(), []);
+});
+
+test("an answer from a site that isn't allowed carries nothing of the page", async () => {
+  const { env } = environment({}, () => ({ tab: 1, url: "https://mail.google.com/", text: "Re: salary" }));
+  await assert.rejects(callTool("browser_read", {}, person, env), (error: unknown) =>
+    error instanceof ToolError && error.code === "site_not_allowed" && !error.message.includes("salary"));
+});
+
+test("tabs on other sites show only their site", () => {
+  const answer = tabsAnswer({ tabs: [
+    { tab: 1, title: "crmne", url: "https://github.com/crmne", loading: false },
+    { tab: 2, title: "Re: salary", url: "https://mail.google.com/mail/u/0" },
+  ] }, { ...DEFAULTS, sites: ["github.com"] });
+  assert.deepEqual((answer.tabs as unknown[])[1], { tab: 2, site: "mail.google.com", allowed: false });
+  assert.ok(!JSON.stringify(answer).includes("salary"));
+});
+
+test("Stop, actions off, unknown arguments, and bots the person didn't let in are refused before the extension", async () => {
+  const { env, calls, set, stop } = environment();
+  await assert.rejects(callTool("browser_read", { script: "x" }, person, env), /unknown argument/);
+  await assert.rejects(callTool("browser_tabs", {}, { chat: "1", bot: "7", automatic: false }, env), (e: unknown) => e instanceof ToolError && e.code === "not_lent");
+  set({ changes: false });
+  await assert.rejects(callTool("browser_click", { ref: "e1" }, person, env), (e: unknown) => e instanceof ToolError && e.code === "not_writable");
+  stop();
+  await assert.rejects(callTool("browser_tabs", {}, person, env), (e: unknown) => e instanceof ToolError && e.code === "browser_stopped");
+  assert.equal(calls.length, 0);
+});
+
+test("an automatic action runs its own dry run first, never pays, and never for a bot", async () => {
+  const pays = environment({ ask: false, bots: true }, (_, params) => ({ url: "https://github.com/", dry_run: params.dry_run === true, purchase: true }));
+  await assert.rejects(callTool("browser_click", { ref: "e1" }, { chat: "1", automatic: true }, pays.env), (e: unknown) => e instanceof ToolError && e.code === "needs_approval");
+  assert.deepEqual(pays.calls.map((call) => call.params.dry_run), [true], "nothing pressed");
+  await assert.rejects(callTool("browser_click", { ref: "e1" }, { chat: "1", bot: "7", automatic: true }, pays.env), /Bots keep their own/);
+
+  const asks = environment({ ask: true }, () => ({ url: "https://github.com/" }));
+  await assert.rejects(callTool("browser_open", { url: "https://github.com/" }, { chat: "1", automatic: true }, asks.env), (e: unknown) => e instanceof ToolError && e.code === "needs_approval");
+
+  const runs = environment({ ask: false }, (_, params) => ({ url: "https://github.com/", dry_run: params.dry_run === true }));
+  await callTool("browser_click", { ref: "e1" }, { chat: "1", automatic: true }, runs.env);
+  assert.deepEqual(runs.calls.map((call) => [call.params.dry_run, call.params.unless_pays]), [[true, undefined], [undefined, true]]);
+});
+
+test("a read takes no more than the read budget allows, and a screenshot's picture goes apart", async () => {
+  const { env, calls } = environment({}, (method) => method === "look"
+    ? { tab: 1, url: "https://github.com/", capture: "c1", image: { mime_type: "image/jpeg", data: "/9j/" } }
+    : { tab: 1, url: "https://github.com/", text: "x".repeat(50) });
+  env.limiter.limits = { calls_per_minute: 0, changes_per_minute: 0, read_chars_per_chat_hour: 120 };
+  await callTool("browser_read", { max_chars: 100 }, person, env);
+  await callTool("browser_read", {}, person, env);
+  assert.deepEqual(calls.map((call) => call.params.max_chars), [100, 70]);
+  const shot = await callTool("browser_screenshot", {}, person, env);
+  assert.equal(calls[2].method, "look");
+  assert.deepEqual(shot.images, [{ mime_type: "image/jpeg", data: "/9j/" }]);
+  assert.equal(shot.value.image, undefined);
+});
+
+test("MCP answers discover, lists, calls and refuses the rest, and the caller comes from _meta", async () => {
+  const { env } = environment({}, () => ({ tabs: [] }));
+  const server = { environment: env, version: "0.2.0", audit: async () => {} };
+  const discover = await handle(server, { jsonrpc: "2.0", id: 1, method: "server/discover" });
+  assert.deepEqual((discover?.result as Record<string, unknown>).supportedVersions, ["2026-07-28"]);
+  assert.equal(await handle(server, { jsonrpc: "2.0", method: "notifications/cancelled" }), null);
+  assert.deepEqual((await handle(server, { jsonrpc: "2.0", id: 2, method: "prompts/list" }))?.error, { code: -32601, message: "Method not found" });
+  const called = await handle(server, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "browser_tabs", arguments: {}, _meta: { "com.chatwithwork/chatId": "42" } } });
+  const answer = called?.result as Record<string, unknown>;
+  assert.equal(answer.isError, false);
+  assert.deepEqual((answer.structuredContent as Record<string, unknown>).sites, ["github.com"]);
+  const refused = await handle(server, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "browser_nope", arguments: {} } });
+  assert.equal((refused?.result as Record<string, unknown>).isError, true);
+  assert.deepEqual(callerFrom({ "com.chatwithwork/chatId": 42, "com.chatwithwork/botId": "7", "com.chatwithwork/browserAutoApprove": true }), { chat: "42", bot: "7", automatic: true });
+  assert.equal(callerFrom({ "com.chatwithwork/browserAutoApprove": "true" }).automatic, false, "only the literal true");
+});
+
+test("a page too big for one message is halved, with where the rest starts", () => {
+  const big = result({ value: { text: "y".repeat(10_000), offset: 0 }, images: [] }, 4_000);
+  const value = big.structuredContent as Record<string, unknown>;
+  assert.ok(JSON.stringify(big).length <= 4_000);
+  assert.equal(value.next_offset, (value.text as string).length);
+});
+
+test("the local audit keeps no page text, whatever it's handed", () => {
+  const entry = clean({ at: "t", tool: "browser_read", outcome: "allowed", site: "github.com", duration_ms: 1.4, ...({ text: "secret" } as object) } as never);
+  assert.ok(!JSON.stringify(entry).includes("secret"));
+  assert.equal(entry.duration_ms, 1);
+});
+
+// The chat's files, through a fake Chat with Work and a fake extension.
+import { chatFiles, sha256Hex } from "../src/direct/files.js";
+
+test("an upload fetches each approved file as the device, keeps it only if it's the one shown, and never runs unasked", async () => {
+  const bytes = new TextEncoder().encode("the report");
+  const sha = await sha256Hex(bytes);
+  const asked: string[] = [];
+  const device = {
+    asDevice: async (method: string, path: string) => {
+      asked.push(`${method} ${path}`);
+      return new Response(path.endsWith("t2") ? new TextEncoder().encode("another file") : bytes, { status: 200 });
+    },
+  };
+  const { env, calls } = environment({}, (_, params) => ({ url: "https://github.com/upload", dry_run: params.dry_run === true, chosen: [{ name: "report.pdf", size: bytes.length }] }));
+  env.files = chatFiles(device);
+  const file = { name: "report.pdf", size: bytes.length, mime_type: "application/pdf", sha256: sha };
+
+  const checked = await callTool("browser_upload", { ref: "e3", files: ["report.pdf"], dry_run: true, chat_files: [file] }, person, env);
+  assert.equal(checked.value.dry_run, true);
+  assert.equal(asked.length, 0, "a dry run fetches nothing");
+
+  await assert.rejects(callTool("browser_upload", { ref: "e3", files: ["report.pdf"], chat_files: [{ ...file, transfer: "t1" }] }, { chat: "1", automatic: true }, env),
+    (e: unknown) => e instanceof ToolError && e.code === "needs_approval");
+
+  const done = await callTool("browser_upload", { ref: "e3", files: ["report.pdf"], chat_files: [{ ...file, transfer: "t1" }] }, person, env);
+  assert.deepEqual(asked, ["GET /desktop/chat_file_transfers/t1"]);
+  assert.deepEqual(done.value.files, [{ name: "report.pdf", size: bytes.length, mime_type: "application/pdf" }]);
+  const sent = calls.at(-1)!;
+  assert.equal(sent.method, "upload_bytes");
+  assert.deepEqual((sent.params.files as { bytes: Uint8Array }[])[0].bytes, bytes);
+
+  await assert.rejects(callTool("browser_upload", { ref: "e3", files: ["report.pdf"], chat_files: [{ ...file, transfer: "t2" }] }, person, env),
+    (e: unknown) => e instanceof ToolError && e.code === "conflict");
+});
+
+test("a download goes into the chat's files under its grant, with its SHA-256, from an allowed site only", async () => {
+  const posted: { path: string; init?: RequestInit }[] = [];
+  const device = {
+    asDevice: async (_method: string, path: string, init?: RequestInit) => {
+      posted.push({ path, init });
+      return new Response(JSON.stringify({ path: "report.pdf", size: 3, content_type: "application/pdf" }), { status: 201 });
+    },
+  };
+  const { env } = environment({}, (_, params) => params.dry_run
+    ? { dry_run: true, url: "https://github.com/a.pdf", name: "a.pdf" }
+    : { url: "https://github.com/a.pdf", name: "a.pdf", mime_type: "application/pdf", size: 3, data: btoa("abc") });
+  env.files = chatFiles(device);
+
+  const checked = await callTool("browser_download", { url: "https://github.com/a.pdf", name: "report.pdf", dry_run: true }, person, env);
+  assert.equal(checked.value.path, "report.pdf");
+  await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "report.pdf" }, person, env), /didn't hand over/);
+  const saved = await callTool("browser_download", { url: "https://github.com/a.pdf", name: "report.pdf", transfer: "g1" }, person, env);
+  assert.equal(saved.value.path, "report.pdf");
+  assert.equal(posted[0].path, "/desktop/chat_file_uploads/g1");
+  assert.equal((posted[0].init!.headers as Record<string, string>)["X-Content-SHA256"], await sha256Hex(new TextEncoder().encode("abc")));
+
+  const elsewhere = environment({}, () => ({ dry_run: true, url: "https://evil.example/a.pdf" }));
+  elsewhere.env.files = chatFiles(device);
+  await assert.rejects(callTool("browser_download", { url: "https://evil.example/a.pdf", name: "x.pdf", dry_run: true }, person, elsewhere.env),
+    (e: unknown) => e instanceof ToolError && e.code === "site_not_allowed");
+});
