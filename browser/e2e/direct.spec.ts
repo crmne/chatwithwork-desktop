@@ -1,0 +1,174 @@
+// The extension on its own, with no Chat with Work Desktop: a real Chromium
+// with the built extension and no native messaging host, signing in from its
+// menu through the device flow, and serving its tools over its own socket to
+// a server that checks every proof the way Chat with Work does
+// (fake-server.ts).
+
+import { chromium, expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EXTENSION_ID, extensionDir, inWorker, serve } from "./harness.js";
+import { FakeServer } from "./fake-server.js";
+
+let home: string;
+let context: BrowserContext;
+let server: FakeServer;
+let site: { server: import("node:http").Server; origin: string };
+
+test.beforeEach(async () => {
+  home = mkdtempSync(join(tmpdir(), "cww-direct-"));
+  server = new FakeServer();
+  await server.listen();
+  site = await serve({
+    "/": "<title>Notes</title><h1>Quarterly notes</h1><a href=\"/report.txt\">The report</a>",
+    "/form": `<title>Form</title><label>Attach <input type=file id=f></label><p id=got></p>
+      <script>document.getElementById("f").addEventListener("change", async (e) => {
+        const file = e.target.files[0]; document.getElementById("got").textContent = file.name + ": " + await file.text(); });</script>`,
+    "/report.txt": { body: "numbers", headers: { "content-type": "text/plain" } },
+  });
+  // No NativeMessagingHosts in this profile: there's no Desktop here.
+  context = await chromium.launchPersistentContext(join(home, "profile"), {
+    channel: "chromium",
+    headless: process.env.HEADED !== "1",
+    args: [`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+  });
+});
+
+test.afterEach(async () => {
+  await context.close().catch(() => {});
+  await server.close();
+  site.server.close();
+  rmSync(home, { recursive: true, force: true });
+});
+
+async function menu(): Promise<Page> {
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
+  return page;
+}
+
+async function signIn(): Promise<Page> {
+  const popup = await menu();
+  await expect(popup.locator("#state-text")).toHaveText("Not signed in");
+  if (process.env.SHOTS) {
+    await popup.setViewportSize({ width: 320, height: 500 });
+    for (const scheme of ["light", "dark"] as const) {
+      await popup.emulateMedia({ colorScheme: scheme });
+      await popup.screenshot({ path: join(process.env.SHOTS, `menu-signed-out-${scheme}.png`), fullPage: true });
+    }
+  }
+  await popup.locator("#server-box summary").click();
+  await popup.locator("#server").fill(server.origin);
+  await popup.locator("#server-save").click();
+  await popup.locator("#sign-in").focus();
+  await popup.waitForTimeout(1_500);
+  await expect(popup.locator("#server")).toHaveValue(server.origin);
+  await popup.locator("#sign-in").click();
+  await expect.poll(async () => `${await popup.locator("#user-code").textContent()} ${await popup.locator("#account-problem").textContent()} ${server.log.join(",")}`, { timeout: 15_000 }).toMatch(/^BCDF-GHJK/);
+  // The approval page opened in a tab of its own.
+  await expect.poll(() => server.approvalPageSeen).toBe(true);
+  expect(server.pairing).toMatchObject({ platform: "browser", scope: "desktop:serve", client_version: "0.2.0" });
+  expect(server.pairing!.name).toMatch(/ on this computer$/);
+  server.approved = true;
+  await expect.poll(() => server.subscribed, { timeout: 20_000 }).toBe(true);
+  await expect(popup.locator("#organization")).toContainText("Connected to Plenty");
+  return popup;
+}
+
+test("signs in from its menu, connects with its proof as subprotocols, and serves the browser's tools", async () => {
+  const popup = await signIn();
+  expect(server.offered[0]).toBe("actioncable-v1-json");
+  expect(server.offered.some((protocol) => protocol.startsWith("cww.version."))).toBe(true);
+  // The key never leaves WebCrypto.
+  const extractable = await inWorker(context, () => new Promise<boolean>((done) => {
+    const open = indexedDB.open("chatwithwork");
+    open.onsuccess = () => {
+      const get = open.result.transaction("keys").objectStore("keys").get("device");
+      get.onsuccess = () => done(get.result.privateKey.extractable);
+    };
+  }));
+  expect(extractable).toBe(false);
+
+  const discover = await server.request("server/discover");
+  expect(discover.result.supportedVersions).toEqual(["2026-07-28"]);
+  let tools = (await server.request("tools/list")).result.tools.map((tool: { name: string }) => tool.name);
+  expect(tools).toEqual(["browser_tabs", "browser_read", "browser_screenshot", "browser_scroll", "browser_wait", "browser_hover"]);
+
+  // Reads only, and no site yet: opening is refused.
+  expect((await server.call("browser_open", { url: `${site.origin}/`, dry_run: true })).structuredContent.error.code).toBe("not_writable");
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  tools = (await server.request("tools/list")).result.tools.map((tool: { name: string }) => tool.name);
+  expect(tools).toContain("browser_click");
+  expect(tools).toContain("browser_upload");
+  expect(tools).not.toContain("browser_script");
+
+  const checked = await server.call("browser_open", { url: `${site.origin}/`, dry_run: true });
+  expect(checked.isError).toBe(false);
+  const opened = await server.call("browser_open", { url: `${site.origin}/` });
+  expect(opened.isError).toBe(false);
+  const tab = opened.structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Quarterly notes");
+
+  const shot = await server.call("browser_screenshot", { tab });
+  expect(shot.content.some((block: { type: string }) => block.type === "image")).toBe(true);
+
+  // A bot is refused until the person lets bots in.
+  const bot = await server.call("browser_tabs", {}, { "com.chatwithwork/botId": "9" });
+  expect(bot.structuredContent.error.code).toBe("not_lent");
+
+  // Stop in the menu refuses everything, and the activity says what ran, never what pages said.
+  await popup.locator("#stop").click();
+  const stopped = await server.call("browser_tabs");
+  expect(stopped.structuredContent.error.code).toBe("browser_stopped");
+  await popup.locator("#resume").click();
+  await expect(popup.locator("#activity")).toContainText("read");
+  // The menu as people see it, for review (SHOTS=<folder>).
+  if (process.env.SHOTS) {
+    for (const scheme of ["light", "dark"] as const) {
+      await popup.emulateMedia({ colorScheme: scheme });
+      await popup.setViewportSize({ width: 320, height: 900 });
+      await popup.screenshot({ path: join(process.env.SHOTS, `menu-signed-in-${scheme}.png`), fullPage: true });
+    }
+  }
+  await expect(popup.locator("#activity")).not.toContainText("Quarterly");
+});
+
+test("uploads come from the chat's files and downloads go into them, each through a grant", async () => {
+  const popup = await signIn();
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  await expect(popup.locator("#state-text")).toHaveText("Ready");
+
+  const opened = await server.call("browser_open", { url: `${site.origin}/form` });
+  const tab = opened.structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
+  const text = (await server.call("browser_read", { tab })).structuredContent.text as string;
+  const ref = /\[ref=(e\d+)\][^\n]*\[upload/.exec(text)?.[1] ?? /file.*\[ref=(e\d+)\]/i.exec(text)?.[1];
+  expect(ref).toBeTruthy();
+
+  const bytes = Buffer.from("hello from the chat");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+  server.transfers.set("grant-1", bytes);
+  const file = { name: "hello.txt", size: bytes.length, mime_type: "text/plain", sha256 };
+  const dry = await server.call("browser_upload", { tab, ref, files: ["hello.txt"], dry_run: true, chat_files: [file] });
+  expect(dry.isError, JSON.stringify(dry)).toBe(false);
+  const done = await server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-1" }] });
+  expect(done.isError, JSON.stringify(done)).toBe(false);
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "").toContain("hello.txt: hello from the chat");
+
+  // A file that isn't the one approved never reaches the page.
+  server.transfers.set("grant-2", Buffer.from("something else"));
+  const wrong = await server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-2" }] });
+  expect(wrong.structuredContent.error.code).toBe("conflict");
+
+  const saved = await server.call("browser_download", { url: `${site.origin}/report.txt`, name: "report.txt", transfer: "upload-1" });
+  expect(saved.isError, JSON.stringify(saved)).toBe(false);
+  expect(server.uploads).toHaveLength(1);
+  expect(server.uploads[0].body.toString()).toBe("numbers");
+  expect(server.uploads[0].transfer).toBe("upload-1");
+});

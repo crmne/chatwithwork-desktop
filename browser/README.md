@@ -1,6 +1,6 @@
 # Chat with Work browser extension
 
-Lets Chat with Work use tabs in its own tab group, "Chat with Work", in your Chromium-family browser (Chrome, Chromium, Edge, Brave, Vivaldi), on sites you allow, through Chat with Work Desktop. How it works and what it never does: [docs/browser.md](../docs/browser.md). The wire contract: [PROTOCOL.md 8.16](../PROTOCOL.md) and [CONTROL.md, Browser](../CONTROL.md).
+Lets Chat with Work use tabs in its own tab group, "Chat with Work", in your Chromium-family browser (Chrome, Chromium, Edge, Brave, Vivaldi), on sites you allow, through Chat with Work Desktop or on its own (signed in from its menu, [docs/browser.md](../docs/browser.md#without-chat-with-work-desktop)). How it works and what it never does: [docs/browser.md](../docs/browser.md). The wire contract: [PROTOCOL.md 8.16](../PROTOCOL.md) and [CONTROL.md, Browser](../CONTROL.md).
 
 It's TypeScript compiled by `tsc`, with no runtime dependencies and no bundler.
 
@@ -13,7 +13,7 @@ npm run package    # chatwithwork-browser.zip for the Chrome Web Store
 npm run package:unpacked  # versioned ZIP for manual installation
 ```
 
-`npm run e2e` builds `cww` (`cargo build --bin cww` in the repository root) if it isn't built, starts a throwaway Chromium profile with the extension loaded and `cww` registered as its native messaging host in that profile, and stands in for the daemon on the control socket, except `daemon.spec.ts`, which runs the real `cww daemon run`. `HEADED=1` shows the browser.
+`npm run e2e` builds `cww` (`cargo build --bin cww` in the repository root) if it isn't built, starts a throwaway Chromium profile with the extension loaded and `cww` registered as its native messaging host in that profile, and stands in for the daemon on the control socket, except `daemon.spec.ts`, which runs the real `cww daemon run`, and `direct.spec.ts`, which loads the extension with no native host and signs it in on its own against a stand-in for Chat with Work's server that checks every DPoP proof as the server does (`e2e/fake-server.ts`). `HEADED=1` shows the browser.
 
 ## Trying it
 
