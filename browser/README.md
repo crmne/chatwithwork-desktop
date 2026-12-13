@@ -6,7 +6,7 @@ It's TypeScript compiled by `tsc`, with no runtime dependencies and no bundler.
 
 ```sh
 npm ci
-npm run build      # build/: the unpacked extension
+npm run build      # build/: the unpacked extension, for development (never chatwithwork.com)
 npm test           # unit tests (sites, classification, the page as text)
 npm run e2e        # Chromium with the extension and `cww` as its native host
 npm run package    # chatwithwork-browser.zip for the Chrome Web Store
@@ -19,7 +19,7 @@ npm run package:unpacked  # versioned ZIP for manual installation
 
 Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/ehjfihpogoacjodjnanclodinjnnpmcp), which also keeps it up to date. To load a build by hand instead:
 
-1. Download the [0.1.7 manual installation ZIP](https://github.com/crmne/chatwithwork-desktop/releases/download/browser-v0.1.7/chatwithwork-browser-0.1.7-unpacked.zip), extract it into a folder you will keep, then select that folder at `chrome://extensions` with "Load unpacked" (Developer mode on). To build from source instead, run `npm run build` and select `browser/build`.
+1. Download the [0.1.7 manual installation ZIP](https://github.com/crmne/chatwithwork-desktop/releases/download/browser-v0.1.7/chatwithwork-browser-0.1.7-unpacked.zip), extract it into a folder you will keep, then select that folder at `chrome://extensions` with "Load unpacked" (Developer mode on). To build from source instead, run `npm run package:unpacked` and select `browser/build` (or extract the `chatwithwork-browser-<version>-unpacked.zip` it writes): only that build and the store's sign in to chatwithwork.com on their own, and `npm run build` is for development, against a server of your own.
 2. `cww browser enable` registers `cww` with the browsers it finds and turns on the browser tools; `cww browser allow github.com` allows a site.
 3. The extension's menu says whether it reached Chat with Work Desktop. Drag a tab into a group named "Chat with Work", or let Chat with Work open one.
 
