@@ -67,10 +67,13 @@ export async function serverAddress(): Promise<{ server: string; locked: boolean
 export function validServer(text: string): string | null {
   try {
     const url = new URL(text.trim());
-    const local = url.hostname === "localhost" || url.hostname.endsWith(".localhost") || url.hostname === "127.0.0.1";
+    // A name may end in the DNS root's dot ("chatwithwork.com."), which is the
+    // same host: the checks compare it without.
+    const name = url.hostname.replace(/\.+$/, "");
+    const local = name === "localhost" || name.endsWith(".localhost") || name === "127.0.0.1";
     if (url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) return null;
     // A development or test build never talks to the hosted service (build-info.ts).
-    if (!HOSTED_ALLOWED && HOSTED_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) return null;
+    if (!HOSTED_ALLOWED && HOSTED_HOSTS.some((host) => name === host || name.endsWith(`.${host}`))) return null;
     if (url.protocol === "https:" || (url.protocol === "http:" && local)) return url.origin;
     return null;
   } catch {
@@ -204,7 +207,7 @@ export class DirectConnection {
   private async keep(server: string, tokens: Tokens): Promise<void> {
     const previous = await this.account();
     const account: Account = {
-      server, device_id: tokens.device_id, refresh_token: tokens.refresh_token ?? previous?.refresh_token ?? "",
+      server, device_id: tokens.device_id || previous?.device_id || "", refresh_token: tokens.refresh_token ?? previous?.refresh_token ?? "",
       organization: tokens.account?.name ?? previous?.organization,
     };
     await chrome.storage.local.set({ [ACCOUNT_KEY]: account });
@@ -316,6 +319,7 @@ export class DirectConnection {
 
 function describe(error: unknown): string {
   if (error instanceof OAuthError) return error.message;
+  if (error instanceof DOMException && error.name === "TimeoutError") return "The server didn't answer in time. Check the address and your connection.";
   // fetch says a network failure as a TypeError; anything else is ours to name.
   if (error instanceof TypeError && /fetch/i.test(error.message)) return `Can't reach the server (${error.message.slice(0, 80)}). Check the address and your connection.`;
   return `Couldn't sign in: ${String((error as Error)?.message ?? error).slice(0, 200)}`;

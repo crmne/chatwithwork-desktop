@@ -321,3 +321,27 @@ test("a development or test build never defaults to, or accepts, the hosted serv
   assert.equal(validServer("https://chatwithwork.example.com"), "https://chatwithwork.example.com");
   assert.equal(validServer("http://localhost:3000"), "http://localhost:3000");
 });
+
+test("a name ending in the DNS root's dot is the same host, refused just the same", () => {
+  for (const hosted of ["https://chatwithwork.com.", "https://staging.chatwithwork.com.", "https://www.chatwithwork.com.", "https://chatwithwork.com.:443"]) {
+    assert.equal(validServer(hosted), null, hosted);
+  }
+  assert.equal(validServer("https://chatwithwork.example.com."), "https://chatwithwork.example.com.");
+  assert.equal(validServer("http://localhost.:3000"), "http://localhost.:3000");
+});
+
+test("a success that isn't the server's JSON, or lacks what's needed, is refused before anything is kept", async () => {
+  const key = await keyFromPair(await generatePair());
+  const answering = (status: number, body: string) => new ServerClient("https://chatwithwork.example.com", key, (async () => new Response(body, { status })) as typeof fetch);
+  const invalid = (error: unknown) => error instanceof OAuthError && error.code === "invalid_response";
+  await assert.rejects(answering(200, "<html>Sign in to the Wi-Fi</html>").refresh("r"), invalid);
+  await assert.rejects(answering(200, "{}").refresh("r"), invalid);
+  await assert.rejects(answering(200, "[]").refresh("r"), invalid);
+  await assert.rejects(answering(200, JSON.stringify({ access_token: "a", expires_in: "soon" })).refresh("r"), invalid);
+  await assert.rejects(answering(200, JSON.stringify({ access_token: "a", expires_in: 600, device_id: "9" })).redeem("d"), invalid, "a new device needs its refresh token");
+  await assert.rejects(answering(200, JSON.stringify({ device_code: "d", user_code: "u" })).startPairing("Chrome on Linux", "0.2.0"), invalid);
+  const tokens = await answering(200, JSON.stringify({ access_token: "a", expires_in: 600, device_id: 42, refresh_token: "r2" })).redeem("d");
+  assert.equal(tokens.device_id, "42", "a number, as the daemon takes it");
+  const refreshed = await answering(200, JSON.stringify({ access_token: "a", expires_in: 600 })).refresh("r");
+  assert.equal(refreshed.access_token, "a");
+});
