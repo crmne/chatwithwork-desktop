@@ -169,8 +169,10 @@ test("signs in from its menu, connects with its proof as subprotocols, and serve
   if (process.env.SHOTS) {
     for (const scheme of ["light", "dark"] as const) {
       await popup.emulateMedia({ colorScheme: scheme });
-      await popup.setViewportSize({ width: 320, height: 900 });
-      await popup.screenshot({ path: join(process.env.SHOTS, `menu-signed-in-${scheme}.png`), fullPage: true });
+      // Tall enough for no scrollbar: a full-page capture of a page with one
+      // lays it out at 320px and cuts it at the narrower width.
+      await popup.setViewportSize({ width: 320, height: 1400 });
+      await popup.locator("body").screenshot({ path: join(process.env.SHOTS, `menu-signed-in-${scheme}.png`) });
     }
   }
   await expect(popup.locator("#activity")).not.toContainText("Quarterly");
