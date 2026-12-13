@@ -97,9 +97,31 @@ export interface SendOptions {
   cleanup?: boolean;
   // Engine cleanup must never recreate an attachment after Stop.
   existingOnly?: boolean;
-  // Asked just before the command goes out; false refuses it. For checks
-  // that must stop the moment access is revoked or their time runs out.
-  guard?: () => boolean;
+  // Run right before the command goes out, after every wait on the way
+  // (the attachment, the check that the tab answers, a retry once another
+  // extension's frame is taken out): it throws to refuse the command, which
+  // then never goes. Nothing is awaited between its end and the command.
+  // For what must hold at the moment the page gets something, not only
+  // before the waits: the call's deadline, Stop, the site, what a key
+  // would press.
+  guard?: () => void | Promise<void>;
+  // Nothing but the command itself: no check that the tab answers first, so
+  // a tab that would need one counts as not answering. For reads that must
+  // not wait on a page that stalled (an action's outcome).
+  noProbe?: boolean;
+}
+
+// Why a guard refused a command, so its error is told apart from one the
+// page gave after the command went (refusedBeforeSending).
+class Refused {
+  constructor(readonly reason: unknown) {}
+}
+const refusals = new WeakSet<object>();
+
+// Whether `error` is a guard's refusal, or Stop's, from right before the
+// command would have gone: the page got nothing from it.
+export function refusedBeforeSending(error: unknown): boolean {
+  return typeof error === "object" && error !== null && refusals.has(error);
 }
 
 const sessions = new Map<number, Session>();
@@ -328,36 +350,35 @@ export async function send<T = any>(
 ): Promise<T> {
   if (halted && !options.cleanup) throw browserStopped();
   if (responsiveness.verdict(tabId) === "fail") throw new ToolError("timeout", NOT_RESPONDING);
-  // A guarded call sends nothing but its own command: no new attachment
-  // (Page.enable and the rest) and no responsiveness probe; a tab that would
-  // need one counts as not answering.
-  const refused = () => new ToolError("browser_stopped", "the check stopped: access changed or its time ran out");
-  if (options.guard) {
-    if (!options.guard()) throw refused();
-    if (!sessions.has(tabId)) throw new ToolError("unavailable", "the browser attachment ended");
-    if (responsiveness.verdict(tabId) !== "send") throw new ToolError("timeout", NOT_RESPONDING);
-  }
   await attach(tabId, options);
   touch(tabId);
-  // Checked above for a guarded call, which never probes.
-  if (!options.guard) await responding(tabId);
+  if (!options.noProbe) await responding(tabId);
   else if (responsiveness.verdict(tabId) !== "send") throw new ToolError("timeout", NOT_RESPONDING);
-  if (options.guard && !options.guard()) throw refused();
-  const command = () => within(
-    chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>,
-    COMMAND_TIMEOUT_MS,
-    `the page didn't answer ${method} in time: ${NOT_RESPONDING}`,
-  );
+  const command = async () => {
+    if (options.guard) {
+      try {
+        await options.guard();
+      } catch (error) {
+        throw new Refused(error);
+      }
+    }
+    if (halted && !options.cleanup) throw new Refused(browserStopped());
+    return within(
+      chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>,
+      COMMAND_TIMEOUT_MS,
+      `the page didn't answer ${method} in time: ${NOT_RESPONDING}`,
+    );
+  };
   try {
     try {
       return await command();
     } catch (error) {
       // Refused because of another extension's frame: the command never ran,
       // so after taking the frame out (and attaching again, if Chrome let go
-      // of the tab) it's sent once more. Cleanups and guarded checks never
-      // attach again.
+      // of the tab) it's sent once more, its guard asked again first.
+      // Cleanups never attach again.
       // Input is never sent twice, and nothing after Stop.
-      if (!restrictedFrameError(error) || options.guard || options.existingOnly || options.cleanup || method.startsWith("Input.")) throw error;
+      if (error instanceof Refused || !restrictedFrameError(error) || options.existingOnly || options.cleanup || method.startsWith("Input.")) throw error;
       if (halted) throw browserStopped();
       if (!await removeRestrictedFrames(tabId)) throw error;
       if (halted) throw browserStopped();
@@ -365,6 +386,11 @@ export async function send<T = any>(
       return await command();
     }
   } catch (error) {
+    if (error instanceof Refused) {
+      const reason = typeof error.reason === "object" && error.reason !== null ? error.reason : new ToolError("browser_stopped", String(error.reason));
+      refusals.add(reason);
+      throw reason;
+    }
     if (error instanceof ToolError) {
       if (error.code === "timeout") responsiveness.stalled(tabId);
       throw error;

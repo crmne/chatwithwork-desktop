@@ -8,20 +8,20 @@ import { test } from "node:test";
 import { chatFiles, sha256Hex } from "../src/direct/files.js";
 import { Limiter, NO_LIMITS } from "../src/direct/limits.js";
 import { handle, MAX_MESSAGE_BYTES, messageBytes, result } from "../src/direct/mcp.js";
-import { DEFAULTS, type Settings } from "../src/direct/settings.js";
+import { DEFAULTS, type Policy, type Settings } from "../src/direct/settings.js";
 import { CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
 import { ToolError } from "../src/errors.js";
 
 function environment(overrides: Partial<Settings> = {}, answer: (method: string, params: Record<string, unknown>) => unknown = () => ({}), limiter = new Limiter()) {
-  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const calls: { method: string; params: Record<string, unknown>; policy: Policy }[] = [];
   const settings: Settings = { ...DEFAULTS, sites: ["github.com"], changes: true, ...overrides };
   let stopped = false;
   const env: Environment = {
     settings: () => settings,
     stopped: () => stopped,
     limiter,
-    method: async (method, params) => {
-      calls.push({ method, params });
+    method: async (method, params, policy) => {
+      calls.push({ method, params, policy });
       return answer(method, params);
     },
   };
@@ -193,6 +193,20 @@ test("an upload hands the page its call's signal, which its deadline aborts", as
   assert.ok(signal instanceof AbortSignal);
   assert.equal(signal.aborted, true);
   assert.ok(code("page_error")(signal.reason));
+});
+
+test("an upload reads the sites as they are each time it looks, not as they were when it started", async () => {
+  const { env, calls } = environment({}, () => ({ dry_run: false, tab: 1, url: "https://github.com/", chosen: [] }));
+  env.files = chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) });
+  await callTool("browser_upload", await approvedUpload(), person, env);
+  const policy = calls.find((call) => call.method === "upload_bytes")!.policy;
+  assert.deepEqual(policy.sites, ["github.com"]);
+  assert.equal(policy.stopped, false);
+  // Taken off the list in the menu while the files were made.
+  env.settings().sites = [];
+  assert.deepEqual(policy.sites, []);
+  env.settings().enabled = false;
+  assert.equal(policy.stopped, true);
 });
 
 test("Stop or a site taken off the list while a request gets its token keeps it from going, checked right before it does", async () => {

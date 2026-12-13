@@ -18,12 +18,14 @@
 // Chrome hands files to pages for an extension only while its "Allow access
 // to file URLs" switch is on; without it, the refusal says how to turn it on.
 
-import { about, only, readableText, pageUploads, still, type Method, type Params, type Policy } from "./actions.js";
+import { about, allowedTab, only, readableText, pageUploads, still, type Method, type Params, type Policy } from "./actions.js";
 import { accepts, fileOrdinal, UPLOAD_WORDS } from "./accept.js";
 import { allowedChanges, described, dryRun, flag, point, pressAt, preview, settle, target, type Target } from "./changes.js";
 import { cleanUp, isolatedContext, nextEvent, send } from "./cdp.js";
 import { isSensitiveField, submitReason } from "./classify.js";
-import { ToolError } from "./errors.js";
+import { browserStopped, ToolError } from "./errors.js";
+import { resolveTab } from "./group.js";
+import { hostOfUrl, siteAllowed } from "./sites.js";
 import type { UploadMark } from "./upload-marks.js";
 
 const MAX_FILES = 10;
@@ -54,21 +56,26 @@ export interface BytesFile {
   bytes?: Uint8Array;
 }
 
+// The hand-over's last check, run as the debugger's guard of the command
+// that gives the page the files (cdp.ts): right before it goes, after every
+// wait on the way. It throws to keep the files from the page.
+type Ready = () => Promise<void>;
+
 // How the files reach the page: by path, which only the browser's file
 // access switch allows, or by bytes.
 interface Hand {
-  set(tabId: number, backendNodeId: number): Promise<void>;
-  drop(t: Target, location: { x: number; y: number }): Promise<void>;
+  set(tabId: number, backendNodeId: number, ready: Ready): Promise<void>;
+  drop(t: Target, location: { x: number; y: number }, ready: Ready): Promise<void>;
   needsFileAccess: boolean;
 }
 
 function byPath(files: UploadFile[]): Hand {
   return {
-    set: (tabId, backendNodeId) => setFiles(tabId, backendNodeId, files),
-    drop: async (t, location) => {
+    set: (tabId, backendNodeId, ready) => setFiles(tabId, backendNodeId, files, ready),
+    drop: async (t, location, ready) => {
       const data = { items: [], files: files.map((f) => f.path), dragOperationsMask: 1 };
       for (const type of ["dragEnter", "dragOver", "drop"]) {
-        await send(t.tabId, "Input.dispatchDragEvent", { type, ...location, data }).catch((error) => {
+        await send(t.tabId, "Input.dispatchDragEvent", { type, ...location, data }, { guard: ready }).catch((error) => {
           throw notAllowed(error) ? fileAccessOff() : error;
         });
       }
@@ -167,13 +174,14 @@ async function buildTransfer(tabId: number, contextId: number, holderId: string,
   return { contextId, transfer: built.result.objectId };
 }
 
-async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[], check: Check): Promise<void> {
+async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[], check: Check, ready: Ready): Promise<void> {
   check();
   const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId, executionContextId: contextId });
   try {
-    // The last moment the hand-over can still not happen.
+    // The last moment the hand-over can still not happen: checked before
+    // the command, and by its guard once nothing is left to wait for.
     check();
-    const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args });
+    const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args }, { guard: ready });
     if (result.exceptionDetails) throw new ToolError("page_error", "the page refused the files; nothing was uploaded");
   } finally {
     await release(tabId, object.objectId);
@@ -194,10 +202,10 @@ async function withTransfer(tabId: number, files: BytesFile[], check: Check, use
 
 function byBytes(files: BytesFile[], check: Check): Hand {
   return {
-    set: (tabId, backendNodeId) => withTransfer(tabId, files, check, (contextId, transfer) =>
-      onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }], check)),
-    drop: (t, location) => withTransfer(t.tabId, files, check, (contextId, transfer) =>
-      onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }], check)),
+    set: (tabId, backendNodeId, ready) => withTransfer(tabId, files, check, (contextId, transfer) =>
+      onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }], check, ready)),
+    drop: (t, location, ready) => withTransfer(t.tabId, files, check, (contextId, transfer) =>
+      onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }], check, ready)),
     needsFileAccess: false,
   };
 }
@@ -344,6 +352,31 @@ async function onNode<T>(tabId: number, backendNodeId: number, fn: string): Prom
   }
 }
 
+// The address of the document an element is in, a frame's own included.
+const DOCUMENT_URL = `function () { return String(this.ownerDocument?.URL ?? ""); }`;
+
+// The hand-over's last check (Ready) for the element `backendNodeId`: the
+// call still runs, actions are still allowed, and the tab and the document
+// the files go to are on sites the person allows, by the rules as they are
+// then (direct/files.ts hands a policy that reads the menu's as it is).
+function readyFor(tabId: number, backendNodeId: number, policy: Policy, check: Check): Ready {
+  return async () => {
+    check();
+    const tab = await resolveTab(tabId);
+    const url = await onNode<string>(tabId, backendNodeId, DOCUMENT_URL).catch(() => undefined);
+    // Nothing awaited from here to the command.
+    check();
+    if (policy.stopped) throw browserStopped();
+    allowedChanges(policy);
+    allowedTab(tab, policy);
+    // A frame of about:blank or srcdoc is the page's own, as its tab says.
+    const own = url !== undefined && /^about:/i.test(url);
+    if (url === undefined || (!own && !siteAllowed(url, policy.sites, policy.all_sites, policy.blocked_sites))) {
+      throw new ToolError("site_not_allowed", `${(url && hostOfUrl(url)) || "the page the files would go to"} isn't on the sites the person allowed for Chat with Work any more; nothing was uploaded`);
+    }
+  };
+}
+
 async function filesOf(tabId: number, backendNodeId: number): Promise<{ name: string; size: number }[] | null> {
   return (await onNode<{ name: string; size: number }[] | null>(tabId, backendNodeId, FILES_OF)) ?? null;
 }
@@ -352,8 +385,8 @@ function notAllowed(error: unknown): boolean {
   return error instanceof ToolError && /Not allowed/.test(error.message);
 }
 
-async function setFiles(tabId: number, backendNodeId: number, files: UploadFile[]): Promise<void> {
-  await send(tabId, "DOM.setFileInputFiles", { backendNodeId, files: files.map((f) => f.path) }).catch((error) => {
+async function setFiles(tabId: number, backendNodeId: number, files: UploadFile[], ready: Ready): Promise<void> {
+  await send(tabId, "DOM.setFileInputFiles", { backendNodeId, files: files.map((f) => f.path) }, { guard: ready }).catch((error) => {
     throw notAllowed(error) ? fileAccessOff() : error;
   });
 }
@@ -368,9 +401,10 @@ async function throughChooser(t: Target, policy: Policy, files: { name: string; 
   const opened = nextEvent<{ backendNodeId?: number; mode?: string }>(t.tabId, "Page.fileChooserOpened", CHOOSER_WAIT_MS);
   try {
     // The click tool's guarded press: nothing that appears on hover, or
-    // moves under the point, gets pressed instead.
+    // moves under the point, gets pressed instead; and nothing is pressed
+    // once the call ended, checked right before the press goes.
     check();
-    await pressAt(t, policy, surface, location);
+    await pressAt(t, policy, surface, location, 1, undefined, check);
     const event = await opened.event;
     if (!event) {
       throw new ToolError("page_error", "the button was pressed, but no file picker opened; nothing was uploaded. Read the page again");
@@ -392,7 +426,7 @@ async function throughChooser(t: Target, policy: Policy, files: { name: string; 
     allowedChanges(policy);
     check();
     await still(t.tabId, policy);
-    await hand.set(t.tabId, event.backendNodeId);
+    await hand.set(t.tabId, event.backendNodeId, readyFor(t.tabId, event.backendNodeId, policy, check));
     return event.backendNodeId;
   } finally {
     opened.cancel();
@@ -409,7 +443,7 @@ async function dropOn(t: Target, policy: Policy, hand: Hand, check: Check): Prom
   allowedChanges(policy);
   check();
   await still(t.tabId, policy);
-  await hand.drop(t, location);
+  await hand.drop(t, location, readyFor(t.tabId, t.backendNodeId, policy, check));
 }
 
 // What the page shows about the upload now: lines that name one of the
@@ -502,7 +536,7 @@ async function handOver(params: Params, policy: Policy, files: { name: string; s
   let input: number | undefined;
   if (field.kind === "field") {
     input = field.input!;
-    await hand.set(t.tabId, input);
+    await hand.set(t.tabId, input, readyFor(t.tabId, input, policy, check));
   } else if (field.kind === "button") {
     input = await throughChooser(t, policy, files, hand, check);
   } else {

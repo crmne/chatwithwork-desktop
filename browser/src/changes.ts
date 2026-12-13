@@ -17,7 +17,7 @@ import {
   type Params,
   type Policy,
 } from "./actions.js";
-import { callOn, cleanUp, evaluateInContext, isolatedContext, relatedNode, send, type SendOptions } from "./cdp.js";
+import { callOn, cleanUp, evaluateInContext, isolatedContext, refusedBeforeSending, relatedNode, send, type SendOptions } from "./cdp.js";
 import { isSensitiveField, plainClickable, purchaseReason, submitReason, type ElementFacts } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { openInGroup, resolveTab } from "./group.js";
@@ -724,15 +724,21 @@ const click: Method = async (params, policy) => {
 // Press `surface` of `t` at `location` once, as the click tool does: a
 // guard against a layout change during dispatch, a hover, then a recheck
 // that nothing now covers the point and the control is still ready before
-// the press. Never retried after the press is sent.
-export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>): Promise<void> {
+// the press. Never retried after the press is sent. `ready` is asked
+// right before each press goes, after every wait for the debugger (its
+// guard): it throws to keep the press from going. A press that went is
+// always released, after Stop or a refusal too.
+export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>, ready?: () => void): Promise<void> {
   const key = `__cwwPointer_${crypto.randomUUID()}`;
   const document = await mainDocument(t.tabId);
   const contextId = await isolatedContext(t.tabId);
   const obstruction = await callOn<string | null>(t.tabId, t.backendNodeId, INSTALL_POINTER_GUARD, [key, location], [surface]);
   if (obstruction) throw new ToolError("page_error", obstruction);
-  const mouse = (type: string, extra: object = {}) =>
-    send(t.tabId, "Input.dispatchMouseEvent", { type, ...location, button: "left", clickCount: 1, ...extra });
+  const mouse = (type: string, extra: object = {}, options: SendOptions = {}) =>
+    send(t.tabId, "Input.dispatchMouseEvent", { type, ...location, button: "left", clickCount: 1, ...extra }, options);
+  // The release of a press that may have reached the page: sent even after
+  // Stop, but only in the attachment the press went through.
+  const release = (count: number) => mouse("mouseReleased", { buttons: 0, clickCount: count }, { cleanup: true, existingOnly: true });
   try {
     await mouse("mouseMoved", { button: "none", clickCount: 0 });
     // Hover may reveal a menu/overlay. Recheck before pressing, and keep the
@@ -757,8 +763,14 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
         // And so can the first press.
         await beforePress?.(count);
       }
-      await mouse("mousePressed", { buttons: 1, clickCount: count });
-      await mouse("mouseReleased", { buttons: 0, clickCount: count });
+      try {
+        await mouse("mousePressed", { buttons: 1, clickCount: count }, ready ? { guard: ready } : {});
+      } catch (error) {
+        // A press that timed out may still have reached the page.
+        if (!refusedBeforeSending(error)) await release(count).catch(() => {});
+        throw error;
+      }
+      await release(count);
     }
     // Navigation destroys the old isolated context, which is normal after a
     // successful link click. A surviving guard reports intercepted events.
@@ -903,16 +915,17 @@ const type: Method = async (params, policy) => {
   const verified = await callOn<boolean>(t.tabId, t.backendNodeId, VALUE_MATCHES, [text, clear]).then((v) => v === true, () => undefined);
   const started = Date.now();
   if (submit) {
-    // An automatic Enter never pays, judged again right before it goes: the
-    // page may have renamed its button, or moved focus, as the text went in.
-    if (unlessPays) {
+    // An automatic Enter never pays, judged again right before it goes,
+    // after any wait for the debugger (the key's guard): the page may have
+    // renamed its button, or moved focus, as the text went in.
+    const judged = unlessPays ? async () => {
       const focusedStill = await callOn<boolean>(t.tabId, t.backendNodeId, HAS_FOCUS).catch(() => false);
       if (!focusedStill) throw new ToolError("page_error", "focus left the field as the text went in, so Enter wasn't pressed; look again");
       const now = { ...t, facts: await surfaceFacts(t.tabId, t.backendNodeId) };
       if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
-    }
+    } : undefined;
     const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter });
+    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
   }
   // Checked by reading the field back (before Enter could clear it).

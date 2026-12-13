@@ -19,7 +19,7 @@ import { ToolError } from "../errors.js";
 import { hostOfUrl, siteAllowed } from "../sites.js";
 import type { DirectConnection } from "./connection.js";
 import type { Definition } from "./definitions.js";
-import { autoApproves, policyOf } from "./settings.js";
+import { autoApproves, policyOf, type Policy } from "./settings.js";
 import { finish, type Answer, type CallDeadline, type Caller, type ChatFiles, type Environment, type Params } from "./tools.js";
 
 const TAB = "A tab's id from `browser_tabs`. Default: the group's tab used last.";
@@ -142,6 +142,20 @@ async function asDevice(device: Device, deadline: CallDeadline, failure: string,
   });
 }
 
+// The rules as they are each time the upload looks at them, not as they
+// were when it started: the person can take a site off the list, or stop,
+// while the files are fetched and made.
+function livePolicy(environment: Environment): Policy {
+  const now = () => policyOf(environment.settings(), environment.stopped());
+  return {
+    get sites() { return now().sites; },
+    get all_sites() { return now().all_sites; },
+    get blocked_sites() { return now().blocked_sites; },
+    get stopped() { return now().stopped; },
+    get changes() { return now().changes; },
+  };
+}
+
 // The bytes of one of the chat's files, as the grant names it, only if
 // they're exactly the size and SHA-256 the card showed.
 async function fetchChatFile(device: Device, file: ChatFile, deadline: CallDeadline, environment: Environment): Promise<Uint8Array> {
@@ -179,7 +193,7 @@ async function upload(device: Device, args: Params, environment: Environment, ca
   // before the page gets them.
   deadline.check();
   params.signal = deadline.signal;
-  const value = await environment.method("upload_bytes", params, policyOf(environment.settings(), environment.stopped())) as Record<string, unknown>;
+  const value = await environment.method("upload_bytes", params, livePolicy(environment)) as Record<string, unknown>;
   // The page took the files and then closed its tab or went to a site that
   // isn't allowed: the upload happened, and the answer says so with only
   // what the extension already gave (no address, nothing of the new page).

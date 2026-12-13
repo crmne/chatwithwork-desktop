@@ -582,18 +582,20 @@ const press: Method = async (params, policy) => {
     return { dry_run: true, ...about(now), ...what, ...shot };
   }
   sameAsShown(tabId, "press", params, before ? [before.backendNodeId] : []);
-  // Focus must not have moved since it was checked: read it again right
-  // before the key goes.
-  const last = await focused(tabId, policy);
-  if ((last?.backendNodeId ?? null) !== (before?.backendNodeId ?? null)) {
-    throw new ToolError("page_error", "focus moved since it was checked, so the key wasn't sent; look again");
-  }
-  // An automatic key never pays, judged again right before it goes.
-  if (unlessPays && (await pressPays(tabId, name, last)).purchase) throw new ToolError("needs_approval", PAYS_KEY);
+  // Focus must not have moved since it was checked, and an automatic key
+  // never pays: both judged again right before the key goes, after any wait
+  // for the debugger (the key's guard).
+  const ready = async () => {
+    const last = await focused(tabId, policy);
+    if ((last?.backendNodeId ?? null) !== (before?.backendNodeId ?? null)) {
+      throw new ToolError("page_error", "focus moved since it was checked, so the key wasn't sent; look again");
+    }
+    if (unlessPays && (await pressPays(tabId, name, last)).purchase) throw new ToolError("needs_approval", PAYS_KEY);
+  };
   const modifiers = shift ? 8 : 0;
   const base = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode, modifiers };
   const started = Date.now();
-  await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key.text ? { text: key.text } : {}) });
+  await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key.text ? { text: key.text } : {}) }, { guard: ready });
   await send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
   captures.delete(tabId);
   const settled = await after(tabId, policy, started) as { allowed?: boolean; closed?: boolean };

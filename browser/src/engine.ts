@@ -2,7 +2,7 @@
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
 import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, pressPays, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
-import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp.js";
+import { callOn, evaluate, isAttached, isHalted, relatedNode, send, type SendOptions } from "./cdp.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
@@ -62,7 +62,11 @@ async function outcomeOf(op: Operation): Promise<Outcome> {
   const until = Date.now() + OUTCOME_TOTAL_MS;
   const siteStillAllowed = () => siteAllowed(op.targetInfo.url ?? "", op.policy.sites, op.policy.all_sites, op.policy.blocked_sites);
   const guard = () => Date.now() < until && !isHalted() && !op.policy.stopped && op.policy.changes && siteStillAllowed();
-  const options = { guard };
+  // Every check sends only its own command, in the attachment the action
+  // used, never retried, and refused the moment `guard` says no.
+  const options: SendOptions = { existingOnly: true, noProbe: true, guard: () => {
+    if (!guard()) throw new ToolError("browser_stopped", "the check stopped: access changed or its time ran out");
+  } };
   const allowed = async () => guard()
     && await within(still(op.tab, op.policy).then(() => true, () => false), OUTCOME_CHECK_MS) === true
     && guard();
@@ -399,9 +403,13 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
     // too: focus the page moves after that is never followed.
     if (op.typedInto === undefined) op.typedInto = destination;
   }
-  // A policy update while the asynchronous checks ran wins before input.
-  if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
-  allowedChanges(op.policy);
+  // A policy update while the asynchronous checks ran wins before input,
+  // and again right before it goes, after any wait for the debugger.
+  const live = () => {
+    if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
+    allowedChanges(op.policy);
+  };
+  live();
   if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
     if (op.pressed) fail("action_already_dispatched", "A press was already sent. Read the page before another action.");
     op.pressed = true;
@@ -412,7 +420,7 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
   // A real pointer move reaches the page (hover) without counting as the action.
   if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
   if (dispatch && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") op.released = true;
-  const result = await send(op.tab, method, params);
+  const result = await send(op.tab, method, params, dispatch ? { guard: live } : {});
   if (method === "Runtime.releaseObject") op.interceptors.delete(params.objectId);
   if (interceptor && typeof result?.result?.objectId === "string") {
     const objectId = result.result.objectId;

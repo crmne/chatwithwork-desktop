@@ -218,6 +218,7 @@ test("uploads come from the chat's files and downloads go into them, each throug
   expect(server.uploads).toHaveLength(1);
   expect(server.uploads[0].body.toString()).toBe("numbers");
   expect(server.uploads[0].transfer).toBe("upload-1");
+
 });
 
 test("automatic actions type into what has focus, never press a key that pays, and an upload that leaves says it happened", async () => {
@@ -306,6 +307,36 @@ test("past the call's deadline, an upload stops before the page gets the files, 
   expect(late.structuredContent?.error?.code, JSON.stringify(late)).toBe("page_error");
   // Long enough for every step left to have run, had it gone on.
   await new Promise((resolve) => setTimeout(resolve, 8_000));
+  await page.evaluate("clearInterval(window.timer)");
+  await expect(page.locator("#got")).toHaveText("nothing");
+});
+
+test("a site taken off the list while an upload is handed over keeps the files from the page", async () => {
+  test.setTimeout(120_000);
+  const popup = await signIn();
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  await expect(popup.locator("#state-text")).toHaveText("Ready");
+
+  const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
+  const text = (await server.call("browser_read", { tab })).structuredContent.text as string;
+  const ref = /\[ref=(e\d+)\][^\n]*\[upload/.exec(text)?.[1] ?? /file.*\[ref=(e\d+)\]/i.exec(text)?.[1];
+  const page = context.pages().find((p) => p.url().endsWith("/slow-form"))!;
+
+  const bytes = Buffer.from("hello from the chat");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+  server.transfers.set("grant-gone", bytes);
+  // The file arrives, the page then answers each debugger command slowly,
+  // and the person takes the site off the list while the upload works.
+  server.transferHold = async () => {
+    await page.evaluate("busy()");
+    setTimeout(() => void popup.locator("#allowed").getByRole("button", { name: /^Remove / }).first().click(), 300);
+  };
+  const file = { name: "hello.txt", size: bytes.length, mime_type: "text/plain", sha256 };
+  const gone = await server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-gone" }] });
+  expect(gone.structuredContent?.error?.code, JSON.stringify(gone)).toBe("site_not_allowed");
   await page.evaluate("clearInterval(window.timer)");
   await expect(page.locator("#got")).toHaveText("nothing");
 });
