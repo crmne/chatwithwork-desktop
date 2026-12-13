@@ -258,13 +258,21 @@ async function download(device: Device, args: Params, environment: Environment, 
   // The person may have pressed Stop, or taken the site off the list, while
   // the file was fetched and hashed, or while the request got its token and
   // proof: it's sent only under the rules as they are right before it goes.
-  // One already accepted by Chat with Work can't be taken back.
+  // So may they have turned Ask before actions back on: an automatic call
+  // goes only while it's still off. One already accepted by Chat with Work
+  // can't be taken back.
   const url = checkSite(fetched.url, environment);
-  const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", () => checkSite(fetched.url, environment), "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
+  const ready = () => {
+    checkSite(fetched.url, environment);
+    if (automatic) checkAutomatic();
+  };
+  const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", ready, "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
     body: bytes as BodyInit,
     headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": sha256 },
   }, SAVED_UNKNOWN);
-  const answer = await response.json().catch(() => ({})) as Record<string, unknown>;
+  // A body that broke off after the headers, or isn't JSON, is no receipt:
+  // the file may be saved, under a path only Chat with Work knows.
+  const answer = await response.json().then((value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : null, () => null);
   // Stopped, or the site taken off the list, while Chat with Work kept it:
   // nothing more goes out, and the refusal doesn't claim the file wasn't
   // saved.
@@ -276,11 +284,17 @@ async function download(device: Device, args: Params, environment: Environment, 
     throw new ToolError("site_not_allowed", `${hostOfUrl(url) || "that page"} isn't on the sites the person allowed for Chat with Work in this browser any more; the file may already be in the chat's files`);
   }
   if (!response.ok) {
-    const code = answer.error === "exists" ? "conflict" : answer.error === "too_large" ? "too_large" : "unavailable";
-    throw new ToolError(code, typeof answer.error_description === "string" ? answer.error_description.slice(0, 300) : "Chat with Work didn't keep the file");
+    const refusal = answer ?? {};
+    const code = refusal.error === "exists" ? "conflict" : refusal.error === "too_large" ? "too_large" : "unavailable";
+    throw new ToolError(code, typeof refusal.error_description === "string" ? refusal.error_description.slice(0, 300) : "Chat with Work didn't keep the file");
+  }
+  // Kept, by its headers, but the receipt that says where was lost: the path
+  // asked for isn't necessarily the one Chat with Work chose, so none is made up.
+  if (!answer || typeof answer.path !== "string" || !answer.path || !Number.isSafeInteger(answer.size)) {
+    throw new ToolError("unavailable", `Chat with Work's answer was cut off. ${SAVED_UNKNOWN}`);
   }
   return finish("browser_download", {
-    dry_run: false, url, path: answer.path ?? args.name, size: answer.size ?? bytes.length,
+    dry_run: false, url, path: answer.path, size: answer.size,
     mime_type: typeof fetched.mime_type === "string" ? fetched.mime_type : null,
   }, url);
 }

@@ -309,3 +309,43 @@ test("a site taken off the list while Chat with Work kept the file is refused, w
   await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" }, person, env),
     (error: unknown) => code("site_not_allowed")(error) && /may already be in the chat's files/.test((error as Error).message));
 });
+
+test("an automatic download is never sent once Ask before actions is turned back on while it gets ready", async () => {
+  const posted: string[] = [];
+  const { env } = environment({ ask: false }, (_, params) => params.dry_run ? { dry_run: true, url: "https://github.com/a.pdf", name: "a.pdf" } : page());
+  env.files = chatFiles({
+    asDevice: async (_method: string, path: string, _init?: RequestInit, beforeSend?: () => void) => {
+      // The person turned Ask back on while the file was hashed and the
+      // request got its token and proof.
+      env.settings().ask = true;
+      beforeSend?.();
+      posted.push(path);
+      return new Response(JSON.stringify({ path: "a.pdf", size: 3 }), { status: 201 });
+    },
+  });
+  await assert.rejects(callTool("browser_download", download, automatic, env), code("needs_approval"));
+  assert.deepEqual(posted, []);
+
+  // The person's own approved call doesn't depend on the switch.
+  env.settings().ask = true;
+  const approved = await callTool("browser_download", download, person, env);
+  assert.equal(approved.value.path, "a.pdf");
+});
+
+test("a download kept by Chat with Work whose receipt was cut off says its outcome isn't known, never a path it made up", async () => {
+  for (const body of [new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("{\"pa")); controller.error(new TypeError("network error")); } }), "not json", "{}", "null"]) {
+    const { env } = environment({}, page);
+    env.files = chatFiles({
+      asDevice: async (_method: string, _path: string, _init?: RequestInit, beforeSend?: () => void) => {
+        beforeSend?.();
+        return new Response(body, { status: 201 });
+      },
+    });
+    await assert.rejects(callTool("browser_download", download, person, env), unknown("unavailable"));
+  }
+  // A receipt that came whole gives Chat with Work's own path and size.
+  const { env } = environment({}, page);
+  env.files = chatFiles({ asDevice: async () => new Response(JSON.stringify({ path: "a (2).pdf", size: 3 }), { status: 201 }) });
+  const saved = await callTool("browser_download", download, person, env);
+  assert.deepEqual([saved.value.path, saved.value.size], ["a (2).pdf", 3]);
+});
