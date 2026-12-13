@@ -248,7 +248,9 @@ function addSite(input: string, key: "sites" | "blocked_sites"): void {
   $("site-problem").textContent = entry ? "" : "Type a site like github.com, or an address like http://localhost:3000.";
   if (!entry || !current?.settings) return;
   field.value = "";
-  if (!current.settings[key].includes(entry)) void change({ add: { [key]: entry } });
+  // Sent even when the menu still lists it: a removal on its way may take
+  // it off first, and the background drops an add of what's already there.
+  void change({ add: { [key]: entry } });
 }
 $("allow").addEventListener("click", () => addSite("allow-input", "sites"));
 $("block").addEventListener("click", () => addSite("block-input", "blocked_sites"));

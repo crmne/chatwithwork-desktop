@@ -584,6 +584,7 @@ test("a menu change applies to the settings as they are, so two presses close to
   assert.equal(both.changes, true);
   assert.deepEqual(both.sites, ["github.com", "example.com"]);
   assert.deepEqual(applyChange(both, { remove: { sites: "github.com" } }).sites, ["example.com"]);
+  assert.deepEqual(applyChange(both, { add: { sites: "github.com" } }).sites, ["github.com", "example.com"], "an add of a listed site, which the menu sends anyway, changes nothing");
   assert.deepEqual(applyChange(both, { add: { sites: "*.evil" }, enabled: "yes", sites: [] }), both, "nothing else, and nothing malformed");
   assert.deepEqual(start.sites, ["github.com"], "the settings it started from are left alone");
 });
