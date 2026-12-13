@@ -30,6 +30,11 @@ test.beforeEach(async () => {
     "/leaves": `<title>Leaves</title><label>Attach <input type=file id=f></label>
       <script>document.getElementById("f").addEventListener("change", () => { location.href = location.href.replace("127.0.0.1", "localhost"); });</script>`,
     "/pay": `<title>Checkout</title><input id=coupon aria-label=Coupon><button id=pay onclick="document.title = 'Paid'">Pay €10</button>`,
+    // Answers the debugger slowly once busy() starts: each command waits
+    // for a stretch of script to end.
+    "/slow-form": `<title>Slow form</title><label>Attach <input type=file id=f></label><p id=got>nothing</p>
+      <script>document.getElementById("f").addEventListener("change", (e) => { document.getElementById("got").textContent = e.target.files[0].name; });
+      window.busy = () => { window.timer = setInterval(() => { const end = performance.now() + 400; while (performance.now() < end); }, 0); };</script>`,
     "/checkout": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = 'Paid'"><input type=email aria-label=Email><button>Pay $10</button></form>`,
   });
   // Desktop's host, registered in this profile, exits without a word, as an
@@ -272,3 +277,35 @@ test("automatic actions type into what has focus, never press a key that pays, a
   expect(done.structuredContent.files).toEqual([{ name: "hello.txt", size: 5, mime_type: "text/plain" }]);
 });
 
+test("past the call's deadline, an upload stops before the page gets the files, however far it got", async () => {
+  test.setTimeout(120_000);
+  const popup = await signIn();
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  await expect(popup.locator("#state-text")).toHaveText("Ready");
+
+  const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
+  const text = (await server.call("browser_read", { tab })).structuredContent.text as string;
+  const ref = /\[ref=(e\d+)\][^\n]*\[upload/.exec(text)?.[1] ?? /file.*\[ref=(e\d+)\]/i.exec(text)?.[1];
+  const page = context.pages().find((p) => p.url().endsWith("/slow-form"))!;
+
+  const bytes = Buffer.from("hello from the chat");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+  server.transfers.set("grant-slow", bytes);
+  // The file arrives two seconds before the call's 18, and the page then
+  // answers each debugger command slowly: handing it over takes longer than
+  // what's left.
+  server.transferHold = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 16_000));
+    await page.evaluate("busy()");
+  };
+  const file = { name: "hello.txt", size: bytes.length, mime_type: "text/plain", sha256 };
+  const late = await server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-slow" }] });
+  expect(late.structuredContent?.error?.code, JSON.stringify(late)).toBe("page_error");
+  // Long enough for every step left to have run, had it gone on.
+  await new Promise((resolve) => setTimeout(resolve, 8_000));
+  await page.evaluate("clearInterval(window.timer)");
+  await expect(page.locator("#got")).toHaveText("nothing");
+});

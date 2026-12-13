@@ -176,3 +176,21 @@ test("an automatic typing that ends with Enter is refused when Enter would pay, 
   await callTool("browser_type", { tab: 1, text: "rust", submit: true }, person, quiet.env);
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
 });
+
+test("an upload hands the page its call's signal, which its deadline aborts", async () => {
+  let signal: AbortSignal | undefined;
+  const { env } = environment({}, async (_, params) => {
+    signal = params.signal as AbortSignal;
+    await tick(100);
+    return { dry_run: false, tab: 1, url: "https://github.com/", chosen: [] };
+  });
+  const deadline = new CallDeadline(30);
+  try {
+    await assert.rejects(deadline.race(chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) }).call("browser_upload", await approvedUpload(), env, person, deadline)), code("page_error"));
+  } finally {
+    deadline.end();
+  }
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, true);
+  assert.ok(code("page_error")(signal.reason));
+});

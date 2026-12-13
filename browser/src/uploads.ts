@@ -77,6 +77,20 @@ function byPath(files: UploadFile[]): Hand {
   };
 }
 
+// Throws once the call that asked for the upload has ended (its deadline,
+// or Stop), so no step that hasn't started yet starts. What's already made
+// is still released.
+type Check = () => void;
+
+const NO_CHECK: Check = () => {};
+
+function checkOf(signal: AbortSignal | undefined): Check {
+  return () => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof ToolError ? signal.reason : new ToolError("browser_stopped", "the upload was stopped; nothing more was handed to the page");
+  };
+}
+
 // Base64 in pieces small enough for one debugger message.
 const CHUNK_BYTES = 3 * 1024 * 1024;
 
@@ -110,15 +124,17 @@ function base64(bytes: Uint8Array): string {
 // The files as a DataTransfer in the extension's own world of the page,
 // whose objects the page's scripts can't reach or change. Returns its id
 // there and the world's.
-async function transferOf(tabId: number, files: BytesFile[]): Promise<{ contextId: number; transfer: string }> {
+async function transferOf(tabId: number, files: BytesFile[], check: Check): Promise<{ contextId: number; transfer: string }> {
+  check();
   const contextId = await isolatedContext(tabId);
+  check();
   const holder = await send<{ result: { objectId: string } }>(tabId, "Runtime.evaluate", { expression: "[]", contextId, returnByValue: false });
   const holderId = holder.result.objectId;
   // The page keeps a remote object alive until it's released, and the holder
   // keeps every chunk: released once the files are made, or the upload
   // failed, so uploads on one page don't pile up its memory.
   try {
-    return await buildTransfer(tabId, contextId, holderId, files);
+    return await buildTransfer(tabId, contextId, holderId, files, check);
   } finally {
     await release(tabId, holderId);
   }
@@ -128,11 +144,12 @@ async function release(tabId: number, objectId: string): Promise<void> {
   await send(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
 }
 
-async function buildTransfer(tabId: number, contextId: number, holderId: string, files: BytesFile[]): Promise<{ contextId: number; transfer: string }> {
+async function buildTransfer(tabId: number, contextId: number, holderId: string, files: BytesFile[], check: Check): Promise<{ contextId: number; transfer: string }> {
   for (const [index, file] of files.entries()) {
     const bytes = file.bytes;
     if (!bytes || bytes.length !== file.size) throw new ToolError("conflict", "a file isn't the one approved; nothing was uploaded");
     for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
+      check();
       await send(tabId, "Runtime.callFunctionOn", {
         objectId: holderId,
         functionDeclaration: "function (index, chunk) { (this[index] = this[index] || []).push(chunk); }",
@@ -140,6 +157,7 @@ async function buildTransfer(tabId: number, contextId: number, holderId: string,
       });
     }
   }
+  check();
   const built = await send<{ result: { objectId: string }; exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", {
     objectId: holderId,
     functionDeclaration: BUILD_FILES,
@@ -149,9 +167,12 @@ async function buildTransfer(tabId: number, contextId: number, holderId: string,
   return { contextId, transfer: built.result.objectId };
 }
 
-async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[]): Promise<void> {
+async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[], check: Check): Promise<void> {
+  check();
   const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId, executionContextId: contextId });
   try {
+    // The last moment the hand-over can still not happen.
+    check();
     const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args });
     if (result.exceptionDetails) throw new ToolError("page_error", "the page refused the files; nothing was uploaded");
   } finally {
@@ -162,8 +183,8 @@ async function onNodeWith(tabId: number, backendNodeId: number, contextId: numbe
 // Hand the files over as a DataTransfer, released once the page has them
 // (the field or the drop keeps its own reference to the files), or the
 // hand-over failed.
-async function withTransfer(tabId: number, files: BytesFile[], use: (contextId: number, transfer: string) => Promise<void>): Promise<void> {
-  const { contextId, transfer } = await transferOf(tabId, files);
+async function withTransfer(tabId: number, files: BytesFile[], check: Check, use: (contextId: number, transfer: string) => Promise<void>): Promise<void> {
+  const { contextId, transfer } = await transferOf(tabId, files, check);
   try {
     await use(contextId, transfer);
   } finally {
@@ -171,12 +192,12 @@ async function withTransfer(tabId: number, files: BytesFile[], use: (contextId: 
   }
 }
 
-function byBytes(files: BytesFile[]): Hand {
+function byBytes(files: BytesFile[], check: Check): Hand {
   return {
-    set: (tabId, backendNodeId) => withTransfer(tabId, files, (contextId, transfer) =>
-      onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }])),
-    drop: (t, location) => withTransfer(t.tabId, files, (contextId, transfer) =>
-      onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }])),
+    set: (tabId, backendNodeId) => withTransfer(tabId, files, check, (contextId, transfer) =>
+      onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }], check)),
+    drop: (t, location) => withTransfer(t.tabId, files, check, (contextId, transfer) =>
+      onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }], check)),
     needsFileAccess: false,
   };
 }
@@ -340,13 +361,15 @@ async function setFiles(tabId: number, backendNodeId: number, files: UploadFile[
 // Press the page's own button with the file chooser intercepted, and give
 // the field that asked the files. The chooser is intercepted only for this
 // one press, so the person's own pickers in the tab are left alone.
-async function throughChooser(t: Target, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand): Promise<number> {
+async function throughChooser(t: Target, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand, check: Check): Promise<number> {
   const { surface, ...location } = await point(t, policy);
+  check();
   await send(t.tabId, "Page.setInterceptFileChooserDialog", { enabled: true });
   const opened = nextEvent<{ backendNodeId?: number; mode?: string }>(t.tabId, "Page.fileChooserOpened", CHOOSER_WAIT_MS);
   try {
     // The click tool's guarded press: nothing that appears on hover, or
     // moves under the point, gets pressed instead.
+    check();
     await pressAt(t, policy, surface, location);
     const event = await opened.event;
     if (!event) {
@@ -367,6 +390,7 @@ async function throughChooser(t: Target, policy: Policy, files: { name: string; 
     for (let i = 0; i + 1 < list.length; i += 2) attrs[list[i].toLowerCase()] = list[i + 1];
     checkAgainst({ kind: "field", label: "", accept: attrs.accept || undefined, multiple: event.mode !== "selectSingle" }, files);
     allowedChanges(policy);
+    check();
     await still(t.tabId, policy);
     await hand.set(t.tabId, event.backendNodeId);
     return event.backendNodeId;
@@ -379,10 +403,11 @@ async function throughChooser(t: Target, policy: Policy, files: { name: string; 
 }
 
 // Drop the files on the element, as if dragged there from the computer.
-async function dropOn(t: Target, policy: Policy, hand: Hand): Promise<void> {
+async function dropOn(t: Target, policy: Policy, hand: Hand, check: Check): Promise<void> {
   const { surface, ...location } = await point(t, policy);
   void surface;
   allowedChanges(policy);
+  check();
   await still(t.tabId, policy);
   await hand.drop(t, location);
 }
@@ -409,17 +434,22 @@ const upload: Method = async (params: Params, policy: Policy) => {
 };
 
 // The same upload with bytes the extension holds (BytesFile), for the
-// direct connection only: never a method the daemon can call.
+// direct connection only: never a method the daemon can call. `signal` is
+// the call's own (direct/tools.ts's CallDeadline): once it's aborted, no
+// further step starts, and the page is never handed the files.
 const uploadBytes: Method = async (params: Params, policy: Policy) => {
-  only(params, ["tab", "ref", "files", "drop", "dry_run"]);
+  only(params, ["tab", "ref", "files", "drop", "dry_run", "signal"]);
   allowedChanges(policy);
+  if (params.signal !== undefined && !(params.signal instanceof AbortSignal)) throw new ToolError("invalid_argument", "signal must be an AbortSignal");
+  const check = checkOf(params.signal as AbortSignal | undefined);
   const files = checkBytesFiles(params.files, dryRun(params));
-  return handOver(params, policy, files, byBytes(files));
+  return handOver(params, policy, files, byBytes(files, check), check);
 };
 
-async function handOver(params: Params, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand): Promise<unknown> {
+async function handOver(params: Params, policy: Policy, files: { name: string; size: number; mime_type: string }[], hand: Hand, check: Check = NO_CHECK): Promise<unknown> {
   const drop = flag(params, "drop", false);
   const dry = dryRun(params);
+  check();
   const t = await target(params, policy);
   if (isSensitiveField(t.facts)) {
     throw new ToolError(
@@ -432,6 +462,7 @@ async function handOver(params: Params, policy: Policy, files: { name: string; s
     field.disabled = true;
   }
   checkAgainst(field, files);
+  check();
   // A button that may send something isn't pressed to pick a file.
   // Named for uploading is what it's for; any other reason still refuses.
   if (field.kind === "button") {
@@ -465,6 +496,7 @@ async function handOver(params: Params, policy: Policy, files: { name: string; s
     return { dry_run: true, ...about(now), ...what, ...shot };
   }
   allowedChanges(policy);
+  check();
   await still(t.tabId, policy);
   const started = Date.now();
   let input: number | undefined;
@@ -472,9 +504,9 @@ async function handOver(params: Params, policy: Policy, files: { name: string; s
     input = field.input!;
     await hand.set(t.tabId, input);
   } else if (field.kind === "button") {
-    input = await throughChooser(t, policy, files, hand);
+    input = await throughChooser(t, policy, files, hand, check);
   } else {
-    await dropOn(t, policy, hand);
+    await dropOn(t, policy, hand, check);
   }
   // The page holds what was approved, by name and size.
   let chosen: { name: string; size: number }[] = [];

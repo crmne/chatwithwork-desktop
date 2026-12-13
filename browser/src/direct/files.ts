@@ -164,8 +164,11 @@ async function upload(device: Device, args: Params, environment: Environment, ca
     for (const file of files) bytes.push(await fetchChatFile(device, file, deadline));
     params.files = files.map(({ name, size, mime_type }, index) => ({ name, size, mime_type, bytes: bytes[index] }));
   }
-  // Past the deadline, or after Stop, the page is never handed the files.
+  // Past the deadline, or after Stop, the page is never handed the files:
+  // the upload looks at the call's signal before each step, and last right
+  // before the page gets them.
   deadline.check();
+  params.signal = deadline.signal;
   const value = await environment.method("upload_bytes", params, policyOf(environment.settings(), environment.stopped())) as Record<string, unknown>;
   // The page took the files and then closed its tab or went to a site that
   // isn't allowed: the upload happened, and the answer says so with only

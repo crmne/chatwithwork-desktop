@@ -57,6 +57,8 @@ export class FakeServer {
   subscribed = false;
   received: any[] = [];
   transfers = new Map<string, Buffer>();
+  // Awaited before a chat's file is handed out, to answer it late.
+  transferHold: (() => Promise<void>) | null = null;
   uploads: { transfer: string; body: Buffer; sha256: string }[] = [];
   private buffer = Buffer.alloc(0);
   private waiting = new Map<number, (message: any) => void>();
@@ -147,6 +149,7 @@ export class FakeServer {
         this.asDevice(request);
         const bytes = this.transfers.get(decodeURIComponent(transfer[1]));
         if (!bytes) return this.json(response, 404, { error: "not_found" });
+        await this.transferHold?.();
         response.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(bytes.length) }).end(bytes);
         return;
       }
