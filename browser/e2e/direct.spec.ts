@@ -32,6 +32,9 @@ test.beforeEach(async () => {
     channel: "chromium",
     headless: process.env.HEADED !== "1",
     args: [NO_HOSTED_SERVICE, `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+    // Real scrollbars, as people's browsers draw them, so the menu's width is
+    // checked with one.
+    ignoreDefaultArgs: ["--hide-scrollbars"],
   });
 });
 
@@ -136,6 +139,13 @@ test("signs in from its menu, connects with its proof as subprotocols, and serve
   expect(stopped.structuredContent.error.code).toBe("browser_stopped");
   await popup.locator("#resume").click();
   await expect(popup.locator("#activity")).toContainText("read");
+  // Signed in, the menu is taller than a 320 by 500 window: it scrolls down,
+  // never sideways.
+  await popup.setViewportSize({ width: 320, height: 500 });
+  const width = await popup.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, height: document.documentElement.scrollHeight }));
+  expect(width.height).toBeGreaterThan(500);
+  expect(width.client).toBeLessThan(320);
+  expect(width.scroll).toBeLessThanOrEqual(width.client);
   // The menu as people see it, for review (SHOTS=<folder>).
   if (process.env.SHOTS) {
     for (const scheme of ["light", "dark"] as const) {
