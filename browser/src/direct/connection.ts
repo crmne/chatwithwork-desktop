@@ -124,8 +124,12 @@ export class DirectConnection {
   // The account's writes and removals, one after another (`store`), so a
   // removal never lands before a write it should undo.
   private storing: Promise<unknown> = Promise.resolve();
-  // Signing out is removing the account and key: meanwhile there's none.
+  // Signing out is removing the account and key: meanwhile there's none,
+  // and after a removal that failed too, until one succeeds.
   private leaving = false;
+  // Whether the connection was on when signing out began, to be on again
+  // once it's done; Desktop taking over meanwhile (`stop`) clears it.
+  private resumeAfterLeaving = false;
   // The redemption on its way, if any. A cancelled one may still write its
   // account and then take it back; a reconnect waits for it to end first,
   // since taking the account back can't close a socket opened with it.
@@ -166,6 +170,11 @@ export class DirectConnection {
   // opened) is dropped when it arrives.
   stop(): void {
     this.active = false;
+    this.resumeAfterLeaving = false;
+    this.teardown();
+  }
+
+  private teardown(): void {
     this.generation++;
     this.connecting = null;
     clearTimeout(this.retry);
@@ -238,24 +247,36 @@ export class DirectConnection {
   // Until the account and key are gone it stays inactive and counts as signed
   // out: an alarm's wake meanwhile would read the old account, refresh it and
   // write it back behind the removal. It's ready to sign in again after,
-  // unless Desktop took over meanwhile.
+  // unless Desktop took over meanwhile. When the removal fails, the account
+  // and key are still stored: it stays off and signed out here, saying so
+  // with Sign out still offered, since being on again would let the next
+  // alarm connect the account the person meant to leave.
   async signOut(): Promise<void> {
-    const wasActive = this.active;
-    this.stop();
-    const generation = this.generation;
+    // A second try after one that failed finds it off already, and keeps
+    // what the first found.
+    if (this.active) this.resumeAfterLeaving = true;
+    this.active = false;
+    this.teardown();
     this.accessToken = null;
     this.leaving = true;
     try {
       await this.store(() => chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]));
       await forgetKey();
-    } finally {
-      this.leaving = false;
-      if (wasActive && generation === this.generation) this.active = true;
+    } catch (error) {
+      this.set({ status: "offline", userCode: undefined, message: `Couldn't sign out (${String((error as Error)?.message ?? error).slice(0, 120)}). Sign out again.` });
+      return;
     }
+    this.leaving = false;
+    if (this.resumeAfterLeaving) this.active = true;
+    this.resumeAfterLeaving = false;
     this.set({ status: "signed_out", organization: undefined, userCode: undefined, message: "" });
   }
 
+  // Polls for `pairing` only while it's still the current one: a pairing
+  // that was cancelled or replaced while it opened its approval tab never
+  // clears the newer one's poll.
   private poll(pairing: StoredPairing, generation: number): void {
+    if (!this.active || generation !== this.generation) return;
     clearTimeout(this.polling);
     this.polling = setTimeout(() => {
       const done: Promise<void> = this.redeem(pairing, generation).finally(() => {

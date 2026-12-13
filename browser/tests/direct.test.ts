@@ -813,3 +813,55 @@ test("a file request never goes once Desktop took over while it was getting read
   await quiet();
   assert.deepEqual(world.requests, ["/desktop/token refresh_token"]);
 });
+
+test("a sign-out whose removal fails stays off and says so: no alarm connects the account, and Sign out again finishes it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let failures = 1;
+  const world = browser(() => json(TOKENS), {
+    storage: (operation, keys) => operation === "remove" && keys.includes("directAccount") && failures-- > 0 ? Promise.reject(new Error("disk full")) : undefined,
+  });
+  await signedIn(world);
+  await world.connection.start();
+  await settle(() => world.sockets.length === 1);
+  await world.connection.signOut();
+  assert.ok(world.storage.directAccount, "the account is still stored");
+  assert.equal(world.connection.snapshot().status, "offline", "Sign out is still offered");
+  assert.match(world.connection.snapshot().message, /Couldn't sign out .*Sign out again/);
+  await world.connection.wake();
+  await quiet();
+  assert.equal(world.sockets.length, 1, "no socket with the account the person signed out of");
+  assert.equal(world.requests.length, 1, "no refresh with it either");
+
+  await world.connection.signOut();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  // On again, as it was before signing out began.
+  await signedIn(world);
+  await world.connection.wake();
+  await settle(() => world.sockets.length === 2);
+  world.connection.stop();
+});
+
+test("a pairing cancelled while it opened its approval tab never takes over the newer pairing's poll", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400));
+  const firstTab = held<void>();
+  let tabs = 0;
+  (globalThis as unknown as { chrome: { tabs: { create: () => Promise<unknown> } } }).chrome.tabs.create = async () => {
+    if (++tabs === 1) await firstTab.promise;
+    return {};
+  };
+  await world.connection.start();
+  await world.connection.signIn();
+  await settle(() => tabs === 1);
+  await world.connection.cancelPairing();
+  await world.connection.signIn();
+  await settle(() => tabs === 2);
+  await quiet();
+  firstTab.release();
+  await quiet();
+  t.mock.timers.tick(5_000);
+  await settle(() => world.requests.some((request) => request.startsWith("/desktop/token ")));
+  assert.equal(world.connection.snapshot().status, "pairing");
+  world.connection.stop();
+});
