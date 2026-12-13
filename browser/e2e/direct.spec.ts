@@ -50,8 +50,10 @@ test.beforeEach(async () => {
     channel: "chromium",
     headless: process.env.HEADED !== "1",
     args: [NO_HOSTED_SERVICE, `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
-    // Real scrollbars, as people's browsers draw them, so the menu's width is
-    // checked with one.
+    // Scrollbars as the host draws them, so the menu's width is checked with
+    // one: headless Chromium's classic scrollbar takes 15px from the page;
+    // a headed run on a host with overlay scrollbars takes none, and the
+    // check holds either way.
     ignoreDefaultArgs: ["--hide-scrollbars"],
   });
 });
@@ -162,7 +164,6 @@ test("signs in from its menu, connects with its proof as subprotocols, and serve
   await popup.setViewportSize({ width: 320, height: 500 });
   const width = await popup.evaluate(() => ({ scroll: document.documentElement.scrollWidth, client: document.documentElement.clientWidth, height: document.documentElement.scrollHeight }));
   expect(width.height).toBeGreaterThan(500);
-  expect(width.client).toBeLessThan(320);
   expect(width.scroll).toBeLessThanOrEqual(width.client);
   // The menu as people see it, for review (SHOTS=<folder>).
   if (process.env.SHOTS) {
