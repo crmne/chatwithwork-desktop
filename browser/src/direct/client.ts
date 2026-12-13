@@ -68,11 +68,14 @@ export class ServerClient {
 
   // A request as the device, with its access token: fetching a chat's file
   // or sending one into a chat. The answer is the raw response.
-  async asDevice(method: string, path: string, accessToken: string, init: RequestInit = {}): Promise<Response> {
+  // `beforeSend` runs right before it's dispatched, nothing awaited in
+  // between, and throws to keep it from going.
+  async asDevice(method: string, path: string, accessToken: string, init: RequestInit = {}, beforeSend?: () => void): Promise<Response> {
     const url = this.url(path);
     const headers = new Headers(init.headers);
     headers.set("Authorization", `DPoP ${accessToken}`);
     headers.set("DPoP", await proof(this.key, method, url, { accessToken }));
+    beforeSend?.();
     return this.fetcher(url, { ...init, method, headers, credentials: "omit", redirect: "error", cache: "no-store" });
   }
 

@@ -75,9 +75,12 @@ interface ChatFile {
   transfer?: string;
 }
 
-// What a request as the device needs from the connection.
+// What a request as the device needs from the connection. `beforeSend`
+// runs right before the request is dispatched, after its token and proof
+// are ready, with nothing awaited in between: it throws to keep it from
+// going at all.
 export interface Device {
-  asDevice(method: string, path: string, init?: RequestInit): Promise<Response>;
+  asDevice(method: string, path: string, init?: RequestInit, beforeSend?: () => void): Promise<Response>;
 }
 
 export function chatFiles(device: Device | DirectConnection): ChatFiles {
@@ -123,20 +126,27 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 }
 
 // A request as the device inside the call: dropped when the call ends
-// (its deadline, or Stop), and never started once it has.
-async function asDevice(device: Device, deadline: CallDeadline, failure: string, method: string, path: string, init: RequestInit = {}): Promise<Response> {
-  deadline.check();
-  return device.asDevice(method, path, { ...init, signal: deadline.signal }).catch(() => {
+// (its deadline, or Stop), and never started once it has. `ready` checks the
+// rules as they are right before it goes (Stop, the site), since the call's
+// own watch of Stop looks only every so often.
+async function asDevice(device: Device, deadline: CallDeadline, failure: string, ready: () => void, method: string, path: string, init: RequestInit = {}): Promise<Response> {
+  const go = () => {
     deadline.check();
+    ready();
+  };
+  go();
+  return device.asDevice(method, path, { ...init, signal: deadline.signal }, go).catch((error) => {
+    deadline.check();
+    if (error instanceof ToolError) throw error;
     throw new ToolError("unavailable", failure);
   });
 }
 
 // The bytes of one of the chat's files, as the grant names it, only if
 // they're exactly the size and SHA-256 the card showed.
-async function fetchChatFile(device: Device, file: ChatFile, deadline: CallDeadline): Promise<Uint8Array> {
+async function fetchChatFile(device: Device, file: ChatFile, deadline: CallDeadline, environment: Environment): Promise<Uint8Array> {
   const failure = "couldn't fetch the file from Chat with Work; nothing was uploaded";
-  const response = await asDevice(device, deadline, failure, "GET", `/desktop/chat_file_transfers/${encodeURIComponent(file.transfer!)}`);
+  const response = await asDevice(device, deadline, failure, () => checkStopped(environment), "GET", `/desktop/chat_file_transfers/${encodeURIComponent(file.transfer!)}`);
   if (!response.ok) throw new ToolError("conflict", `Chat with Work no longer hands out ${file.name} for this upload; ask again`);
   const declared = Number(response.headers.get("content-length") ?? "0");
   if (declared > file.size) throw new ToolError("conflict", `${file.name} isn't the file approved; nothing was uploaded`);
@@ -161,7 +171,7 @@ async function upload(device: Device, args: Params, environment: Environment, ca
   if (!dry) {
     environment.limiter.checkChange();
     const bytes: Uint8Array[] = [];
-    for (const file of files) bytes.push(await fetchChatFile(device, file, deadline));
+    for (const file of files) bytes.push(await fetchChatFile(device, file, deadline, environment));
     params.files = files.map(({ name, size, mime_type }, index) => ({ name, size, mime_type, bytes: bytes[index] }));
   }
   // Past the deadline, or after Stop, the page is never handed the files:
@@ -221,20 +231,24 @@ async function download(device: Device, args: Params, environment: Environment, 
   const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
   const sha256 = await sha256Hex(bytes);
   // The person may have pressed Stop, or taken the site off the list, while
-  // the file was fetched and hashed: it's sent only under the rules as they
-  // are now, and a Stop pressed while the request waits for its token drops
-  // it before it starts (the call's signal). One already accepted by Chat
-  // with Work can't be taken back.
+  // the file was fetched and hashed, or while the request got its token and
+  // proof: it's sent only under the rules as they are right before it goes.
+  // One already accepted by Chat with Work can't be taken back.
   const url = checkSite(fetched.url, environment);
-  const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
+  const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", () => checkSite(fetched.url, environment), "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
     body: bytes as BodyInit,
     headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": sha256 },
   });
   const answer = await response.json().catch(() => ({})) as Record<string, unknown>;
-  // Stopped while Chat with Work kept it: nothing more goes out, and the
-  // refusal doesn't claim the file wasn't saved.
+  // Stopped, or the site taken off the list, while Chat with Work kept it:
+  // nothing more goes out, and the refusal doesn't claim the file wasn't
+  // saved.
   if (environment.stopped() || !environment.settings().enabled) {
     throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser; the file may already be in the chat's files");
+  }
+  const settings = environment.settings();
+  if (!siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) {
+    throw new ToolError("site_not_allowed", `${hostOfUrl(url) || "that page"} isn't on the sites the person allowed for Chat with Work in this browser any more; the file may already be in the chat's files`);
   }
   if (!response.ok) {
     const code = answer.error === "exists" ? "conflict" : answer.error === "too_large" ? "too_large" : "unavailable";

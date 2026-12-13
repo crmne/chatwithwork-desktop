@@ -321,11 +321,11 @@ export class DirectConnection {
   }
 
   // A request as the device, for the chat's files (files.ts).
-  async asDevice(method: string, path: string, init: RequestInit = {}): Promise<Response> {
+  async asDevice(method: string, path: string, init: RequestInit = {}, beforeSend?: () => void): Promise<Response> {
     const account = await this.account();
     const key = await storedKey();
     if (!account || !key) throw new Error("not signed in");
-    return new ServerClient(account.server, key).asDevice(method, path, await this.liveToken(account, key, this.generation), init);
+    return new ServerClient(account.server, key).asDevice(method, path, await this.liveToken(account, key, this.generation), init, beforeSend);
   }
 
   // One attempt at a time: a call while one is on its way (the alarm's wake

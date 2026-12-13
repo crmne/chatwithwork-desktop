@@ -194,3 +194,37 @@ test("an upload hands the page its call's signal, which its deadline aborts", as
   assert.equal(signal.aborted, true);
   assert.ok(code("page_error")(signal.reason));
 });
+
+test("Stop or a site taken off the list while a request gets its token keeps it from going, checked right before it does", async () => {
+  for (const change of ["stop", "site"] as const) {
+    const posted: string[] = [];
+    const { env, stop } = environment({}, () => ({ url: "https://github.com/a.pdf", name: "a.pdf", mime_type: "application/pdf", data: btoa("abc") }));
+    env.files = chatFiles({
+      asDevice: async (_method: string, path: string, _init?: RequestInit, beforeSend?: () => void) => {
+        // The token is ready and the proof signed; the person acted in that
+        // time, and the call's own watch hasn't looked yet.
+        if (change === "stop") stop();
+        else env.settings().sites = [];
+        beforeSend?.();
+        posted.push(path);
+        return new Response(JSON.stringify({ path: "a.pdf", size: 3 }), { status: 201 });
+      },
+    });
+    await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" }, person, env),
+      code(change === "stop" ? "browser_stopped" : "site_not_allowed"));
+    assert.deepEqual(posted, []);
+  }
+});
+
+test("a site taken off the list while Chat with Work kept the file is refused, without claiming nothing was saved", async () => {
+  const { env } = environment({}, () => ({ url: "https://github.com/a.pdf", name: "a.pdf", mime_type: "application/pdf", data: btoa("abc") }));
+  env.files = chatFiles({
+    asDevice: async (_method: string, _path: string, _init?: RequestInit, beforeSend?: () => void) => {
+      beforeSend?.();
+      env.settings().sites = [];
+      return new Response(JSON.stringify({ path: "a.pdf", size: 3 }), { status: 201 });
+    },
+  });
+  await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" }, person, env),
+    (error: unknown) => code("site_not_allowed")(error) && /may already be in the chat's files/.test((error as Error).message));
+});
