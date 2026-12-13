@@ -714,3 +714,102 @@ test("a read's hour starts when it returns its characters, and it holds them whi
   now = 17_000 + 3_600_001;
   assert.equal(limiter.readAllowance("1"), 10);
 });
+
+test("a pairing left from before the key was replaced is never resumed with the new key; one with its own key is", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser(() => json({ error: "authorization_pending" }, 400));
+  const older = await newKey();
+  const pairing = { server: "http://localhost:3000", device_code: "d", user_code: "BCDF-GHJK", url: "http://localhost:3000/a?c=1", interval: 5, expires_at: Date.now() + 600_000, public_key: older!.publicKey };
+  world.storage.directPairing = pairing;
+  // A Sign in made a new key, then couldn't start its own pairing.
+  await newKey();
+  await world.connection.start();
+  t.mock.timers.tick(5_000);
+  await quiet();
+  assert.notEqual(world.connection.snapshot().status, "pairing");
+  assert.deepEqual(world.requests, [], "the older device code is never redeemed");
+  world.connection.stop();
+
+  const resumed = browser(() => json({ error: "authorization_pending" }, 400));
+  const own = await newKey();
+  resumed.storage.directPairing = { ...pairing, public_key: own!.publicKey };
+  await resumed.connection.start();
+  assert.equal(resumed.connection.snapshot().status, "pairing");
+  t.mock.timers.tick(5_000);
+  await settle(() => resumed.requests.length === 1);
+  assert.deepEqual(resumed.signedWith, [own!.publicKey]);
+  resumed.connection.stop();
+});
+
+test("an alarm during sign-out never reads the old account back; signed out, it can connect again", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const removal = holdFirst((operation, keys) => operation === "remove" && keys.includes("directAccount"));
+  const world = browser(() => json(TOKENS), removal);
+  await signedIn(world);
+  await world.connection.start();
+  await settle(() => world.sockets.length === 1);
+  const out = world.connection.signOut();
+  await settle(() => removal.holding);
+  const woke = world.connection.wake();
+  await quiet();
+  removal.release();
+  await Promise.all([out, woke]);
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 1, "no socket with the old account");
+  assert.equal(world.requests.length, 1, "no refresh with the old account");
+  assert.equal(world.connection.snapshot().status, "signed_out");
+
+  await signedIn(world);
+  await world.connection.wake();
+  await settle(() => world.sockets.length === 2);
+  world.connection.stop();
+});
+
+test("sign-out while Desktop takes over leaves the direct connection off", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const removal = holdFirst((operation, keys) => operation === "remove" && keys.includes("directAccount"));
+  const world = browser(() => json(TOKENS), removal);
+  await signedIn(world);
+  await world.connection.start();
+  await settle(() => world.sockets.length === 1);
+  const out = world.connection.signOut();
+  await settle(() => removal.holding);
+  world.connection.stop();
+  removal.release();
+  await out;
+  await signedIn(world);
+  await world.connection.wake();
+  await quiet();
+  assert.equal(world.sockets.length, 1);
+});
+
+test("an alarm after Cancel, while the finished pairing is still being removed, opens no socket with its account", async (t) => {
+  let world: ReturnType<typeof browser> | undefined;
+  const removal = holdFirst((operation, keys) => operation === "remove" && keys.includes("directPairing") && world?.storage.directAccount !== undefined);
+  world = await redeeming(t, removal);
+  await settle(() => removal.holding);
+  await world.connection.cancelPairing();
+  const woke = world.connection.wake();
+  await quiet();
+  removal.release();
+  await woke;
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  world.connection.stop();
+});
+
+test("a file request never goes once Desktop took over while it was getting ready", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser((path) => path === "/desktop/token" ? json(TOKENS) : json({}, 201));
+  await signedIn(world);
+  await world.connection.start();
+  await settle(() => world.sockets.length === 1);
+  const request = world.connection.asDevice("POST", "/desktop/chat_file_uploads/g1", { body: "{}" });
+  world.connection.stop();
+  await assert.rejects(request);
+  await quiet();
+  assert.deepEqual(world.requests, ["/desktop/token refresh_token"]);
+});

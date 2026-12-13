@@ -49,6 +49,8 @@ interface StoredPairing {
   url: string;
   interval: number;
   expires_at: number;
+  // The public key the pairing was started with: only that key can redeem it.
+  public_key: string;
 }
 
 export interface DirectState {
@@ -122,6 +124,12 @@ export class DirectConnection {
   // The account's writes and removals, one after another (`store`), so a
   // removal never lands before a write it should undo.
   private storing: Promise<unknown> = Promise.resolve();
+  // Signing out is removing the account and key: meanwhile there's none.
+  private leaving = false;
+  // The redemption on its way, if any. A cancelled one may still write its
+  // account and then take it back; a reconnect waits for it to end first,
+  // since taking the account back can't close a socket opened with it.
+  private redemption: { generation: number; done: Promise<void> } | null = null;
 
   constructor(private readonly environment: Environment, private readonly version: string, private readonly onChange: () => void) {}
 
@@ -139,9 +147,16 @@ export class DirectConnection {
     const pairing = (await chrome.storage.local.get(PAIRING_KEY))[PAIRING_KEY] as StoredPairing | undefined;
     if (generation !== this.generation) return;
     if (pairing && pairing.expires_at > Date.now() && pairing.server === server) {
-      this.set({ status: "pairing", userCode: pairing.user_code, message: "" });
-      this.poll(pairing, generation);
-      return;
+      // Resumed only with the key it was started with: a Sign in that made a
+      // new key and then failed to start its own pairing leaves the older one
+      // behind, which the new key can't redeem.
+      const key = await storedKey();
+      if (generation !== this.generation) return;
+      if (key && key.publicKey === pairing.public_key) {
+        this.set({ status: "pairing", userCode: pairing.user_code, message: "" });
+        this.poll(pairing, generation);
+        return;
+      }
     }
     if (await this.account() && generation === this.generation) await this.connect();
   }
@@ -198,7 +213,7 @@ export class DirectConnection {
       if (generation !== this.generation) return;
       const stored: StoredPairing = {
         server, device_code: pairing.device_code, user_code: pairing.user_code, url: pairing.verification_uri_complete,
-        interval: Math.max(5, pairing.interval || 5), expires_at: Date.now() + pairing.expires_in * 1000,
+        interval: Math.max(5, pairing.interval || 5), expires_at: Date.now() + pairing.expires_in * 1000, public_key: key.publicKey,
       };
       await chrome.storage.local.set({ [PAIRING_KEY]: stored });
       if (generation !== this.generation) return;
@@ -220,18 +235,34 @@ export class DirectConnection {
 
   // Forgets the key and tokens here. Disconnecting it in Settings on the
   // server revokes it there too; signing out alone leaves it listed, offline.
+  // Until the account and key are gone it stays inactive and counts as signed
+  // out: an alarm's wake meanwhile would read the old account, refresh it and
+  // write it back behind the removal. It's ready to sign in again after,
+  // unless Desktop took over meanwhile.
   async signOut(): Promise<void> {
+    const wasActive = this.active;
     this.stop();
-    this.active = true;
+    const generation = this.generation;
     this.accessToken = null;
-    await this.store(() => chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]));
-    await forgetKey();
+    this.leaving = true;
+    try {
+      await this.store(() => chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]));
+      await forgetKey();
+    } finally {
+      this.leaving = false;
+      if (wasActive && generation === this.generation) this.active = true;
+    }
     this.set({ status: "signed_out", organization: undefined, userCode: undefined, message: "" });
   }
 
   private poll(pairing: StoredPairing, generation: number): void {
     clearTimeout(this.polling);
-    this.polling = setTimeout(() => void this.redeem(pairing, generation), pairing.interval * 1000);
+    this.polling = setTimeout(() => {
+      const done: Promise<void> = this.redeem(pairing, generation).finally(() => {
+        if (this.redemption?.done === done) this.redemption = null;
+      });
+      this.redemption = { generation, done };
+    }, pairing.interval * 1000);
   }
 
   private async redeem(pairing: StoredPairing, generation: number): Promise<void> {
@@ -243,7 +274,7 @@ export class DirectConnection {
     }
     const key = await storedKey();
     if (generation !== this.generation) return;
-    if (!key) return this.cancelPairing();
+    if (!key || key.publicKey !== pairing.public_key) return this.cancelPairing();
     try {
       const tokens = await new ServerClient(pairing.server, key).redeem(pairing.device_code);
       const account = await this.keep(pairing.server, tokens, generation);
@@ -294,7 +325,10 @@ export class DirectConnection {
   private takeBack(account: Account): Promise<void> {
     return this.store(async () => {
       const stored = (await chrome.storage.local.get(ACCOUNT_KEY))[ACCOUNT_KEY] as Account | undefined;
-      if (stored?.refresh_token === account.refresh_token && stored.device_id === account.device_id) await chrome.storage.local.remove(ACCOUNT_KEY);
+      if (stored?.refresh_token === account.refresh_token && stored.device_id === account.device_id) {
+        await chrome.storage.local.remove(ACCOUNT_KEY);
+        this.accessToken = null;
+      }
     });
   }
 
@@ -309,6 +343,7 @@ export class DirectConnection {
   // by a build that may reach the hosted service counts as signed out under a
   // development build of the same extension (build-info.ts).
   private async account(): Promise<Account | null> {
+    if (this.leaving) return null;
     const account = (await chrome.storage.local.get(ACCOUNT_KEY))[ACCOUNT_KEY] as Account | undefined;
     return account?.refresh_token && typeof account.server === "string" && validServer(account.server) ? account : null;
   }
@@ -320,12 +355,25 @@ export class DirectConnection {
     return tokens.access_token;
   }
 
-  // A request as the device, for the chat's files (files.ts).
+  // A request as the device, for the chat's files (files.ts). It belongs to
+  // the connection it started under: once that's torn down (Desktop took
+  // over, signing out) it never goes, checked after each wait and last right
+  // before it's dispatched, beside the caller's own `beforeSend`.
   async asDevice(method: string, path: string, init: RequestInit = {}, beforeSend?: () => void): Promise<Response> {
+    const generation = this.generation;
+    const current = () => {
+      if (!this.active || generation !== this.generation) throw new Superseded();
+    };
+    current();
     const account = await this.account();
     const key = await storedKey();
+    current();
     if (!account || !key) throw new Error("not signed in");
-    return new ServerClient(account.server, key).asDevice(method, path, await this.liveToken(account, key, this.generation), init, beforeSend);
+    const token = await this.liveToken(account, key, generation);
+    return new ServerClient(account.server, key).asDevice(method, path, token, init, () => {
+      current();
+      beforeSend?.();
+    });
   }
 
   // One attempt at a time: a call while one is on its way (the alarm's wake
@@ -344,6 +392,13 @@ export class DirectConnection {
   private async open(generation: number): Promise<void> {
     clearTimeout(this.retry);
     this.retryAt = 0;
+    // A cancelled pairing's redemption ends first: its account may still be
+    // written, and then taken back.
+    const redemption = this.redemption;
+    if (redemption && redemption.generation !== generation) {
+      await redemption.done;
+      if (generation !== this.generation) return;
+    }
     // A wait the server asked for before this worker restarted still holds.
     const waiting = (await chrome.storage.local.get(RETRY_KEY))[RETRY_KEY] as StoredRetry | undefined;
     if (generation !== this.generation) return;
