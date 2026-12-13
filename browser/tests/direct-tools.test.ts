@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatFiles, sha256Hex } from "../src/direct/files.js";
-import { Limiter } from "../src/direct/limits.js";
+import { Limiter, NO_LIMITS } from "../src/direct/limits.js";
 import { DEFAULTS, type Settings } from "../src/direct/settings.js";
 import { CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
 import { ToolError } from "../src/errors.js";
@@ -31,6 +31,39 @@ const person = { chat: "42", automatic: false };
 const automatic = { chat: "42", automatic: true };
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 const code = (expected: string) => (error: unknown) => error instanceof ToolError && error.code === expected;
+
+test("two reads in one chat at once can't both spend what's left of the hour", async () => {
+  const limiter = new Limiter({ ...NO_LIMITS, read_chars_per_chat_hour: 10 });
+  const { env } = environment({}, async (_, params) => {
+    await tick(10);
+    return { tab: 1, url: "https://github.com/", text: "x".repeat(params.max_chars as number) };
+  }, limiter);
+  const reads = await Promise.allSettled([callTool("browser_read", {}, person, env), callTool("browser_read", {}, person, env)]);
+  assert.equal(reads.filter((read) => read.status === "fulfilled").length, 1);
+  const refused = reads.find((read) => read.status === "rejected") as PromiseRejectedResult;
+  assert.ok(code("rate_limited")(refused.reason));
+  // Another chat has its own hour.
+  assert.equal(limiter.readAllowance("7"), 10);
+});
+
+test("a read gives back what it didn't return, and what failed costs nothing", async () => {
+  const limiter = new Limiter({ ...NO_LIMITS, read_chars_per_chat_hour: 10 });
+  let text = "abcd";
+  const { env } = environment({}, () => ({ tab: 1, url: "https://github.com/", text }), limiter);
+  await callTool("browser_read", {}, person, env);
+  assert.equal(limiter.readAllowance("42"), 6);
+  text = "secret";
+  const elsewhere = environment({}, () => ({ tab: 1, url: "https://mail.google.com/", text }), limiter);
+  await assert.rejects(callTool("browser_read", {}, person, elsewhere.env), code("site_not_allowed"));
+  assert.equal(limiter.readAllowance("42"), 6);
+});
+
+test("a read counts characters as it pages them: an emoji is one", async () => {
+  const limiter = new Limiter({ ...NO_LIMITS, read_chars_per_chat_hour: 10 });
+  const { env } = environment({}, () => ({ tab: 1, url: "https://github.com/", text: "😀😀" }), limiter);
+  await callTool("browser_read", {}, person, env);
+  assert.equal(limiter.readAllowance("42"), 8);
+});
 
 test("an automatic Enter on what pays is refused after its dry run, and checked again right before the key", async () => {
   const { env, calls } = environment({ ask: false }, (_, params) => params.dry_run ? { dry_run: true, tab: 1, url: "https://github.com/", purchase: true, amount: "€10" } : { tab: 1, url: "https://github.com/" });

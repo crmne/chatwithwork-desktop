@@ -216,23 +216,32 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   // the extension right before the press if it pays: the page can rename a
   // button, or move focus to one, after the dry run.
   if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press")) params.unless_pays = true;
-  if (name === "browser_read") {
-    const allowance = environment.limiter.readAllowance(caller.chat);
-    const asked = typeof params.max_chars === "number" ? params.max_chars : 32_000;
-    params.max_chars = Math.max(1, Math.min(asked, allowance));
-  }
+  // A read holds what it may return until it ends, so two reads in one
+  // chat at once can't both spend what's left of the hour.
+  const reading = name === "browser_read" ? environment.limiter.reserveRead(caller.chat) : null;
+  let read = 0;
+  try {
+    if (reading) {
+      const asked = typeof params.max_chars === "number" ? params.max_chars : 32_000;
+      params.max_chars = Math.max(1, Math.min(asked, reading.allowance));
+    }
 
-  let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())))) as Record<string, unknown>;
-  if (!value || typeof value !== "object") throw new ToolError("page_error", "the browser sent no answer");
-  // The person may have stopped the browser, or taken a site off the list,
-  // while the extension worked: the answer follows the rules as they are now.
-  const settings = environment.settings();
-  if (environment.stopped() || !settings.enabled) throw browserStopped();
-  const url = typeof value.url === "string" ? value.url : undefined;
-  if (url !== undefined && !siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) throw notAllowed(url);
-  if (name === "browser_tabs") value = tabsAnswer(value, settings);
-  if (name === "browser_read" && typeof value.text === "string") environment.limiter.recordRead(caller.chat, value.text.length);
-  return finish(name, value, url);
+    let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())))) as Record<string, unknown>;
+    if (!value || typeof value !== "object") throw new ToolError("page_error", "the browser sent no answer");
+    // The person may have stopped the browser, or taken a site off the list,
+    // while the extension worked: the answer follows the rules as they are now.
+    const settings = environment.settings();
+    if (environment.stopped() || !settings.enabled) throw browserStopped();
+    const url = typeof value.url === "string" ? value.url : undefined;
+    if (url !== undefined && !siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) throw notAllowed(url);
+    if (name === "browser_tabs") value = tabsAnswer(value, settings);
+    // Counted in characters, as `browser_read` pages its text, so an emoji
+    // is one, not two.
+    if (reading && typeof value.text === "string") read = Array.from(value.text).length;
+    return finish(name, value, url);
+  } finally {
+    reading?.settle(read);
+  }
 }
 
 // An answer with its picture apart, as the daemon sends it: an action's
