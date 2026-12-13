@@ -19,13 +19,14 @@ npm run package:unpacked  # versioned ZIP for manual installation
 
 Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/ehjfihpogoacjodjnanclodinjnnpmcp), which also keeps it up to date. To load a build by hand instead:
 
-1. Download the [0.1.7 manual installation ZIP](https://github.com/crmne/chatwithwork-desktop/releases/download/browser-v0.1.7/chatwithwork-browser-0.1.7-unpacked.zip), extract it into a folder you will keep, then select that folder at `chrome://extensions` with "Load unpacked" (Developer mode on). To build from source instead, run `npm run package:unpacked` and select `browser/build` (or extract the `chatwithwork-browser-<version>-unpacked.zip` it writes): only that build and the store's sign in to chatwithwork.com on their own, and `npm run build` is for development, against a server of your own.
-2. `cww browser enable` registers `cww` with the browsers it finds and turns on the browser tools; `cww browser allow github.com` allows a site.
-3. The extension's menu says whether it reached Chat with Work Desktop. Drag a tab into a group named "Chat with Work", or let Chat with Work open one.
+1. Download the [0.2.0 manual installation ZIP](https://github.com/crmne/chatwithwork-desktop/releases/download/browser-v0.2.0/chatwithwork-browser-0.2.0-unpacked.zip), extract it into a folder you will keep, then select that folder at `chrome://extensions` with "Load unpacked" (Developer mode on). To build from source instead, run `npm run package:unpacked` and select `browser/build` (or extract the `chatwithwork-browser-<version>-unpacked.zip` it writes): only that build and the store's sign in to chatwithwork.com on their own, and `npm run build` is for development, against a server of your own.
+2. Without Chat with Work Desktop: open the extension's menu, press **Sign in**, and approve the code in the tab that opens. Then allow a site in the menu (and turn on **Allow actions** to let Chat with Work open pages and act).
+3. With Chat with Work Desktop: `cww browser enable` registers `cww` with the browsers it finds and turns on the browser tools; `cww browser allow github.com` allows a site. The extension then uses Desktop, and its menu says whether it reached it.
+4. Drag a tab into a group named "Chat with Work", or let Chat with Work open one.
 
 To update a manual installation, replace the files in its existing folder with
 the newly extracted files, then press **Reload** on its card at
-`chrome://extensions`. Confirm the card shows **0.1.7**. Updating Desktop alone
+`chrome://extensions`. Confirm the card shows **0.2.0**. Updating Desktop alone
 does not update an unpacked extension. Keep using the `-unpacked.zip` download:
 the store upload ZIP intentionally omits the public key that keeps a manual
 installation's identity stable.
