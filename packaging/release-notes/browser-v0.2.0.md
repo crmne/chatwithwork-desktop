@@ -14,7 +14,7 @@ The Chrome Web Store updates the extension by itself. For a manual installation,
 
 ## Fixed
 
-- **Enter or Space on a button that pays counts as paying.** A key press on what has focus is checked as a click is, and so is typing that ends with Enter in a checkout's field, by the button Enter would press (also one outside the form that names it), so its check says it pays and with what total, and, signed in on its own with Ask before actions off, the extension refuses the key right before it's sent. By @crmne in [#300](https://github.com/crmne/chatwithwork-desktop/pull/300).
+- **Enter or Space on a button that pays counts as paying.** A key press, or typing that ends with Enter, is checked by the button it would press (one outside the form that names it too), so its check says it pays and with what total. Signed in on its own with Ask before actions off, the extension refuses the key right before it's sent. By @crmne in [#300](https://github.com/crmne/chatwithwork-desktop/pull/300).
 - **The menu no longer scrolls sideways** when it's taller than its window and shows a scrollbar. By @crmne in [#300](https://github.com/crmne/chatwithwork-desktop/pull/300).
 
 ## Known limitations
