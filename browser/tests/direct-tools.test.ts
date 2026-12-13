@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatFiles, sha256Hex } from "../src/direct/files.js";
 import { Limiter, NO_LIMITS } from "../src/direct/limits.js";
+import { handle, MAX_MESSAGE_BYTES, messageBytes, result } from "../src/direct/mcp.js";
 import { DEFAULTS, type Settings } from "../src/direct/settings.js";
 import { CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
 import { ToolError } from "../src/errors.js";
@@ -77,6 +78,29 @@ test("an automatic Enter on what pays is refused after its dry run, and checked 
   // The person's own approved press carries no such flag: they saw the card.
   await callTool("browser_press", { tab: 1, key: "Enter" }, person, quiet.env);
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
+});
+
+test("a page of text is cut by its UTF-8 size, in characters", () => {
+  const answer = { value: { tab: 1, offset: 0, text: "€".repeat(300) }, images: [] };
+  assert.ok(JSON.stringify(result(answer, Infinity)).length < 1_000, "small by UTF-16 length");
+  const fitted = result(answer, 1_000);
+  assert.ok(messageBytes(fitted) <= 1_000);
+  const value = fitted.structuredContent as { text: string; next_offset: number };
+  assert.equal(value.next_offset, Array.from(value.text).length);
+
+  const emoji = result({ value: { tab: 1, offset: 4, text: "😀".repeat(400) }, images: [] }, 2_000).structuredContent as { text: string; next_offset: number };
+  assert.equal(emoji.next_offset, 4 + Array.from(emoji.text).length);
+});
+
+test("an answer with no text to cut that's still too big is the error PROTOCOL.md names", async () => {
+  const tabs = Array.from({ length: 100 }, (_, index) => ({ tab: index, url: `https://github.com/${index}`, title: "t".repeat(3_000) }));
+  const { env } = environment({}, () => ({ tabs }));
+  const server = { environment: env, version: "0.2.0", audit: async () => {} };
+  const reply = await handle(server, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "browser_tabs", arguments: {} } });
+  assert.deepEqual(reply, { jsonrpc: "2.0", id: 9, error: { code: -32603, message: "response too large" } });
+  const small = await handle({ ...server, environment: environment({}, () => ({ tabs: tabs.slice(0, 2) })).env }, { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "browser_tabs", arguments: {} } });
+  assert.ok(messageBytes(small) <= MAX_MESSAGE_BYTES);
+  assert.equal((small as { result: { isError: boolean } }).result.isError, false);
 });
 
 const bytes = new TextEncoder().encode("the report");

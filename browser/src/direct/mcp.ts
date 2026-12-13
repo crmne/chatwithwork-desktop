@@ -15,9 +15,17 @@ export const CHAT_ID_META = "com.chatwithwork/chatId";
 export const BOT_META = "com.chatwithwork/botId";
 export const WRITE_WHEN_META = "com.chatwithwork/writeWhen";
 export const BROWSER_AUTO_APPROVE_META = "com.chatwithwork/browserAutoApprove";
-// What a JSON-RPC message may carry, as the server takes it (256 KiB),
-// less room for the envelope.
-export const MESSAGE_BUDGET = 256 * 1024 - 2048;
+// What a JSON-RPC message may carry, as the server takes it (256 KiB,
+// PROTOCOL.md), measured in UTF-8 bytes of the serialized message; a tool's
+// result gets that less room for the envelope.
+export const MAX_MESSAGE_BYTES = 256 * 1024;
+export const MESSAGE_BUDGET = MAX_MESSAGE_BYTES - 2048;
+
+const encoder = new TextEncoder();
+
+export function messageBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value)).length;
+}
 
 const INSTRUCTIONS =
   "The `browser_` tools use the person's own browser, only in its \"Chat with Work\" tab group and only on sites they allowed " +
@@ -54,8 +62,19 @@ function listed(definition: Definition, automatic: boolean): Record<string, unkn
   return tool;
 }
 
-// The answer to one JSON-RPC message, or null for a notification.
+// The answer to one JSON-RPC message, or null for a notification. An
+// answer still too big for one message (a result with no page of text to
+// cut, like a long list of tabs) is replaced by the error PROTOCOL.md
+// names, as the daemon does, so the server isn't left waiting.
 export async function handle(server: Server, message: Message): Promise<Message | null> {
+  const reply = await answer(server, message);
+  if (reply && messageBytes(reply) > MAX_MESSAGE_BYTES) {
+    return { jsonrpc: "2.0", id: reply.id, error: { code: -32603, message: "response too large" } };
+  }
+  return reply;
+}
+
+async function answer(server: Server, message: Message): Promise<Message | null> {
   const id = message.id;
   const method = message.method;
   if (typeof method !== "string") return null;
@@ -113,7 +132,8 @@ async function callFromRequest(server: Server, params: Message): Promise<Message
 
 // As the daemon answers: the JSON as structured content and as text, then
 // its picture; a page of text too big for one message is halved until it
-// fits, with `next_offset` for the rest.
+// fits, with `next_offset` for the rest, in characters as `browser_read`
+// pages (an emoji is one).
 export function result(answer: Answer, budget = MESSAGE_BUDGET): Message {
   const value = { ...answer.value };
   for (;;) {
@@ -121,12 +141,11 @@ export function result(answer: Answer, budget = MESSAGE_BUDGET): Message {
     const content: unknown[] = [{ type: "text", text }];
     for (const image of answer.images) content.push({ type: "image", data: image.data, mimeType: image.mime_type });
     const message = { content, structuredContent: value, isError: false };
-    const size = JSON.stringify(message).length;
-    const page = typeof value.text === "string" ? value.text : null;
-    if (size <= budget || !page || page.length <= 1) return message;
+    const page = typeof value.text === "string" ? Array.from(value.text) : null;
+    if (!page || page.length <= 1 || messageBytes(message) <= budget) return message;
     const keep = Math.floor(page.length / 2);
     const offset = typeof value.offset === "number" ? value.offset : 0;
-    value.text = page.slice(0, keep);
+    value.text = page.slice(0, keep).join("");
     value.next_offset = offset + keep;
   }
 }
