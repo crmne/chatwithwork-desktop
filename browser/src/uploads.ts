@@ -114,6 +114,21 @@ async function transferOf(tabId: number, files: BytesFile[]): Promise<{ contextI
   const contextId = await isolatedContext(tabId);
   const holder = await send<{ result: { objectId: string } }>(tabId, "Runtime.evaluate", { expression: "[]", contextId, returnByValue: false });
   const holderId = holder.result.objectId;
+  // The page keeps a remote object alive until it's released, and the holder
+  // keeps every chunk: released once the files are made, or the upload
+  // failed, so uploads on one page don't pile up its memory.
+  try {
+    return await buildTransfer(tabId, contextId, holderId, files);
+  } finally {
+    await release(tabId, holderId);
+  }
+}
+
+async function release(tabId: number, objectId: string): Promise<void> {
+  await send(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+}
+
+async function buildTransfer(tabId: number, contextId: number, holderId: string, files: BytesFile[]): Promise<{ contextId: number; transfer: string }> {
   for (const [index, file] of files.entries()) {
     const bytes = file.bytes;
     if (!bytes || bytes.length !== file.size) throw new ToolError("conflict", "a file isn't the one approved; nothing was uploaded");
@@ -136,20 +151,32 @@ async function transferOf(tabId: number, files: BytesFile[]): Promise<{ contextI
 
 async function onNodeWith(tabId: number, backendNodeId: number, contextId: number, fn: string, args: unknown[]): Promise<void> {
   const { object } = await send<{ object: { objectId: string } }>(tabId, "DOM.resolveNode", { backendNodeId, executionContextId: contextId });
-  const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args });
-  if (result.exceptionDetails) throw new ToolError("page_error", "the page refused the files; nothing was uploaded");
+  try {
+    const result = await send<{ exceptionDetails?: unknown }>(tabId, "Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: fn, arguments: args });
+    if (result.exceptionDetails) throw new ToolError("page_error", "the page refused the files; nothing was uploaded");
+  } finally {
+    await release(tabId, object.objectId);
+  }
+}
+
+// Hand the files over as a DataTransfer, released once the page has them
+// (the field or the drop keeps its own reference to the files), or the
+// hand-over failed.
+async function withTransfer(tabId: number, files: BytesFile[], use: (contextId: number, transfer: string) => Promise<void>): Promise<void> {
+  const { contextId, transfer } = await transferOf(tabId, files);
+  try {
+    await use(contextId, transfer);
+  } finally {
+    await release(tabId, transfer);
+  }
 }
 
 function byBytes(files: BytesFile[]): Hand {
   return {
-    set: async (tabId, backendNodeId) => {
-      const { contextId, transfer } = await transferOf(tabId, files);
-      await onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }]);
-    },
-    drop: async (t, location) => {
-      const { contextId, transfer } = await transferOf(t.tabId, files);
-      await onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }]);
-    },
+    set: (tabId, backendNodeId) => withTransfer(tabId, files, (contextId, transfer) =>
+      onNodeWith(tabId, backendNodeId, contextId, SET_FILES, [{ objectId: transfer }])),
+    drop: (t, location) => withTransfer(t.tabId, files, (contextId, transfer) =>
+      onNodeWith(t.tabId, t.backendNodeId, contextId, DROP_FILES, [{ objectId: transfer }, { value: location.x }, { value: location.y }])),
     needsFileAccess: false,
   };
 }
