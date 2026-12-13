@@ -81,6 +81,10 @@ export function validServer(text: string): string | null {
   }
 }
 
+// Work that a teardown made stale: Stop, Desktop taking over, signing out,
+// a cancelled or newer pairing. It stores nothing and opens nothing.
+class Superseded extends Error {}
+
 export class DirectConnection {
   private state: DirectState = { status: "signed_out", message: "", server: DEFAULT_SERVER, serverLocked: false };
   private cable: Cable | null = null;
@@ -89,7 +93,16 @@ export class DirectConnection {
   private connectedAt = 0;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private polling: ReturnType<typeof setTimeout> | undefined;
+  // When the retry set by `later` is due: the alarm's wake leaves it be.
+  private retryAt = 0;
   private active = false;
+  // Moves on at every teardown and every new pairing. Work that waited
+  // (a refresh, a redemption, a socket being opened) checks it after each
+  // wait and drops what it had once it changed.
+  private generation = 0;
+  // The connection being opened, so a second call joins it rather than
+  // opening another socket.
+  private connecting: { generation: number; done: Promise<void> } | null = null;
 
   constructor(private readonly environment: Environment, private readonly version: string, private readonly onChange: () => void) {}
 
@@ -100,24 +113,33 @@ export class DirectConnection {
   // Connects while signed in. Called whenever Desktop isn't there.
   async start(): Promise<void> {
     this.active = true;
+    const generation = this.generation;
     const { server, locked } = await serverAddress();
+    if (generation !== this.generation) return;
     this.set({ server, serverLocked: locked });
     const pairing = (await chrome.storage.local.get(PAIRING_KEY))[PAIRING_KEY] as StoredPairing | undefined;
+    if (generation !== this.generation) return;
     if (pairing && pairing.expires_at > Date.now() && pairing.server === server) {
       this.set({ status: "pairing", userCode: pairing.user_code, message: "" });
-      this.poll(pairing);
+      this.poll(pairing, generation);
       return;
     }
-    if (await this.account()) await this.connect();
+    if (await this.account() && generation === this.generation) await this.connect();
   }
 
-  // Desktop is there: this connection steps aside, so one browser is never two devices.
+  // Desktop is there: this connection steps aside, so one browser is never
+  // two devices. Whatever was still on its way (a refresh, a socket being
+  // opened) is dropped when it arrives.
   stop(): void {
     this.active = false;
+    this.generation++;
+    this.connecting = null;
     clearTimeout(this.retry);
     clearTimeout(this.polling);
-    this.cable?.close();
+    this.retryAt = 0;
+    const cable = this.cable;
     this.cable = null;
+    cable?.close();
   }
 
   async setServer(text: string): Promise<string | null> {
@@ -133,30 +155,45 @@ export class DirectConnection {
 
   // Starts pairing: a fresh key, the codes from the server, and the
   // approval page in a new tab, where the person confirms who they are.
+  // Returns once the server is chosen, so a server saved after Sign in
+  // doesn't change where it signs in; the requests go on without holding
+  // the menu up.
   async signIn(): Promise<void> {
     if (!(await supported())) {
       this.set({ status: "unsupported", message: "Update this browser to sign in: it needs Ed25519 keys (Chrome 137 or later)." });
       return;
     }
     const { server } = await serverAddress();
+    // A new pairing replaces any before it.
+    const generation = ++this.generation;
+    clearTimeout(this.polling);
+    void this.pair(server, generation);
+  }
+
+  private async pair(server: string, generation: number): Promise<void> {
     try {
       const key = await newKey();
+      if (generation !== this.generation) return;
       const agent = (navigator as Navigator & { userAgentData?: { brands: { brand: string }[]; platform?: string } }).userAgentData;
       const pairing: Pairing = await new ServerClient(server, key).startPairing(browserName(agent?.brands, agent?.platform), this.version);
+      if (generation !== this.generation) return;
       const stored: StoredPairing = {
         server, device_code: pairing.device_code, user_code: pairing.user_code, url: pairing.verification_uri_complete,
         interval: Math.max(5, pairing.interval || 5), expires_at: Date.now() + pairing.expires_in * 1000,
       };
       await chrome.storage.local.set({ [PAIRING_KEY]: stored });
+      if (generation !== this.generation) return;
       this.set({ status: "pairing", userCode: pairing.user_code, message: "" });
       await chrome.tabs.create({ url: stored.url });
-      this.poll(stored);
+      this.poll(stored, generation);
     } catch (error) {
-      this.set({ status: "signed_out", message: describe(error) });
+      if (generation === this.generation) this.set({ status: "signed_out", message: describe(error) });
     }
   }
 
+  // Cancel drops the pairing, and a redemption already on its way with it.
   async cancelPairing(): Promise<void> {
+    this.generation++;
     clearTimeout(this.polling);
     await chrome.storage.local.remove(PAIRING_KEY);
     this.set({ status: "signed_out", userCode: undefined, message: "" });
@@ -173,30 +210,32 @@ export class DirectConnection {
     this.set({ status: "signed_out", organization: undefined, userCode: undefined, message: "" });
   }
 
-  private poll(pairing: StoredPairing): void {
+  private poll(pairing: StoredPairing, generation: number): void {
     clearTimeout(this.polling);
-    this.polling = setTimeout(() => void this.redeem(pairing), pairing.interval * 1000);
+    this.polling = setTimeout(() => void this.redeem(pairing, generation), pairing.interval * 1000);
   }
 
-  private async redeem(pairing: StoredPairing): Promise<void> {
-    if (!this.active) return;
+  private async redeem(pairing: StoredPairing, generation: number): Promise<void> {
+    if (!this.active || generation !== this.generation) return;
     if (pairing.expires_at <= Date.now()) {
       await chrome.storage.local.remove(PAIRING_KEY);
       this.set({ status: "signed_out", userCode: undefined, message: "The code expired. Sign in again." });
       return;
     }
     const key = await storedKey();
+    if (generation !== this.generation) return;
     if (!key) return this.cancelPairing();
     try {
       const tokens = await new ServerClient(pairing.server, key).redeem(pairing.device_code);
-      await this.keep(pairing.server, tokens);
+      await this.keep(pairing.server, tokens, generation);
       await chrome.storage.local.remove(PAIRING_KEY);
       this.set({ userCode: undefined });
       await this.connect();
     } catch (error) {
+      if (error instanceof Superseded || generation !== this.generation) return;
       if (error instanceof OAuthError && (error.code === "authorization_pending" || error.code === "slow_down")) {
         if (error.code === "slow_down") pairing.interval += 5;
-        this.poll(pairing);
+        this.poll(pairing, generation);
         return;
       }
       await chrome.storage.local.remove(PAIRING_KEY);
@@ -204,26 +243,33 @@ export class DirectConnection {
     }
   }
 
-  private async keep(server: string, tokens: Tokens): Promise<void> {
+  // Keeps new tokens, unless what asked for them was torn down meanwhile:
+  // then a late answer never brings a signed-out account back.
+  private async keep(server: string, tokens: Tokens, generation: number): Promise<void> {
     const previous = await this.account();
+    if (generation !== this.generation) throw new Superseded();
     const account: Account = {
       server, device_id: tokens.device_id || previous?.device_id || "", refresh_token: tokens.refresh_token ?? previous?.refresh_token ?? "",
       organization: tokens.account?.name ?? previous?.organization,
     };
     await chrome.storage.local.set({ [ACCOUNT_KEY]: account });
+    if (generation !== this.generation) throw new Superseded();
     this.accessToken = { value: tokens.access_token, expires: Date.now() + tokens.expires_in * 1000 };
     this.set({ organization: account.organization });
   }
 
+  // The account signed in here, if this build may reach its server: one kept
+  // by a build that may reach the hosted service counts as signed out under a
+  // development build of the same extension (build-info.ts).
   private async account(): Promise<Account | null> {
     const account = (await chrome.storage.local.get(ACCOUNT_KEY))[ACCOUNT_KEY] as Account | undefined;
-    return account?.refresh_token ? account : null;
+    return account?.refresh_token && typeof account.server === "string" && validServer(account.server) ? account : null;
   }
 
-  private async liveToken(account: Account, key: DeviceKey): Promise<string> {
+  private async liveToken(account: Account, key: DeviceKey, generation: number): Promise<string> {
     if (this.accessToken && this.accessToken.expires - REFRESH_EARLY_MS > Date.now()) return this.accessToken.value;
     const tokens = await new ServerClient(account.server, key).refresh(account.refresh_token);
-    await this.keep(account.server, tokens);
+    await this.keep(account.server, tokens, generation);
     return tokens.access_token;
   }
 
@@ -232,14 +278,28 @@ export class DirectConnection {
     const account = await this.account();
     const key = await storedKey();
     if (!account || !key) throw new Error("not signed in");
-    return new ServerClient(account.server, key).asDevice(method, path, await this.liveToken(account, key), init);
+    return new ServerClient(account.server, key).asDevice(method, path, await this.liveToken(account, key, this.generation), init);
   }
 
-  private async connect(): Promise<void> {
-    if (!this.active || this.cable) return;
+  // One attempt at a time: a call while one is on its way (the alarm's wake
+  // during a slow refresh) joins it, so there's never a second socket.
+  private connect(): Promise<void> {
+    if (!this.active || this.cable) return Promise.resolve();
+    if (this.connecting?.generation === this.generation) return this.connecting.done;
+    const generation = this.generation;
+    const done: Promise<void> = this.open(generation).finally(() => {
+      if (this.connecting?.done === done) this.connecting = null;
+    });
+    this.connecting = { generation, done };
+    return done;
+  }
+
+  private async open(generation: number): Promise<void> {
     clearTimeout(this.retry);
+    this.retryAt = 0;
     const account = await this.account();
     const key = await storedKey();
+    if (generation !== this.generation) return;
     if (!account || !key) {
       this.set({ status: "signed_out" });
       return;
@@ -247,8 +307,9 @@ export class DirectConnection {
     this.set({ status: "connecting", organization: account.organization });
     let token: string;
     try {
-      token = await this.liveToken(account, key);
+      token = await this.liveToken(account, key, generation);
     } catch (error) {
+      if (error instanceof Superseded || generation !== this.generation) return;
       if (error instanceof OAuthError && error.code === "invalid_grant") {
         await chrome.storage.local.remove(ACCOUNT_KEY);
         await forgetKey();
@@ -266,21 +327,29 @@ export class DirectConnection {
     }
     const url = socketUrl(account.server);
     const credentials = { accessToken: token, proof: await proof(key, "GET", url.replace(/^ws/, "http"), { accessToken: token }), version: this.version };
-    this.cable = new Cable(url, credentials, {
+    if (generation !== this.generation || !this.active || this.cable) return;
+    // Each socket speaks only for itself: one that was replaced or closed
+    // here never changes the current connection.
+    const cable: Cable = new Cable(url, credentials, {
       onReady: () => {
+        if (this.cable !== cable) return;
         this.connectedAt = Date.now();
         this.set({ status: "connected", message: "" });
       },
-      onMessage: (message) => void this.answer(message),
-      onEnd: (ended) => this.ended(ended),
+      onMessage: (message) => {
+        if (this.cable === cable) void this.answer(cable, message);
+      },
+      onEnd: (ended) => {
+        if (this.cable === cable) this.ended(ended);
+      },
     });
+    this.cable = cable;
   }
 
-  private async answer(message: unknown): Promise<void> {
+  private async answer(cable: Cable, message: unknown): Promise<void> {
     if (!message || typeof message !== "object") return;
-    const cable = this.cable;
     const reply = await handle({ environment: this.environment, version: this.version }, message as Record<string, unknown>);
-    if (reply && cable === this.cable) cable?.send(reply);
+    if (reply && cable === this.cable) cable.send(reply);
   }
 
   private ended(ended: Ended): void {
@@ -295,6 +364,7 @@ export class DirectConnection {
 
   private later(ms: number): void {
     clearTimeout(this.retry);
+    this.retryAt = Date.now() + ms;
     this.retry = setTimeout(() => void this.connect(), ms);
   }
 
@@ -306,8 +376,10 @@ export class DirectConnection {
   }
 
   // A reconnect the alarm asks for: a worker that slept starts here again.
+  // A retry already set (the backoff, or five minutes after the organization
+  // turned browsers off) is left to come when it's due.
   async wake(): Promise<void> {
-    if (!this.active) return;
+    if (!this.active || Date.now() < this.retryAt) return;
     if (!this.cable && this.state.status !== "pairing") await this.connect();
   }
 

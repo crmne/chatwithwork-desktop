@@ -20,10 +20,14 @@ function open(): Promise<IDBDatabase> {
 async function transact<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const db = await open();
   try {
+    // A request's success isn't the write: the transaction can still abort
+    // as it commits (a full or failing disk), so the answer waits for it.
     return await new Promise<T>((resolve, reject) => {
-      const request = work(db.transaction(STORE, mode).objectStore(STORE));
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      const transaction = db.transaction(STORE, mode);
+      const request = work(transaction.objectStore(STORE));
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(transaction.error ?? request.error ?? new Error("the key store's transaction aborted"));
+      transaction.onerror = () => reject(transaction.error ?? request.error);
     });
   } finally {
     db.close();

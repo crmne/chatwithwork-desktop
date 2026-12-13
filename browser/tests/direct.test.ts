@@ -345,3 +345,212 @@ test("a success that isn't the server's JSON, or lacks what's needed, is refused
   const refreshed = await answering(200, JSON.stringify({ access_token: "a", expires_in: 600 })).refresh("r");
   assert.equal(refreshed.access_token, "a");
 });
+
+// The connection itself, in a fake browser: its storage, IndexedDB, fetch
+// and WebSocket.
+import { DirectConnection } from "../src/direct/connection.js";
+import { newKey } from "../src/direct/keystore.js";
+
+function install(name: string, value: unknown): void {
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+
+// A minimal IndexedDB: one store, each request answered after a turn, and
+// the transaction completing (or aborting, as a full disk does) after that.
+function fakeIndexedDB(abortWrites = false) {
+  const data = new Map<string, unknown>();
+  const later = (work: () => void) => setImmediate(work);
+  const database = {
+    close() {},
+    transaction() {
+      const transaction: Record<string, unknown> & { error: unknown; oncomplete?: () => void; onabort?: () => void } = { error: null };
+      const request = (run: () => unknown, write: boolean) => {
+        const answer: { result?: unknown; onsuccess?: () => void; onerror?: () => void } = {};
+        later(() => {
+          answer.result = run();
+          answer.onsuccess?.();
+          later(() => {
+            if (write && abortWrites) {
+              transaction.error = new Error("QuotaExceededError");
+              transaction.onabort?.();
+            } else transaction.oncomplete?.();
+          });
+        });
+        return answer;
+      };
+      transaction.objectStore = () => ({
+        get: (id: string) => request(() => data.get(id), false),
+        put: (value: unknown, id: string) => request(() => abortWrites ? undefined : data.set(id, value) && id, true),
+        delete: (id: string) => request(() => { data.delete(id); }, true),
+      });
+      return transaction;
+    },
+  };
+  return {
+    data,
+    open() {
+      const request: { result?: unknown; onsuccess?: () => void } = {};
+      later(() => {
+        request.result = database;
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+}
+
+function held<T>() {
+  let release!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+// A fake browser whose server answers with `respond`, by path and grant.
+function browser(respond: (path: string, grant: string | undefined) => Response | Promise<Response>) {
+  const storage: Record<string, unknown> = {};
+  const requests: string[] = [];
+  const sockets: { url: string; close(): void }[] = [];
+  install("chrome", {
+    storage: {
+      local: {
+        get: async (key: string) => (key in storage ? { [key]: structuredClone(storage[key]) } : {}),
+        set: async (items: Record<string, unknown>) => { Object.assign(storage, structuredClone(items)); },
+        remove: async (keys: string | string[]) => { for (const key of [keys].flat()) delete storage[key]; },
+      },
+      managed: { get: async () => { throw new Error("no managed storage"); } },
+    },
+    tabs: { create: async () => ({}) },
+  });
+  const idb = fakeIndexedDB();
+  install("indexedDB", idb);
+  install("fetch", async (input: string, init: RequestInit) => {
+    const path = new URL(input).pathname;
+    const grant = (JSON.parse(String(init.body)) as { grant_type?: string }).grant_type;
+    requests.push(grant ? `${path} ${grant}` : path);
+    return respond(path, grant);
+  });
+  install("WebSocket", class {
+    readyState = 0;
+    protocol = "";
+    onopen = null; onmessage = null; onclose = null; onerror = null;
+    constructor(readonly url: string) { sockets.push(this); }
+    send() {}
+    close() {}
+  });
+  const connection = new DirectConnection(environment().env, "0.2.0", () => {});
+  return { connection, storage, requests, sockets, idb };
+}
+
+async function settle(check: () => boolean): Promise<void> {
+  for (let turn = 0; turn < 500 && !check(); turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(check(), "never happened");
+}
+
+async function quiet(): Promise<void> {
+  for (let turn = 0; turn < 100; turn++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+const TOKENS = { access_token: "a", expires_in: 600, device_id: "9", refresh_token: "r2", account: { id: "1", name: "Plenty", role: "owner" } };
+
+// Signed in already: an account on the local server and its key.
+async function signedIn(world: ReturnType<typeof browser>, server = "http://localhost:3000"): Promise<void> {
+  world.storage.directAccount = { server, device_id: "9", refresh_token: "r1" };
+  await newKey();
+}
+
+test("a key is kept only once its write commits, never when the transaction aborts", async () => {
+  install("indexedDB", fakeIndexedDB(true));
+  await assert.rejects(newKey(), /QuotaExceeded/);
+});
+
+test("Cancel drops a redemption already on its way: the cancelled pairing never signs in", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answer = held<Response>();
+  const world = browser((path) => path === "/desktop/device_authorizations"
+    ? json({ device_code: "d", user_code: "BCDF-GHJK", verification_uri: "http://localhost:3000/a", verification_uri_complete: "http://localhost:3000/a?c=1", expires_in: 600, interval: 5 })
+    : answer.promise);
+  await world.connection.start();
+  await world.connection.signIn();
+  await settle(() => world.connection.snapshot().status === "pairing");
+  t.mock.timers.tick(5_000);
+  await settle(() => world.requests.length === 2);
+  await world.connection.cancelPairing();
+  answer.release(json(TOKENS));
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  world.connection.stop();
+});
+
+test("signing out while a refresh is on its way never brings the account back", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answer = held<Response>();
+  const world = browser(() => answer.promise);
+  await signedIn(world);
+  void world.connection.start();
+  await settle(() => world.requests.length === 1);
+  await world.connection.signOut();
+  answer.release(json(TOKENS));
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+});
+
+test("once Desktop takes over, a connection still on its way opens no socket", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answer = held<Response>();
+  const world = browser(() => answer.promise);
+  await signedIn(world);
+  void world.connection.start();
+  await settle(() => world.requests.length === 1);
+  world.connection.stop();
+  answer.release(json(TOKENS));
+  await quiet();
+  assert.equal(world.sockets.length, 0);
+});
+
+test("a wake during a slow refresh joins it: one refresh, one socket", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answer = held<Response>();
+  const world = browser(() => answer.promise);
+  await signedIn(world);
+  void world.connection.start();
+  await settle(() => world.requests.length === 1);
+  void world.connection.wake();
+  void world.connection.wake();
+  answer.release(json(TOKENS));
+  await settle(() => world.sockets.length === 1);
+  await quiet();
+  assert.equal(world.requests.length, 1);
+  assert.equal(world.sockets.length, 1);
+  world.connection.stop();
+});
+
+test("after the organization turned browsers off, the alarm waits out the five minutes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser(() => json({ error: "temporarily_unavailable", error_description: "Browsers are turned off." }, 503));
+  await signedIn(world);
+  await world.connection.start();
+  assert.equal(world.connection.snapshot().status, "unavailable");
+  await world.connection.wake();
+  await quiet();
+  assert.equal(world.requests.length, 1);
+  world.connection.stop();
+});
+
+test("an account kept for the hosted service counts as signed out in a development build", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser(() => json(TOKENS));
+  await signedIn(world, "https://chatwithwork.com");
+  await world.connection.start();
+  await world.connection.wake();
+  await quiet();
+  assert.deepEqual(world.requests, []);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  world.connection.stop();
+});
