@@ -60,6 +60,8 @@ export class FakeServer {
   // Awaited before a chat's file is handed out, to answer it late.
   transferHold: (() => Promise<void>) | null = null;
   uploads: { transfer: string; body: Buffer; sha256: string }[] = [];
+  // Keeps a file sent into the chat, then drops the connection unanswered.
+  dropUploadAnswer = false;
   private buffer = Buffer.alloc(0);
   private waiting = new Map<number, (message: any) => void>();
   private nextId = 1;
@@ -160,6 +162,10 @@ export class FakeServer {
         const sha256 = createHash("sha256").update(body).digest("hex");
         if (sha256 !== request.headers["x-content-sha256"]) return this.json(response, 422, { error: "conflict" });
         this.uploads.push({ transfer: decodeURIComponent(upload[1]), body, sha256 });
+        if (this.dropUploadAnswer) {
+          request.socket.destroy();
+          return;
+        }
         return this.json(response, 201, { path: "saved.txt", size: body.length, content_type: "text/plain" });
       }
       response.writeHead(404).end();

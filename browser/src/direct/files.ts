@@ -25,6 +25,7 @@ import { finish, type Answer, type CallDeadline, type Caller, type ChatFiles, ty
 const TAB = "A tab's id from `browser_tabs`. Default: the group's tab used last.";
 const DRY_RUN = "Check the action and describe it, with a screenshot, without doing it.";
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const SAVED_UNKNOWN = "Whether the file was saved isn't known: check the chat's files for it before trying again";
 
 export const FILE_DEFINITIONS: Definition[] = [
   {
@@ -128,15 +129,25 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 // A request as the device inside the call: dropped when the call ends
 // (its deadline, or Stop), and never started once it has. `ready` checks the
 // rules as they are right before it goes (Stop, the site), since the call's
-// own watch of Stop looks only every so often.
-async function asDevice(device: Device, deadline: CallDeadline, failure: string, ready: () => void, method: string, path: string, init: RequestInit = {}): Promise<Response> {
-  const go = () => {
+// own watch of Stop looks only every so often. `failure` is what a request
+// that never went says; one that changes something says `unknown` once it
+// went, since Chat with Work may have done it before its answer was lost,
+// and so does the call ending after that.
+async function asDevice(device: Device, deadline: CallDeadline, failure: string, ready: () => void, method: string, path: string, init: RequestInit = {}, unknown?: string): Promise<Response> {
+  const allowed = () => {
     deadline.check();
     ready();
   };
-  go();
+  allowed();
+  let went = false;
+  const go = () => {
+    allowed();
+    went = true;
+    if (unknown) deadline.outcomeUnknown(unknown);
+  };
   return device.asDevice(method, path, { ...init, signal: deadline.signal }, go).catch((error) => {
     deadline.check();
+    if (went && unknown) throw new ToolError("unavailable", `the connection to Chat with Work ended before it answered. ${unknown}`);
     if (error instanceof ToolError) throw error;
     throw new ToolError("unavailable", failure);
   });
@@ -252,7 +263,7 @@ async function download(device: Device, args: Params, environment: Environment, 
   const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", () => checkSite(fetched.url, environment), "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
     body: bytes as BodyInit,
     headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": sha256 },
-  });
+  }, SAVED_UNKNOWN);
   const answer = await response.json().catch(() => ({})) as Record<string, unknown>;
   // Stopped, or the site taken off the list, while Chat with Work kept it:
   // nothing more goes out, and the refusal doesn't claim the file wasn't

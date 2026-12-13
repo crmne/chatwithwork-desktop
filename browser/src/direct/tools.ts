@@ -72,6 +72,7 @@ export class CallDeadline {
   private readonly controller = new AbortController();
   private readonly timer: ReturnType<typeof setTimeout>;
   private watcher: ReturnType<typeof setInterval> | undefined;
+  private unknown: string | undefined;
 
   constructor(ms = CALL_TIMEOUT_MS, message = "the browser didn't finish in time; nothing more was done") {
     this.timer = setTimeout(() => this.controller.abort(new ToolError("page_error", message)), ms);
@@ -88,15 +89,29 @@ export class CallDeadline {
     }, STOP_CHECK_MS);
   }
 
+  // Once a request that changes something has gone (a file sent into the
+  // chat), the call ending can't say nothing was done: why it ended says
+  // `note` too, what may have happened and what to check.
+  outcomeUnknown(note: string): void {
+    this.unknown = note;
+  }
+
+  // Why the call ended.
+  reason(): unknown {
+    const reason = this.signal.reason;
+    if (!this.unknown || !(reason instanceof ToolError)) return reason;
+    return new ToolError(reason.code, `${reason.message.replace(/; nothing more was done$/, "")}. ${this.unknown}`);
+  }
+
   // Throws why the call ended, if it has.
   check(): void {
-    if (this.signal.aborted) throw this.signal.reason;
+    if (this.signal.aborted) throw this.reason();
   }
 
   race<T>(work: Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      if (this.signal.aborted) return reject(this.signal.reason);
-      const ended = () => reject(this.signal.reason);
+      if (this.signal.aborted) return reject(this.reason());
+      const ended = () => reject(this.reason());
       this.signal.addEventListener("abort", ended, { once: true });
       work.then(resolve, reject).finally(() => this.signal.removeEventListener("abort", ended));
     });

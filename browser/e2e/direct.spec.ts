@@ -219,6 +219,17 @@ test("uploads come from the chat's files and downloads go into them, each throug
   expect(server.uploads[0].body.toString()).toBe("numbers");
   expect(server.uploads[0].transfer).toBe("upload-1");
 
+  // Chat with Work kept the file and the answer was lost: whether it was
+  // saved isn't known, never "nothing was saved".
+  server.dropUploadAnswer = true;
+  const lost = await server.call("browser_download", { url: `${site.origin}/report.txt`, name: "again.txt", transfer: "upload-2" });
+  expect(lost.structuredContent?.error?.code, JSON.stringify(lost)).toBe("unavailable");
+  expect(lost.structuredContent.error.message).toContain("check the chat's files");
+  expect(lost.structuredContent.error.message).not.toContain("nothing was saved");
+  // Chrome itself may send it again on a fresh connection when a reused one
+  // closed unanswered; the grant is the server's to honour once.
+  expect(server.uploads.slice(1).map((upload) => upload.transfer)).toContain("upload-2");
+  expect(server.uploads.slice(1).every((upload) => upload.transfer === "upload-2")).toBe(true);
 });
 
 test("automatic actions type into what has focus, never press a key that pays, and an upload that leaves says it happened", async () => {

@@ -209,6 +209,67 @@ test("an upload reads the sites as they are each time it looks, not as they were
   assert.equal(policy.stopped, true);
 });
 
+const download = { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" };
+const page = () => ({ url: "https://github.com/a.pdf", name: "a.pdf", mime_type: "application/pdf", data: btoa("abc") });
+const unknown = (expected: string) => (error: unknown) =>
+  code(expected)(error) && /isn't known: check the chat's files/.test((error as Error).message) && !/nothing was saved/.test((error as Error).message);
+
+test("a download whose request went and then lost its connection says its outcome isn't known", async () => {
+  const { env } = environment({}, page);
+  env.files = chatFiles({
+    asDevice: async (_method: string, _path: string, _init?: RequestInit, beforeSend?: () => void) => {
+      beforeSend?.();
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  await assert.rejects(callTool("browser_download", download, person, env), unknown("unavailable"));
+});
+
+test("a download whose request never went still says nothing was saved", async () => {
+  const { env } = environment({}, page);
+  env.files = chatFiles({ asDevice: async () => { throw new TypeError("Failed to fetch"); } });
+  await assert.rejects(callTool("browser_download", download, person, env),
+    (error: unknown) => code("unavailable")(error) && /nothing was saved/.test((error as Error).message));
+});
+
+test("a download whose request went says its outcome isn't known when the call's deadline passes or Stop is pressed", async (t) => {
+  // Sent, and Chat with Work hasn't answered: the request waits until the
+  // call ends.
+  const sent = (went: () => void) => ({
+    asDevice: (_method: string, _path: string, init?: RequestInit, beforeSend?: () => void) => new Promise<Response>((_, reject) => {
+      beforeSend?.();
+      went();
+      init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }),
+  });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  {
+    let went: () => void = () => {};
+    const going = new Promise<void>((resolve) => { went = resolve; });
+    const { env } = environment({}, page);
+    const deadline = new CallDeadline(30);
+    try {
+      const call = deadline.race(chatFiles(sent(went)).call("browser_download", download, env, person, deadline));
+      await going;
+      t.mock.timers.tick(30);
+      await assert.rejects(call, unknown("page_error"));
+    } finally {
+      deadline.end();
+    }
+  }
+  {
+    let went: () => void = () => {};
+    const going = new Promise<void>((resolve) => { went = resolve; });
+    const { env, stop } = environment({}, page);
+    env.files = chatFiles(sent(went));
+    const call = callTool("browser_download", download, person, env);
+    await going;
+    stop();
+    t.mock.timers.tick(50);
+    await assert.rejects(call, unknown("browser_stopped"));
+  }
+});
+
 test("Stop or a site taken off the list while a request gets its token keeps it from going, checked right before it does", async () => {
   for (const change of ["stop", "site"] as const) {
     const posted: string[] = [];
