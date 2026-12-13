@@ -29,6 +29,6 @@ Nothing here is submitted without Carmine's go-ahead. In order:
 
 ## After it's live
 
-- [ ] Install it from the store in a throwaway profile with no Chat with Work Desktop, open its menu, Sign in, approve at chatwithwork.com/device, allow a site, and check the menu says Ready and a chat can open that site.
+- [ ] Install it from the store in a throwaway profile with no Chat with Work Desktop, open its menu, Sign in, approve at chatwithwork.com/device, allow a site, turn on Allow actions (leave Ask before actions on), and check the menu says Ready and a chat can open that site.
 - [ ] With Chat with Work Desktop: `cww browser enable`, and check the menu says Ready and lists Desktop's sites.
 - [ ] Edge: the same package is accepted from the Chrome Web Store; publishing on Microsoft Edge Add-ons as well would give it another ID, which `cww` would need to allow (`bridge::origins`).
