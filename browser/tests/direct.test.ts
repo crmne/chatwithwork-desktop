@@ -698,3 +698,18 @@ test("a worker that restarts during the five-minute wait waits out the rest of i
   await settle(() => world.requests.length === 2);
   restarted.stop();
 });
+
+test("a read's hour starts when it returns its characters, and it holds them while it runs", () => {
+  let now = 0;
+  const limiter = new Limiter({ calls_per_minute: 0, changes_per_minute: 0, read_chars_per_chat_hour: 10 }, () => now);
+  const read = limiter.reserveRead("1");
+  assert.equal(read.allowance, 10);
+  const used = (error: unknown) => error instanceof ToolError && error.code === "rate_limited";
+  assert.throws(() => limiter.readAllowance("1"), used, "held while it runs");
+  now = 17_000;
+  read.settle(10);
+  now = 3_600_001;
+  assert.throws(() => limiter.readAllowance("1"), used, "still within the hour since it returned");
+  now = 17_000 + 3_600_001;
+  assert.equal(limiter.readAllowance("1"), 10);
+});

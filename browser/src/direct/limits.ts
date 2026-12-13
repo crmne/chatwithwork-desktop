@@ -64,7 +64,9 @@ export class Limiter {
   // The characters one read may return now for `chat`, held for it until
   // it ends: two reads in the same chat at once can't both be given what's
   // left of the hour. `settle` keeps what the read returned and gives back
-  // the rest; call it with 0 when the read failed.
+  // the rest; call it with 0 when the read failed. What it kept counts from
+  // when the read ended, as a read recorded then did: a slow read returned
+  // its characters then, so its hour starts then.
   reserveRead(chat: string): { allowance: number; settle(chars: number): void } {
     const allowance = this.readAllowance(chat);
     if (this.limits.read_chars_per_chat_hour <= 0) return { allowance, settle: () => {} };
@@ -79,6 +81,7 @@ export class Limiter {
         if (settled) return;
         settled = true;
         held.chars = Math.max(0, chars);
+        held.at = this.now();
       },
     };
   }
