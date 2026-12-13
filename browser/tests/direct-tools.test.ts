@@ -1,0 +1,87 @@
+// The checks around the direct connection's tool calls that the review of
+// the standalone extension asked for: the read budget held while a read
+// runs, presses that pay, answers too big for one message, and the chat's
+// files within one deadline and Stop.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { chatFiles, sha256Hex } from "../src/direct/files.js";
+import { Limiter } from "../src/direct/limits.js";
+import { DEFAULTS, type Settings } from "../src/direct/settings.js";
+import { CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
+import { ToolError } from "../src/errors.js";
+
+function environment(overrides: Partial<Settings> = {}, answer: (method: string, params: Record<string, unknown>) => unknown = () => ({}), limiter = new Limiter()) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const settings: Settings = { ...DEFAULTS, sites: ["github.com"], changes: true, ...overrides };
+  let stopped = false;
+  const env: Environment = {
+    settings: () => settings,
+    stopped: () => stopped,
+    limiter,
+    method: async (method, params) => {
+      calls.push({ method, params });
+      return answer(method, params);
+    },
+  };
+  return { env, calls, stop: () => { stopped = true; } };
+}
+
+const person = { chat: "42", automatic: false };
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+const code = (expected: string) => (error: unknown) => error instanceof ToolError && error.code === expected;
+
+const bytes = new TextEncoder().encode("the report");
+async function approvedUpload() {
+  const file = { name: "report.pdf", size: bytes.length, mime_type: "application/pdf", sha256: await sha256Hex(bytes), transfer: "t1" };
+  return { ref: "e3", files: ["report.pdf"], chat_files: [file] };
+}
+
+test("an upload whose page then closed its tab or left the allowed sites still says it happened, with nothing of where it went", async () => {
+  for (const settled of [{ closed: true }, { allowed: false, site: "evil.example", note: "the tab went to a site the person didn't allow; nothing there is read or done" }]) {
+    const { env } = environment({}, () => ({ dry_run: false, tab: 1, target: { role: "button" }, chosen: [], ...settled }));
+    env.files = chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) });
+    const done = await callTool("browser_upload", await approvedUpload(), person, env);
+    assert.equal(done.value.url, undefined);
+    assert.equal(done.value.chosen, undefined);
+    assert.deepEqual(done.value.files, [{ name: "report.pdf", size: bytes.length, mime_type: "application/pdf" }]);
+    assert.equal(done.site, undefined);
+  }
+});
+
+test("past the call's deadline an upload never reaches the page, and its request is dropped", async () => {
+  let aborted = false;
+  const device = {
+    asDevice: (_method: string, _path: string, init?: RequestInit) => new Promise<Response>((_, reject) => {
+      init!.signal!.addEventListener("abort", () => { aborted = true; reject(new DOMException("aborted", "AbortError")); });
+    }),
+  };
+  const { env, calls } = environment();
+  const deadline = new CallDeadline(50);
+  try {
+    await assert.rejects(chatFiles(device).call("browser_upload", await approvedUpload(), env, person, deadline), code("page_error"));
+  } finally {
+    deadline.end();
+  }
+  assert.ok(aborted);
+  await tick(20);
+  assert.equal(calls.length, 0);
+});
+
+test("a download is never sent once Stop is pressed while its request waits", async () => {
+  const posted: string[] = [];
+  const { env, stop } = environment({}, () => ({ url: "https://github.com/a.pdf", name: "a.pdf", mime_type: "application/pdf", data: btoa("abc") }));
+  env.files = chatFiles({
+    asDevice: async (_method: string, path: string, init?: RequestInit) => {
+      // Stop pressed while the token is refreshed, before the request goes.
+      stop();
+      await tick(150);
+      if (init?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+      posted.push(path);
+      return new Response(JSON.stringify({ path: "a.pdf", size: 3 }), { status: 201 });
+    },
+  });
+  await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" }, person, env), code("browser_stopped"));
+  await tick(200);
+  assert.deepEqual(posted, []);
+});

@@ -51,12 +51,62 @@ export interface Environment {
 
 export interface ChatFiles {
   definitions: Definition[];
-  call(name: string, args: Params, environment: Environment, caller: Caller): Promise<Answer>;
+  call(name: string, args: Params, environment: Environment, caller: Caller, deadline: CallDeadline): Promise<Answer>;
 }
 
 // How long one call may take the extension, as the daemon waits (18 s),
 // inside the server's 20.
 export const CALL_TIMEOUT_MS = 18_000;
+// How often a call with several steps looks whether the person pressed
+// Stop: nothing tells the tools at once, and a step that hasn't started by
+// then never starts.
+const STOP_CHECK_MS = 50;
+
+// One deadline for a whole call of several steps (a file's transfer and
+// the page's part): past it, or once the person stops the browser, the call
+// fails, and its signal is aborted, so no step that hasn't started yet
+// starts, and a request to Chat with Work still waiting is dropped. Racing
+// only the answer would let a late step change the page after Chat with
+// Work stopped waiting.
+export class CallDeadline {
+  private readonly controller = new AbortController();
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private watcher: ReturnType<typeof setInterval> | undefined;
+
+  constructor(ms = CALL_TIMEOUT_MS, message = "the browser didn't finish in time; nothing more was done") {
+    this.timer = setTimeout(() => this.controller.abort(new ToolError("page_error", message)), ms);
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  // Ends the call as browser_stopped as soon as `stopped` says so.
+  watch(stopped: () => boolean): void {
+    this.watcher = setInterval(() => {
+      if (stopped()) this.controller.abort(browserStopped());
+    }, STOP_CHECK_MS);
+  }
+
+  // Throws why the call ended, if it has.
+  check(): void {
+    if (this.signal.aborted) throw this.signal.reason;
+  }
+
+  race<T>(work: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.signal.aborted) return reject(this.signal.reason);
+      const ended = () => reject(this.signal.reason);
+      this.signal.addEventListener("abort", ended, { once: true });
+      work.then(resolve, reject).finally(() => this.signal.removeEventListener("abort", ended));
+    });
+  }
+
+  end(): void {
+    clearTimeout(this.timer);
+    clearInterval(this.watcher);
+  }
+}
 
 // The tools offered now: none while the browser is off, the reads, and the
 // actions while the person allowed them.
@@ -134,7 +184,13 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   }
   environment.limiter.checkCall();
   if (environment.files?.definitions.some((entry) => entry.name === name)) {
-    return environment.files.call(name, args, environment, caller);
+    const deadline = new CallDeadline();
+    deadline.watch(() => environment.stopped() || !environment.settings().enabled);
+    try {
+      return await deadline.race(environment.files.call(name, args, environment, caller, deadline));
+    } finally {
+      deadline.end();
+    }
   }
 
   const isChange = definition.kind !== "read";

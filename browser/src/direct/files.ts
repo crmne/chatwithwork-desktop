@@ -20,7 +20,7 @@ import { hostOfUrl, siteAllowed } from "../sites.js";
 import type { DirectConnection } from "./connection.js";
 import type { Definition } from "./definitions.js";
 import { autoApproves, policyOf } from "./settings.js";
-import { finish, type Answer, type Caller, type ChatFiles, type Environment, type Params } from "./tools.js";
+import { finish, type Answer, type CallDeadline, type Caller, type ChatFiles, type Environment, type Params } from "./tools.js";
 
 const TAB = "A tab's id from `browser_tabs`. Default: the group's tab used last.";
 const DRY_RUN = "Check the action and describe it, with a screenshot, without doing it.";
@@ -83,7 +83,7 @@ export interface Device {
 export function chatFiles(device: Device | DirectConnection): ChatFiles {
   return {
     definitions: FILE_DEFINITIONS,
-    call: (name, args, environment, caller) => name === "browser_upload" ? upload(device, args, environment, caller) : download(device, args, environment, caller),
+    call: (name, args, environment, caller, deadline) => name === "browser_upload" ? upload(device, args, environment, caller, deadline) : download(device, args, environment, caller, deadline),
   };
 }
 
@@ -91,9 +91,13 @@ function needsApproval(message: string): ToolError {
   return new ToolError("needs_approval", message);
 }
 
+function checkStopped(environment: Environment): void {
+  if (environment.stopped() || !environment.settings().enabled) throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser");
+}
+
 function checkSite(url: unknown, environment: Environment): string {
   const settings = environment.settings();
-  if (environment.stopped() || !settings.enabled) throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser");
+  checkStopped(environment);
   if (typeof url !== "string" || !siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) {
     throw new ToolError("site_not_allowed", `${typeof url === "string" ? hostOfUrl(url) || "that page" : "that page"} isn't on the sites the person allowed for Chat with Work in this browser`);
   }
@@ -118,23 +122,35 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+// A request as the device inside the call: dropped when the call ends
+// (its deadline, or Stop), and never started once it has.
+async function asDevice(device: Device, deadline: CallDeadline, failure: string, method: string, path: string, init: RequestInit = {}): Promise<Response> {
+  deadline.check();
+  return device.asDevice(method, path, { ...init, signal: deadline.signal }).catch(() => {
+    deadline.check();
+    throw new ToolError("unavailable", failure);
+  });
+}
+
 // The bytes of one of the chat's files, as the grant names it, only if
 // they're exactly the size and SHA-256 the card showed.
-async function fetchChatFile(device: Device, file: ChatFile): Promise<Uint8Array> {
-  const response = await device.asDevice("GET", `/desktop/chat_file_transfers/${encodeURIComponent(file.transfer!)}`).catch(() => {
-    throw new ToolError("unavailable", "couldn't fetch the file from Chat with Work; nothing was uploaded");
-  });
+async function fetchChatFile(device: Device, file: ChatFile, deadline: CallDeadline): Promise<Uint8Array> {
+  const failure = "couldn't fetch the file from Chat with Work; nothing was uploaded";
+  const response = await asDevice(device, deadline, failure, "GET", `/desktop/chat_file_transfers/${encodeURIComponent(file.transfer!)}`);
   if (!response.ok) throw new ToolError("conflict", `Chat with Work no longer hands out ${file.name} for this upload; ask again`);
   const declared = Number(response.headers.get("content-length") ?? "0");
   if (declared > file.size) throw new ToolError("conflict", `${file.name} isn't the file approved; nothing was uploaded`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const bytes = new Uint8Array(await response.arrayBuffer().catch(() => {
+    deadline.check();
+    throw new ToolError("unavailable", failure);
+  }));
   if (bytes.length !== file.size || (await sha256Hex(bytes)) !== file.sha256) {
     throw new ToolError("conflict", `${file.name} isn't the file approved; nothing was uploaded`);
   }
   return bytes;
 }
 
-async function upload(device: Device, args: Params, environment: Environment, caller: Caller): Promise<Answer> {
+async function upload(device: Device, args: Params, environment: Environment, caller: Caller, deadline: CallDeadline): Promise<Answer> {
   const dry = args.dry_run === true;
   // An upload sends the person's files to a website: it waits for their
   // approval of that very upload, whatever the automatic-actions choice.
@@ -145,10 +161,22 @@ async function upload(device: Device, args: Params, environment: Environment, ca
   if (!dry) {
     environment.limiter.checkChange();
     const bytes: Uint8Array[] = [];
-    for (const file of files) bytes.push(await fetchChatFile(device, file));
+    for (const file of files) bytes.push(await fetchChatFile(device, file, deadline));
     params.files = files.map(({ name, size, mime_type }, index) => ({ name, size, mime_type, bytes: bytes[index] }));
   }
+  // Past the deadline, or after Stop, the page is never handed the files.
+  deadline.check();
   const value = await environment.method("upload_bytes", params, policyOf(environment.settings(), environment.stopped())) as Record<string, unknown>;
+  // The page took the files and then closed its tab or went to a site that
+  // isn't allowed: the upload happened, and the answer says so with only
+  // what the extension already gave (no address, nothing of the new page).
+  if (!dry && value && (value.closed === true || value.allowed === false)) {
+    checkStopped(environment);
+    delete value.chosen;
+    delete value.url;
+    value.files = files.map(({ name, size, mime_type }) => ({ name, size, mime_type }));
+    return finish("browser_upload", value);
+  }
   const url = checkSite(value?.url, environment);
   const chosen = Array.isArray(value.chosen) ? value.chosen as { name: string; size: number }[] : [];
   if (!dry && chosen.length > 0 && (chosen.length !== files.length || chosen.some((entry, index) => entry.name !== files[index].name || entry.size !== files[index].size))) {
@@ -159,7 +187,7 @@ async function upload(device: Device, args: Params, environment: Environment, ca
   return finish("browser_upload", value, url);
 }
 
-async function download(device: Device, args: Params, environment: Environment, caller: Caller): Promise<Answer> {
+async function download(device: Device, args: Params, environment: Environment, caller: Caller, deadline: CallDeadline): Promise<Answer> {
   const dry = args.dry_run === true;
   if (typeof args.name !== "string" || !args.name.trim()) throw new ToolError("invalid_argument", "name is required: the new file's name in this chat's files");
   const fetchParams: Params = {};
@@ -173,6 +201,7 @@ async function download(device: Device, args: Params, environment: Environment, 
   const policy = () => policyOf(environment.settings(), environment.stopped());
   if (dry || automatic) {
     if (automatic) checkAutomatic();
+    deadline.check();
     const checked = await environment.method("fetch", { ...fetchParams, dry_run: true }, policy()) as Record<string, unknown>;
     const url = checkSite(checked?.url, environment);
     if (dry) return finish("browser_download", { dry_run: true, url, name: checked.name ?? null, path: args.name }, url);
@@ -182,17 +211,28 @@ async function download(device: Device, args: Params, environment: Environment, 
     throw new ToolError("invalid_argument", "Chat with Work didn't hand over where this file goes; ask again");
   }
   environment.limiter.checkChange();
+  deadline.check();
   const fetched = await environment.method("fetch", fetchParams, policy()) as Record<string, unknown>;
-  const url = checkSite(fetched?.url, environment);
+  checkSite(fetched?.url, environment);
   const binary = atob(typeof fetched.data === "string" ? fetched.data : "");
   const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  const response = await device.asDevice("POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
+  const sha256 = await sha256Hex(bytes);
+  // The person may have pressed Stop, or taken the site off the list, while
+  // the file was fetched and hashed: it's sent only under the rules as they
+  // are now, and a Stop pressed while the request waits for its token drops
+  // it before it starts (the call's signal). One already accepted by Chat
+  // with Work can't be taken back.
+  const url = checkSite(fetched.url, environment);
+  const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
     body: bytes as BodyInit,
-    headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": await sha256Hex(bytes) },
-  }).catch(() => {
-    throw new ToolError("unavailable", "couldn't send the file to Chat with Work; nothing was saved");
+    headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": sha256 },
   });
   const answer = await response.json().catch(() => ({})) as Record<string, unknown>;
+  // Stopped while Chat with Work kept it: nothing more goes out, and the
+  // refusal doesn't claim the file wasn't saved.
+  if (environment.stopped() || !environment.settings().enabled) {
+    throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser; the file may already be in the chat's files");
+  }
   if (!response.ok) {
     const code = answer.error === "exists" ? "conflict" : answer.error === "too_large" ? "too_large" : "unavailable";
     throw new ToolError(code, typeof answer.error_description === "string" ? answer.error_description.slice(0, 300) : "Chat with Work didn't keep the file");
