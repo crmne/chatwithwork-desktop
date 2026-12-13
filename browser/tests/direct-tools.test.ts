@@ -177,22 +177,28 @@ test("an automatic typing that ends with Enter is refused when Enter would pay, 
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
 });
 
-test("an upload hands the page its call's signal, which its deadline aborts", async () => {
-  let signal: AbortSignal | undefined;
-  const { env } = environment({}, async (_, params) => {
-    signal = params.signal as AbortSignal;
-    await tick(100);
-    return { dry_run: false, tab: 1, url: "https://github.com/", chosen: [] };
+test("an upload hands the page its call's signal, which its deadline aborts", async (t) => {
+  // The deadline passes only once the page holds the signal, and the page's
+  // part never ends by itself: no wall clock decides the order.
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let held: (signal: AbortSignal) => void = () => {};
+  const holding = new Promise<AbortSignal>((resolve) => { held = resolve; });
+  const { env } = environment({}, (_, params) => {
+    held(params.signal as AbortSignal);
+    return new Promise(() => {});
   });
   const deadline = new CallDeadline(30);
   try {
-    await assert.rejects(deadline.race(chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) }).call("browser_upload", await approvedUpload(), env, person, deadline)), code("page_error"));
+    const call = deadline.race(chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) }).call("browser_upload", await approvedUpload(), env, person, deadline));
+    const signal = await holding;
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(30);
+    await assert.rejects(call, code("page_error"));
+    assert.equal(signal.aborted, true);
+    assert.ok(code("page_error")(signal.reason));
   } finally {
     deadline.end();
   }
-  assert.ok(signal instanceof AbortSignal);
-  assert.equal(signal.aborted, true);
-  assert.ok(code("page_error")(signal.reason));
 });
 
 test("an upload reads the sites as they are each time it looks, not as they were when it started", async () => {
