@@ -28,9 +28,12 @@ export function checkProof(jwt: string, method: string, url: string, options: { 
   if (header.typ !== "dpop+jwt" || header.alg !== "EdDSA" || header.jwk?.kty !== "OKP" || header.jwk?.crv !== "Ed25519" || "d" in header.jwk) throw new Error("bad header");
   const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: header.jwk.x }, format: "jwk" });
   if (!verify(null, Buffer.from(`${head}.${body}`), key, Buffer.from(signature, "base64url"))) throw new Error("bad signature");
+  // The whole address without its query or fragment (RFC 9449, 4.3): a
+  // proof for another scheme, host, port or path is for another request.
   const target = new URL(url);
   const claimed = new URL(claims.htu);
-  if (claims.htm !== method || claimed.hostname !== target.hostname || claimed.pathname !== target.pathname) throw new Error("other request");
+  const bare = (address: URL) => `${address.protocol}//${address.host}${address.pathname}`;
+  if (claims.htm !== method || claimed.search || claimed.hash || bare(claimed) !== bare(target)) throw new Error("other request");
   if (Math.abs(Date.now() / 1000 - claims.iat) > 300 || !claims.jti) throw new Error("stale");
   if (options.accessToken && claims.ath !== b64url(createHash("sha256").update(options.accessToken).digest())) throw new Error("other token");
   if (options.nonce !== undefined && claims.nonce !== options.nonce) throw new Error("nonce");
@@ -197,9 +200,12 @@ export class FakeServer {
       if (this.buffer.length < 2) return;
       const opcode = this.buffer[0] & 0x0f;
       let length = this.buffer[1] & 0x7f;
-      let at = 2;
-      if (length === 126) { length = this.buffer.readUInt16BE(2); at = 4; }
-      else if (length === 127) { length = Number(this.buffer.readBigUInt64BE(2)); at = 10; }
+      // A frame can arrive in pieces: its extended length is read only
+      // once all of it is here.
+      const at = length === 126 ? 4 : length === 127 ? 10 : 2;
+      if (this.buffer.length < at) return;
+      if (length === 126) length = this.buffer.readUInt16BE(2);
+      else if (length === 127) length = Number(this.buffer.readBigUInt64BE(2));
       if (this.buffer.length < at + 4 + length) return;
       const mask = this.buffer.subarray(at, at + 4);
       const payload = Buffer.from(this.buffer.subarray(at + 4, at + 4 + length));

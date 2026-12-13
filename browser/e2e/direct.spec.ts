@@ -5,7 +5,7 @@
 // (fake-server.ts).
 
 import { chromium, expect, test, type BrowserContext, type Page } from "@playwright/test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EXTENSION_ID, extensionDir, inWorker, NO_HOSTED_SERVICE, serve } from "./harness.js";
@@ -26,9 +26,27 @@ test.beforeEach(async () => {
       <script>document.getElementById("f").addEventListener("change", async (e) => {
         const file = e.target.files[0]; document.getElementById("got").textContent = file.name + ": " + await file.text(); });</script>`,
     "/report.txt": { body: "numbers", headers: { "content-type": "text/plain" } },
+    // Moves on as soon as the file is chosen, to a site that isn't allowed.
+    "/leaves": `<title>Leaves</title><label>Attach <input type=file id=f></label>
+      <script>document.getElementById("f").addEventListener("change", () => { location.href = location.href.replace("127.0.0.1", "localhost"); });</script>`,
+    "/pay": `<title>Checkout</title><input id=coupon aria-label=Coupon><button id=pay onclick="document.title = 'Paid'">Pay €10</button>`,
   });
-  // No NativeMessagingHosts in this profile: there's no Desktop here.
-  context = await chromium.launchPersistentContext(join(home, "profile"), {
+  // Desktop's host, registered in this profile, exits without a word, as an
+  // absent one does: a Chat with Work Desktop installed on the machine
+  // running the tests (its system-wide host, which the profile's own
+  // overrides) never answers for it, so these tests always see the
+  // extension on its own.
+  const profile = join(home, "profile");
+  const hosts = join(profile, "NativeMessagingHosts");
+  mkdirSync(hosts, { recursive: true });
+  const silent = join(home, "no-desktop.sh");
+  writeFileSync(silent, "#!/bin/sh\nexit 0\n");
+  chmodSync(silent, 0o755);
+  writeFileSync(join(hosts, "com.chatwithwork.desktop.json"), JSON.stringify({
+    name: "com.chatwithwork.desktop", description: "No Chat with Work Desktop", path: silent, type: "stdio",
+    allowed_origins: [`chrome-extension://${EXTENSION_ID}/`],
+  }));
+  context = await chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: process.env.HEADED !== "1",
     args: [NO_HOSTED_SERVICE, `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
@@ -191,4 +209,50 @@ test("uploads come from the chat's files and downloads go into them, each throug
   expect(server.uploads).toHaveLength(1);
   expect(server.uploads[0].body.toString()).toBe("numbers");
   expect(server.uploads[0].transfer).toBe("upload-1");
+});
+
+test("automatic actions type into what has focus, never press a key that pays, and an upload that leaves says it happened", async () => {
+  const popup = await signIn();
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  popup.on("dialog", (dialog) => void dialog.accept());
+  await popup.locator("#ask").uncheck();
+  await expect(popup.locator("#ask")).not.toBeChecked();
+  const auto = { "com.chatwithwork/browserAutoApprove": true };
+
+  const opened = await server.call("browser_open", { url: `${site.origin}/pay` });
+  const tab = opened.structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Pay");
+
+  // Typing into the focused field runs, with its own check first.
+  await server.call("browser_press", { tab, key: "Tab", submits: false });
+  const typed = await server.call("browser_type", { tab, text: "SPRING" }, auto);
+  expect(typed.isError, JSON.stringify(typed)).toBe(false);
+
+  // Focus on "Pay €10": Enter would pay, so it asks, and the key never goes.
+  await server.call("browser_press", { tab, key: "Tab", submits: false });
+  const dry = await server.call("browser_press", { tab, key: "Enter", dry_run: true });
+  expect(dry.structuredContent.purchase).toBe(true);
+  const paid = await server.call("browser_press", { tab, key: "Enter" }, auto);
+  expect(paid.structuredContent?.error?.code, JSON.stringify(paid)).toBe("needs_approval");
+  const read = (await server.call("browser_read", { tab })).structuredContent;
+  expect(read.title).toBe("Checkout");
+
+  // The page takes the file and goes to a site that isn't allowed: the
+  // upload still happened, and nothing of the new page comes back.
+  const form = await server.call("browser_open", { url: `${site.origin}/leaves` });
+  const formTab = form.structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab: formTab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
+  const text = (await server.call("browser_read", { tab: formTab })).structuredContent.text as string;
+  const ref = /\[ref=(e\d+)\][^\n]*\[upload/.exec(text)?.[1] ?? /file.*\[ref=(e\d+)\]/i.exec(text)?.[1];
+  const bytes = Buffer.from("hello");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+  server.transfers.set("grant-3", bytes);
+  const file = { name: "hello.txt", size: bytes.length, mime_type: "text/plain", sha256 };
+  const done = await server.call("browser_upload", { tab: formTab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-3" }] });
+  expect(done.isError, JSON.stringify(done)).toBe(false);
+  expect(done.structuredContent.allowed).toBe(false);
+  expect(done.structuredContent.url).toBeUndefined();
+  expect(done.structuredContent.files).toEqual([{ name: "hello.txt", size: 5, mime_type: "text/plain" }]);
 });

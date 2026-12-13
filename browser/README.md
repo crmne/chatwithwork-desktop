@@ -13,7 +13,7 @@ npm run package    # chatwithwork-browser.zip for the Chrome Web Store
 npm run package:unpacked  # versioned ZIP for manual installation
 ```
 
-`npm run e2e` builds `cww` (`cargo build --bin cww` in the repository root) if it isn't built, starts a throwaway Chromium profile with the extension loaded and `cww` registered as its native messaging host in that profile, and stands in for the daemon on the control socket, except `daemon.spec.ts`, which runs the real `cww daemon run`, and `direct.spec.ts`, which loads the extension with no native host and signs it in on its own against a stand-in for Chat with Work's server that checks every DPoP proof as the server does (`e2e/fake-server.ts`). `HEADED=1` shows the browser.
+`npm run e2e` builds `cww` (`cargo build --bin cww` in the repository root) if it isn't built, starts a throwaway Chromium profile with the extension loaded and `cww` registered as its native messaging host in that profile, and stands in for the daemon on the control socket, except `daemon.spec.ts`, which runs the real `cww daemon run`, and `direct.spec.ts`, which loads the extension with a native host that never answers (as with no Desktop, even on a machine where Desktop is installed) and signs it in on its own against a stand-in for Chat with Work's server (`e2e/fake-server.ts`). The stand-in checks every DPoP proof's signature and key, its method and its whole address (scheme, host, port and path), its age, its access token's hash and the server's nonce where one is due. `HEADED=1` shows the browser.
 
 ## Trying it
 
