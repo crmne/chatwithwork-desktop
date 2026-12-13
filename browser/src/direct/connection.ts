@@ -17,6 +17,11 @@ export { DEFAULT_SERVER };
 const ACCOUNT_KEY = "directAccount";
 const SERVER_KEY = "directServer";
 const PAIRING_KEY = "directPairing";
+// When the server may be asked again after it said it's temporarily
+// unavailable (the organization turned browsers off), kept so a worker that
+// restarts meanwhile waits out the rest.
+const RETRY_KEY = "directRetry";
+const UNAVAILABLE_WAIT_MS = 5 * 60_000;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
 const STABLE_AFTER_MS = 60_000;
@@ -30,6 +35,11 @@ interface Account {
   device_id: string;
   refresh_token: string;
   organization?: string;
+}
+
+interface StoredRetry {
+  until: number;
+  message: string;
 }
 
 interface StoredPairing {
@@ -82,8 +92,14 @@ export function validServer(text: string): string | null {
 }
 
 // Work that a teardown made stale: Stop, Desktop taking over, signing out,
-// a cancelled or newer pairing. It stores nothing and opens nothing.
-class Superseded extends Error {}
+// a cancelled or newer pairing. It stores nothing and opens nothing; when the
+// teardown came while its account was being written, `written` is that
+// account, for a cancelled pairing to take back.
+class Superseded extends Error {
+  constructor(readonly written?: Account) {
+    super("superseded");
+  }
+}
 
 export class DirectConnection {
   private state: DirectState = { status: "signed_out", message: "", server: DEFAULT_SERVER, serverLocked: false };
@@ -103,6 +119,9 @@ export class DirectConnection {
   // The connection being opened, so a second call joins it rather than
   // opening another socket.
   private connecting: { generation: number; done: Promise<void> } | null = null;
+  // The account's writes and removals, one after another (`store`), so a
+  // removal never lands before a write it should undo.
+  private storing: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly environment: Environment, private readonly version: string, private readonly onChange: () => void) {}
 
@@ -172,8 +191,8 @@ export class DirectConnection {
 
   private async pair(server: string, generation: number): Promise<void> {
     try {
-      const key = await newKey();
-      if (generation !== this.generation) return;
+      const key = await newKey(() => generation === this.generation);
+      if (!key || generation !== this.generation) return;
       const agent = (navigator as Navigator & { userAgentData?: { brands: { brand: string }[]; platform?: string } }).userAgentData;
       const pairing: Pairing = await new ServerClient(server, key).startPairing(browserName(agent?.brands, agent?.platform), this.version);
       if (generation !== this.generation) return;
@@ -205,7 +224,7 @@ export class DirectConnection {
     this.stop();
     this.active = true;
     this.accessToken = null;
-    await chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY]);
+    await this.store(() => chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]));
     await forgetKey();
     this.set({ status: "signed_out", organization: undefined, userCode: undefined, message: "" });
   }
@@ -227,12 +246,19 @@ export class DirectConnection {
     if (!key) return this.cancelPairing();
     try {
       const tokens = await new ServerClient(pairing.server, key).redeem(pairing.device_code);
-      await this.keep(pairing.server, tokens, generation);
+      const account = await this.keep(pairing.server, tokens, generation);
       await chrome.storage.local.remove(PAIRING_KEY);
+      if (generation !== this.generation) throw new Superseded(account);
       this.set({ userCode: undefined });
       await this.connect();
     } catch (error) {
-      if (error instanceof Superseded || generation !== this.generation) return;
+      if (error instanceof Superseded) {
+        // Cancelled once its account was written: the cancel wins, so the
+        // browser isn't left signed in behind a menu that says it isn't.
+        if (error.written) await this.takeBack(error.written);
+        return;
+      }
+      if (generation !== this.generation) return;
       if (error instanceof OAuthError && (error.code === "authorization_pending" || error.code === "slow_down")) {
         if (error.code === "slow_down") pairing.interval += 5;
         this.poll(pairing, generation);
@@ -244,18 +270,39 @@ export class DirectConnection {
   }
 
   // Keeps new tokens, unless what asked for them was torn down meanwhile:
-  // then a late answer never brings a signed-out account back.
-  private async keep(server: string, tokens: Tokens, generation: number): Promise<void> {
+  // then a late answer never brings a signed-out account back. The write
+  // waits its turn behind sign-out's removal, and a removal asked for while
+  // it's on its way waits for it, so neither lands out of order.
+  private async keep(server: string, tokens: Tokens, generation: number): Promise<Account> {
     const previous = await this.account();
-    if (generation !== this.generation) throw new Superseded();
     const account: Account = {
       server, device_id: tokens.device_id || previous?.device_id || "", refresh_token: tokens.refresh_token ?? previous?.refresh_token ?? "",
       organization: tokens.account?.name ?? previous?.organization,
     };
-    await chrome.storage.local.set({ [ACCOUNT_KEY]: account });
-    if (generation !== this.generation) throw new Superseded();
+    await this.store(async () => {
+      if (generation !== this.generation) throw new Superseded();
+      await chrome.storage.local.set({ [ACCOUNT_KEY]: account });
+    });
+    if (generation !== this.generation) throw new Superseded(account);
     this.accessToken = { value: tokens.access_token, expires: Date.now() + tokens.expires_in * 1000 };
     this.set({ organization: account.organization });
+    return account;
+  }
+
+  // Removes an account a cancelled pairing wrote, unless something since
+  // replaced it (a newer pairing) or removed it already (signing out).
+  private takeBack(account: Account): Promise<void> {
+    return this.store(async () => {
+      const stored = (await chrome.storage.local.get(ACCOUNT_KEY))[ACCOUNT_KEY] as Account | undefined;
+      if (stored?.refresh_token === account.refresh_token && stored.device_id === account.device_id) await chrome.storage.local.remove(ACCOUNT_KEY);
+    });
+  }
+
+  // Runs one write or removal of the account once those before it ended.
+  private store<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.storing.then(work, work);
+    this.storing = next.catch(() => {});
+    return next;
   }
 
   // The account signed in here, if this build may reach its server: one kept
@@ -297,6 +344,14 @@ export class DirectConnection {
   private async open(generation: number): Promise<void> {
     clearTimeout(this.retry);
     this.retryAt = 0;
+    // A wait the server asked for before this worker restarted still holds.
+    const waiting = (await chrome.storage.local.get(RETRY_KEY))[RETRY_KEY] as StoredRetry | undefined;
+    if (generation !== this.generation) return;
+    if (waiting && waiting.until > Date.now()) {
+      this.set({ status: "unavailable", message: waiting.message });
+      this.later(waiting.until - Date.now());
+      return;
+    }
     const account = await this.account();
     const key = await storedKey();
     if (generation !== this.generation) return;
@@ -311,14 +366,20 @@ export class DirectConnection {
     } catch (error) {
       if (error instanceof Superseded || generation !== this.generation) return;
       if (error instanceof OAuthError && error.code === "invalid_grant") {
-        await chrome.storage.local.remove(ACCOUNT_KEY);
+        await this.store(async () => {
+          if (generation === this.generation) await chrome.storage.local.remove(ACCOUNT_KEY);
+        });
         await forgetKey();
         this.set({ status: "signed_out", organization: undefined, message: error.reason === "revoked" ? "This browser was disconnected in Settings. Sign in again to connect it." : "Sign in again." });
         return;
       }
       if (error instanceof OAuthError && error.code === "temporarily_unavailable") {
         this.set({ status: "unavailable", message: error.message });
-        this.later(5 * 60_000);
+        this.later(UNAVAILABLE_WAIT_MS);
+        const retry: StoredRetry = { until: this.retryAt, message: error.message };
+        await this.store(async () => {
+          if (generation === this.generation) await chrome.storage.local.set({ [RETRY_KEY]: retry });
+        });
         return;
       }
       this.set({ status: "offline", message: describe(error) });

@@ -39,13 +39,30 @@ export async function storedKey(): Promise<DeviceKey | null> {
   return pair ? keyFromPair(pair) : null;
 }
 
-// A fresh key for a new pairing, replacing any before it.
-export async function newKey(): Promise<DeviceKey> {
+// Writes and deletions of the key, one after another: each starts only once
+// the one before it ended, so the last one asked for is the one that stays.
+let writing: Promise<unknown> = Promise.resolve();
+
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const next = writing.then(work, work);
+  writing = next.catch(() => {});
+  return next;
+}
+
+// A fresh key for a new pairing, replacing any before it. It's kept only if
+// `current` still says so when its turn to be written comes: a pairing that
+// a newer one replaced while its key was being made never overwrites the
+// newer one's key. Null when it wasn't kept.
+export async function newKey(current: () => boolean = () => true): Promise<DeviceKey | null> {
   const pair = await generatePair();
-  await transact("readwrite", (store) => store.put(pair, ID));
-  return keyFromPair(pair);
+  const kept = await inTurn(async () => {
+    if (!current()) return false;
+    await transact("readwrite", (store) => store.put(pair, ID));
+    return true;
+  });
+  return kept ? keyFromPair(pair) : null;
 }
 
 export async function forgetKey(): Promise<void> {
-  await transact("readwrite", (store) => store.delete(ID));
+  await inTurn(() => transact("readwrite", (store) => store.delete(ID)));
 }

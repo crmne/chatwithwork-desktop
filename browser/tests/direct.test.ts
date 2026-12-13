@@ -349,7 +349,7 @@ test("a success that isn't the server's JSON, or lacks what's needed, is refused
 // The connection itself, in a fake browser: its storage, IndexedDB, fetch
 // and WebSocket.
 import { DirectConnection } from "../src/direct/connection.js";
-import { newKey } from "../src/direct/keystore.js";
+import { newKey, storedKey } from "../src/direct/keystore.js";
 import { applyChange } from "../src/direct/settings.js";
 
 function install(name: string, value: unknown): void {
@@ -358,16 +358,17 @@ function install(name: string, value: unknown): void {
 
 // A minimal IndexedDB: one store, each request answered after a turn, and
 // the transaction completing (or aborting, as a full disk does) after that.
-function fakeIndexedDB(abortWrites = false) {
+// A key write waits for what `holdPut` returns, as a slow disk makes it.
+function fakeIndexedDB(abortWrites = false, holdPut?: () => Promise<void> | undefined) {
   const data = new Map<string, unknown>();
   const later = (work: () => void) => setImmediate(work);
   const database = {
     close() {},
     transaction() {
       const transaction: Record<string, unknown> & { error: unknown; oncomplete?: () => void; onabort?: () => void } = { error: null };
-      const request = (run: () => unknown, write: boolean) => {
+      const request = (run: () => unknown, write: boolean, hold?: Promise<void>) => {
         const answer: { result?: unknown; onsuccess?: () => void; onerror?: () => void } = {};
-        later(() => {
+        void (hold ?? Promise.resolve()).then(() => later(() => {
           answer.result = run();
           answer.onsuccess?.();
           later(() => {
@@ -376,12 +377,12 @@ function fakeIndexedDB(abortWrites = false) {
               transaction.onabort?.();
             } else transaction.oncomplete?.();
           });
-        });
+        }));
         return answer;
       };
       transaction.objectStore = () => ({
         get: (id: string) => request(() => data.get(id), false),
-        put: (value: unknown, id: string) => request(() => abortWrites ? undefined : data.set(id, value) && id, true),
+        put: (value: unknown, id: string) => request(() => abortWrites ? undefined : data.set(id, value) && id, true, holdPut?.()),
         delete: (id: string) => request(() => { data.delete(id); }, true),
       });
       return transaction;
@@ -408,26 +409,45 @@ function held<T>() {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
+// What a test holds back: a storage write or removal waits for what `storage`
+// returns for it, and a key write for what `keyWrite` returns, so each lands
+// when the test says, whatever was asked after it.
+interface Holds {
+  storage?: (operation: "set" | "remove", keys: string[]) => Promise<void> | undefined;
+  keyWrite?: () => Promise<void> | undefined;
+}
+
 // A fake browser whose server answers with `respond`, by path and grant.
-function browser(respond: (path: string, grant: string | undefined) => Response | Promise<Response>) {
+function browser(respond: (path: string, grant: string | undefined) => Response | Promise<Response>, holds: Holds = {}) {
   const storage: Record<string, unknown> = {};
   const requests: string[] = [];
+  // The public key each request's DPoP proof was signed with.
+  const signedWith: string[] = [];
   const sockets: { url: string; close(): void }[] = [];
   install("chrome", {
     storage: {
       local: {
         get: async (key: string) => (key in storage ? { [key]: structuredClone(storage[key]) } : {}),
-        set: async (items: Record<string, unknown>) => { Object.assign(storage, structuredClone(items)); },
-        remove: async (keys: string | string[]) => { for (const key of [keys].flat()) delete storage[key]; },
+        set: async (items: Record<string, unknown>) => {
+          const copy = structuredClone(items);
+          await holds.storage?.("set", Object.keys(items));
+          Object.assign(storage, copy);
+        },
+        remove: async (keys: string | string[]) => {
+          await holds.storage?.("remove", [keys].flat());
+          for (const key of [keys].flat()) delete storage[key];
+        },
       },
       managed: { get: async () => { throw new Error("no managed storage"); } },
     },
     tabs: { create: async () => ({}) },
   });
-  const idb = fakeIndexedDB();
+  const idb = fakeIndexedDB(false, holds.keyWrite);
   install("indexedDB", idb);
   install("fetch", async (input: string, init: RequestInit) => {
     const path = new URL(input).pathname;
+    const dpop = (init.headers as Record<string, string>).DPoP;
+    if (dpop) signedWith.push((decode(dpop.split(".")[0]).jwk as { x: string }).x);
     const grant = (JSON.parse(String(init.body)) as { grant_type?: string }).grant_type;
     requests.push(grant ? `${path} ${grant}` : path);
     return respond(path, grant);
@@ -441,7 +461,7 @@ function browser(respond: (path: string, grant: string | undefined) => Response 
     close() {}
   });
   const connection = new DirectConnection(environment().env, "0.2.0", () => {});
-  return { connection, storage, requests, sockets, idb };
+  return { connection, storage, requests, signedWith, sockets, idb };
 }
 
 async function settle(check: () => boolean): Promise<void> {
@@ -566,4 +586,115 @@ test("a menu change applies to the settings as they are, so two presses close to
   assert.deepEqual(applyChange(both, { remove: { sites: "github.com" } }).sites, ["example.com"]);
   assert.deepEqual(applyChange(both, { add: { sites: "*.evil" }, enabled: "yes", sites: [] }), both, "nothing else, and nothing malformed");
   assert.deepEqual(start.sites, ["github.com"], "the settings it started from are left alone");
+});
+
+const PAIRING = { device_code: "d", user_code: "BCDF-GHJK", verification_uri: "http://localhost:3000/a", verification_uri_complete: "http://localhost:3000/a?c=1", expires_in: 600, interval: 5 };
+
+// Holds the first storage operation `matches` picks until `release`.
+function holdFirst(matches: (operation: "set" | "remove", keys: string[]) => boolean) {
+  const gate = held<void>();
+  let holding = false;
+  return {
+    get holding() { return holding; },
+    release: () => gate.release(),
+    storage: (operation: "set" | "remove", keys: string[]) => {
+      if (holding || !matches(operation, keys)) return undefined;
+      holding = true;
+      return gate.promise;
+    },
+  };
+}
+
+test("two Sign in presses close together: the newer pairing's key is the one kept, and the one it signs with", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const firstWrite = held<void>();
+  let puts = 0;
+  const world = browser(() => json(PAIRING), { keyWrite: () => (++puts === 1 ? firstWrite.promise : undefined) });
+  await world.connection.start();
+  await world.connection.signIn();
+  await settle(() => puts === 1);
+  await world.connection.signIn();
+  await quiet();
+  firstWrite.release();
+  await settle(() => world.connection.snapshot().status === "pairing");
+  await quiet();
+  assert.equal(world.requests.length, 1, "the older pairing asks for nothing");
+  assert.equal((await storedKey())?.publicKey, world.signedWith[0]);
+  world.connection.stop();
+});
+
+test("signing out while a refreshed account is being written removes it after the write, never before", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const write = holdFirst((operation, keys) => operation === "set" && keys.includes("directAccount"));
+  const world = browser(() => json(TOKENS), write);
+  await signedIn(world);
+  void world.connection.start();
+  await settle(() => write.holding);
+  const out = world.connection.signOut();
+  await quiet();
+  write.release();
+  await out;
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+});
+
+// Signs in up to the redemption, which the server answers with tokens.
+async function redeeming(t: { mock: { timers: { enable(options: { apis: "setTimeout"[] }): void; tick(ms: number): void } } }, holds: Holds) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json(TOKENS), holds);
+  await world.connection.start();
+  await world.connection.signIn();
+  await settle(() => world.connection.snapshot().status === "pairing");
+  t.mock.timers.tick(5_000);
+  return world;
+}
+
+test("Cancel while the new account is being written takes it back once the write lands", async (t) => {
+  const write = holdFirst((operation, keys) => operation === "set" && keys.includes("directAccount"));
+  const world = await redeeming(t, write);
+  await settle(() => write.holding);
+  await world.connection.cancelPairing();
+  write.release();
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  world.connection.stop();
+});
+
+test("Cancel while the finished pairing is being removed connects nothing and keeps no account", async (t) => {
+  let world: ReturnType<typeof browser> | undefined;
+  const removal = holdFirst((operation, keys) => operation === "remove" && keys.includes("directPairing") && world?.storage.directAccount !== undefined);
+  world = await redeeming(t, removal);
+  await settle(() => removal.holding);
+  await world.connection.cancelPairing();
+  removal.release();
+  await quiet();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.sockets.length, 0);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+  world.connection.stop();
+});
+
+test("a worker that restarts during the five-minute wait waits out the rest of it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const world = browser(() => json({ error: "temporarily_unavailable", error_description: "Browsers are turned off." }, 503));
+  await signedIn(world);
+  await world.connection.start();
+  const { message } = world.connection.snapshot();
+  world.connection.stop();
+  t.mock.timers.tick(60_000);
+
+  const restarted = new DirectConnection(environment().env, "0.2.0", () => {});
+  await restarted.start();
+  await restarted.wake();
+  await quiet();
+  assert.equal(world.requests.length, 1, "nothing asked before the five minutes are up");
+  assert.deepEqual([restarted.snapshot().status, restarted.snapshot().message], ["unavailable", message]);
+
+  t.mock.timers.tick(4 * 60_000);
+  await settle(() => world.requests.length === 2);
+  restarted.stop();
 });
