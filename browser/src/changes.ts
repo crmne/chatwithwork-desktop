@@ -104,9 +104,29 @@ export interface Target {
   facts: ElementFacts;
 }
 
+// For the functions below that look at a form. A form's named controls
+// shadow its own properties (an input named `querySelector` hides the
+// method, and `form.querySelector(…)` throws), so a form is only ever asked
+// through the prototypes; and never by `instanceof`, which a node of a
+// same-origin frame fails. `ownerOf` is a control's form owner (`form="…"`
+// included), else the form around an element.
+const FORM_HELPERS = `
+  const nodeName = (n) => String(Object.getOwnPropertyDescriptor(Node.prototype, "nodeName").get.call(n)).toUpperCase();
+  const isForm = (n) => !!n && typeof n === "object" && nodeName(n) === "FORM";
+  const ownerOf = (el) => {
+    if (!isForm(el) && isForm(el.form)) return el.form;
+    return Element.prototype.closest.call(el, "form");
+  };
+  const all = (scope, selector) => {
+    const type = Object.getOwnPropertyDescriptor(Node.prototype, "nodeType").get.call(scope);
+    return Array.from((type === 9 ? Document : type === 11 ? DocumentFragment : Element).prototype.querySelectorAll.call(scope, selector));
+  };
+`;
+
 const FORM_OF = `function () {
-  const form = this.form || (this.closest && this.closest("form"));
-  return form ? { method: (form.getAttribute("method") || "get").toLowerCase() } : null;
+  ${FORM_HELPERS}
+  const form = ownerOf(this);
+  return form ? { method: String(Element.prototype.getAttribute.call(form, "method") || "get").toLowerCase() } : null;
 }`;
 
 const SHOWN_TEXT = `function () {
@@ -157,10 +177,11 @@ const AMOUNT_NEAR = `function () {
   const AMOUNT = /(?:[€$£¥₹]|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK)\\b)\\s?\\d[\\d.,\\u00a0\\u202f ]*\\d|\\d[\\d.,\\u00a0\\u202f ]*\\d?\\s?(?:€|£|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK|zł|kr|Kč)\\b)/;
   const TOTAL = /(total|gesamt|summe|totale|importo|montant|importe|amount|to pay|zu zahlen|da pagare|à payer|a pagar|grand)/i;
   const clean = (text) => String(text || "").replace(/[\\s\\u00a0\\u202f]+/g, " ").trim();
-  const own = clean(this.innerText || this.value || this.getAttribute("aria-label") || "").match(AMOUNT);
+  ${FORM_HELPERS}
+  const own = clean(this.innerText || this.value || Element.prototype.getAttribute.call(this, "aria-label") || "").match(AMOUNT);
   if (own) return clean(own[0]);
-  const scope = this.closest("form") || this.closest("[role=dialog], dialog, main, section, aside") || document.body;
-  const totals = Array.from(scope.querySelectorAll("*")).filter((e) => e.children.length <= 3 && TOTAL.test(e.textContent || "") && AMOUNT.test(e.textContent || ""));
+  const scope = ownerOf(this) || Element.prototype.closest.call(this, "[role=dialog], dialog, main, section, aside") || document.body;
+  const totals = all(scope, "*").filter((e) => e.children.length <= 3 && TOTAL.test(e.textContent || "") && AMOUNT.test(e.textContent || ""));
   const shown = totals.filter((e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; });
   const best = shown[shown.length - 1];
   const found = best && clean(best.textContent).match(AMOUNT);
@@ -171,29 +192,80 @@ export const PAYS = "this click pays or buys something, so it needs the person's
 
 // The submit button an element sits inside, if it isn't that button itself.
 const SUBMITTER = `function () {
-  const button = this.parentElement && this.parentElement.closest("button, input[type=submit], input[type=image]");
+  const parent = this.parentElement;
+  const button = parent && Element.prototype.closest.call(parent, "button, input[type=submit], input[type=image]");
   return button && button.form && (button.type === "submit" || button.type === "image") ? button : null;
 }`;
 
-// Whether the element's form asks for card details.
+// Whether the element's form asks for card details: in the form, or a
+// control outside it that names it (`form="…"`).
 export const PAYMENT_FORM = `function () {
-  const form = this.form || this.closest("form");
-  return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
+  ${FORM_HELPERS}
+  const CARD = '[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]';
+  const form = ownerOf(this);
+  if (!form) return false;
+  if (Element.prototype.querySelector.call(form, CARD)) return true;
+  const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get.call(form);
+  return Array.from(controls).some((control) => Element.prototype.matches.call(control, CARD));
+}`;
+
+// The button Enter in an input presses (HTML's implicit submission): the
+// first submit button in tree order whose form owner is the input's form,
+// inside it or outside it with form="…".
+const DEFAULT_BUTTON = `function () {
+  ${FORM_HELPERS}
+  const form = this.form;
+  if (!isForm(form)) return null;
+  const root = Node.prototype.getRootNode.call(form);
+  return all(root, "button, input").find((el) => el.form === form && (nodeName(el) === "BUTTON" ? el.type === "submit" : el.type === "submit" || el.type === "image")) || null;
 }`;
 
 export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts | null = null, surfaceId?: number): Promise<{ purchase?: true; amount?: string }> {
-  const formPays = await callOn<boolean>(tabId, t.backendNodeId, PAYMENT_FORM).catch(() => false);
-  // The surface the press lands on counts as much as the element: a radio
-  // inside a submit button sends the button's form.
-  const surfacePays = surface && surfaceId !== undefined && submitReason(surface) ? await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM).catch(() => false) : false;
-  // A press on something inside a submit button (a span with its own click
-  // handler) still sends the button's form.
-  const submitterId = await relatedNode(tabId, t.backendNodeId, SUBMITTER).catch(() => undefined);
-  const submitter = submitterId !== undefined && submitterId !== surfaceId ? await surfaceFacts(tabId, submitterId).catch(() => null) : null;
-  const submitterPays = !!submitter && (!!purchaseReason(submitter) || (!!submitReason(submitter) && await callOn<boolean>(tabId, submitterId!, PAYMENT_FORM).catch(() => false)));
-  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts)) && !surfacePays && !submitterPays) return {};
+  let pays: boolean;
+  try {
+    pays = await paysOrBuys(tabId, t, surface, surfaceId);
+  } catch {
+    // A check that failed can't say the press doesn't pay: it counts as
+    // one that does, which the person approves on its own card.
+    pays = true;
+  }
+  if (!pays) return {};
   const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
   return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
+}
+
+async function paysOrBuys(tabId: number, t: Target, surface: ElementFacts | null, surfaceId?: number): Promise<boolean> {
+  if (purchaseReason(t.facts) || (surface && purchaseReason(surface))) return true;
+  if (submitReason(t.facts) && await callOn<boolean>(tabId, t.backendNodeId, PAYMENT_FORM)) return true;
+  // The surface the press lands on counts as much as the element: a radio
+  // inside a submit button sends the button's form.
+  if (surface && surfaceId !== undefined && submitReason(surface) && await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM)) return true;
+  // A press on something inside a submit button (a span with its own click
+  // handler) still sends the button's form.
+  const submitterId = await relatedNode(tabId, t.backendNodeId, SUBMITTER);
+  if (submitterId === undefined || submitterId === surfaceId) return false;
+  const submitter = await surfaceFacts(tabId, submitterId);
+  return !!purchaseReason(submitter) || (!!submitReason(submitter) && await callOn<boolean>(tabId, submitterId, PAYMENT_FORM));
+}
+
+// Whether Enter or Space on what has focus pays or buys, by the same rule
+// as a click on it. Enter in an input sends its form as the form's default
+// button would, so that button is judged too; only in an input: Enter in a
+// textarea or an editor makes a new line. A default button that couldn't
+// be looked up may pay, which the person decides; a form without one sends
+// nothing that pays by a button.
+export async function pressPays(tabId: number, key: string, focus: Target | null): Promise<{ purchase?: true; amount?: string }> {
+  if (!focus || (key !== "Enter" && key !== "Space")) return {};
+  const own = await purchaseOf(tabId, focus);
+  if (own.purchase || key !== "Enter" || focus.facts.tag !== "input") return own;
+  let submitter: Target | null;
+  try {
+    const id = await relatedNode(tabId, focus.backendNodeId, DEFAULT_BUTTON);
+    submitter = id === undefined ? null : { tabId, backendNodeId: id, facts: await surfaceFacts(tabId, id) };
+  } catch {
+    return { purchase: true };
+  }
+  return submitter ? purchaseOf(tabId, submitter) : own;
 }
 
 // Whether a field holds the text typed (all of it, or ending with it when
@@ -755,11 +827,22 @@ const SELECT_CONTENTS = `function (clear) {
   selection.addRange(range);
 }`;
 
+const TYPE_PAYS = "Enter in this field would press a button that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice";
+
+// Whether the element has focus, through shadow roots.
+const HAS_FOCUS = `function () {
+  const root = Node.prototype.getRootNode.call(this);
+  return root.activeElement === this;
+}`;
+
 const type: Method = async (params, policy) => {
   // `preflight`: the check right before an automatic typing into what has
   // focus, which must not replace what the card showed.
-  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", ...(params.ref === undefined ? ["preflight"] : [])]);
+  // `unless_pays`: an automatic typing whose Enter would pay is refused, by
+  // the field's form as it is right before the key.
+  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", "unless_pays", ...(params.ref === undefined ? ["preflight"] : [])]);
   allowedChanges(policy);
+  const unlessPays = flag(params, "unless_pays", false);
   const text = params.text;
   if (typeof text !== "string" || Array.from(text).length > TYPE_MAX_CHARS) {
     throw new ToolError("invalid_argument", `text must be a string of up to ${TYPE_MAX_CHARS} characters`);
@@ -785,7 +868,10 @@ const type: Method = async (params, policy) => {
     );
   }
   if (!editable(t.facts)) throw new ToolError("invalid_argument", "that element isn't a field to type in");
-  const what = { target: described(t.facts), text, submit, clear };
+  // Enter after the text presses the form's default button: one that pays
+  // makes this typing a purchase, as a click on that button would be.
+  const pays = submit ? await pressPays(t.tabId, "Enter", t) : {};
+  const what = { target: described(t.facts), text, submit, clear, ...pays };
   const intoFocus = params.ref === undefined;
   if (dry) {
     const shot = await preview(t);
@@ -795,6 +881,7 @@ const type: Method = async (params, policy) => {
   }
   // Into the field the card showed, not one focus moved to since.
   if (intoFocus) sameAsShown(t.tabId, "type", params, [t.backendNodeId]);
+  if (unlessPays && pays.purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. Nothing was typed`);
   await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
   await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [clear]);
   // In a rich-text editor, text typed over a selection takes the selection's
@@ -809,6 +896,14 @@ const type: Method = async (params, policy) => {
   const verified = await callOn<boolean>(t.tabId, t.backendNodeId, VALUE_MATCHES, [text, clear]).then((v) => v === true, () => undefined);
   const started = Date.now();
   if (submit) {
+    // An automatic Enter never pays, judged again right before it goes: the
+    // page may have renamed its button, or moved focus, as the text went in.
+    if (unlessPays) {
+      const focusedStill = await callOn<boolean>(t.tabId, t.backendNodeId, HAS_FOCUS).catch(() => false);
+      if (!focusedStill) throw new ToolError("page_error", "focus left the field as the text went in, so Enter wasn't pressed; look again");
+      const now = { ...t, facts: await surfaceFacts(t.tabId, t.backendNodeId) };
+      if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
+    }
     const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter });
     await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });

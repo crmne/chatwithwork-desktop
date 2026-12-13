@@ -1,7 +1,7 @@
 // Private transport for the bundled, pinned engine. These are daemon methods,
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
-import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
+import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, pressPays, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
 import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
@@ -151,6 +151,12 @@ async function semantic(op: Operation): Promise<Target> {
     // page can rename a button between the dry run and the press.
     if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", PAYS);
   }
+  // Enter after the text presses the form's default button: one that pays
+  // makes the typing a purchase, judged again before every input.
+  if (op.action === "type" && op.params.submit === true) {
+    op.pays = await pressPays(op.tab, "Enter", current);
+    if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", "Enter in this field would press a button that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice.");
+  }
   if (op.action === "type" && isSensitiveField(current.facts)) fail("sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
   if (op.action === "type" && !editable(current.facts)) fail("invalid_argument", "that element isn't a field to type in; read the page for the field itself");
   if (op.action === "select") {
@@ -225,9 +231,9 @@ const begin: Method = async (params, policy) => {
     const args = params.params;
     if (!args || typeof args !== "object" || Array.isArray(args)) fail("invalid_argument");
     const input = args as Params;
-    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
+    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit", "unless_pays"] : ["tab", "ref", "dry_run", "values"]);
     allowedChanges(policy); dryRun(input);
-    if (action === "click") flag(input, "unless_pays", false);
+    if (action === "click" || action === "type") flag(input, "unless_pays", false);
     if (action === "type") {
       flag(input, "clear", true); flag(input, "submit", false);
       if (typeof input.text !== "string" || [...input.text].length > 10_000) fail("invalid_argument");
@@ -469,7 +475,7 @@ const finish: Method = async (params) => {
       ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...(op.pays ?? {}) } : {}),
       ...(typedInto ? { typed_into: described(typedInto) } : {}),
       ...(verified !== undefined ? { verified } : {}),
-      ...(op.action === "type" ? { submit: flag(op.params, "submit", false) } : {}) };
+      ...(op.action === "type" ? { submit: flag(op.params, "submit", false), ...(op.pays ?? {}) } : {}) };
     if (dryRun(op.params)) {
       const shot = await preview({ ...t, backendNodeId: op.surface }, false);
       await current(op);

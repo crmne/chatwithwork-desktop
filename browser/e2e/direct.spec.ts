@@ -30,6 +30,7 @@ test.beforeEach(async () => {
     "/leaves": `<title>Leaves</title><label>Attach <input type=file id=f></label>
       <script>document.getElementById("f").addEventListener("change", () => { location.href = location.href.replace("127.0.0.1", "localhost"); });</script>`,
     "/pay": `<title>Checkout</title><input id=coupon aria-label=Coupon><button id=pay onclick="document.title = 'Paid'">Pay €10</button>`,
+    "/checkout": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = 'Paid'"><input type=email aria-label=Email><button>Pay $10</button></form>`,
   });
   // Desktop's host, registered in this profile, exits without a word, as an
   // absent one does: a Chat with Work Desktop installed on the machine
@@ -242,6 +243,17 @@ test("automatic actions type into what has focus, never press a key that pays, a
   const read = (await server.call("browser_read", { tab })).structuredContent;
   expect(read.title).toBe("Checkout");
 
+  // Typing that ends with Enter in a checkout's field presses its Pay
+  // button: asked, and nothing typed; without Enter it runs.
+  const checkout = (await server.call("browser_open", { url: `${site.origin}/checkout` })).structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab: checkout })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Pay");
+  await server.call("browser_press", { tab: checkout, key: "Tab", submits: false });
+  const submitted = await server.call("browser_type", { tab: checkout, text: "a@b.c", submit: true }, auto);
+  expect(submitted.structuredContent?.error?.code, JSON.stringify(submitted)).toBe("needs_approval");
+  const quiet = await server.call("browser_type", { tab: checkout, text: "a@b.c" }, auto);
+  expect(quiet.isError, JSON.stringify(quiet)).toBe(false);
+  expect((await server.call("browser_read", { tab: checkout })).structuredContent.title).toBe("Checkout");
+
   // The page takes the file and goes to a site that isn't allowed: the
   // upload still happened, and nothing of the new page comes back.
   const form = await server.call("browser_open", { url: `${site.origin}/leaves` });
@@ -259,3 +271,4 @@ test("automatic actions type into what has focus, never press a key that pays, a
   expect(done.structuredContent.url).toBeUndefined();
   expect(done.structuredContent.files).toEqual([{ name: "hello.txt", size: 5, mime_type: "text/plain" }]);
 });
+

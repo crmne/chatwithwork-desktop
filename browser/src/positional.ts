@@ -9,8 +9,8 @@
 
 import { about, only, still, tabFor, withDialog, type Method, type Params, type Policy } from "./actions.js";
 import { resolveTab } from "./group.js";
-import { allowedChanges, described, dryRun, editable, flag, PAYS, pressAt, preview, purchaseOf, settle, surfaceFacts, target, type Target } from "./changes.js";
-import { callOn, isolatedContext, evaluateInContext, relatedNode, send, cleanUp } from "./cdp.js";
+import { allowedChanges, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target } from "./changes.js";
+import { callOn, isolatedContext, evaluateInContext, send, cleanUp } from "./cdp.js";
 import { guardStatus, INSTALL_POINTER_GUARD } from "./pointer.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { ToolError } from "./errors.js";
@@ -549,25 +549,7 @@ function keyReason(key: string, focus: ElementFacts | null): string | null {
   return submitReason(focus);
 }
 
-// Whether Enter or Space on what has focus pays or buys something, by the
-// same rule as a click on it; Enter in a form's field sends the form as its
-// default button would, so that button is judged too.
-async function pressPays(tabId: number, key: string, focus: Target | null): Promise<{ purchase?: true; amount?: string }> {
-  if (!focus || (key !== "Enter" && key !== "Space")) return {};
-  const own = await purchaseOf(tabId, focus);
-  if (own.purchase || key !== "Enter" || !focus.facts.form) return own;
-  const submitter = await relatedNode(tabId, focus.backendNodeId, DEFAULT_BUTTON).catch(() => undefined);
-  if (submitter === undefined) return own;
-  return purchaseOf(tabId, { tabId, backendNodeId: submitter, facts: await surfaceFacts(tabId, submitter) });
-}
-
 const PAYS_KEY = "this key would press something that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice. The key wasn't sent";
-
-// The button Enter in a field would press: its form's first submit button.
-const DEFAULT_BUTTON = `function () {
-  const form = this.form;
-  return form ? form.querySelector('button:not([type]), button[type=submit], input[type=submit], input[type=image]') : null;
-}`;
 
 const press: Method = async (params, policy) => {
   only(params, ["tab", "key", "shift", "submits", "dry_run", "preflight", "unless_pays"]);

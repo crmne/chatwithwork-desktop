@@ -157,3 +157,22 @@ test("a download is never sent once Stop is pressed while its request waits", as
   await tick(200);
   assert.deepEqual(posted, []);
 });
+
+test("an automatic typing that ends with Enter is refused when Enter would pay, and checked again right before the key", async () => {
+  const pays = environment({ ask: false }, (_, params) => params.dry_run ? { dry_run: true, tab: 1, url: "https://github.com/", submit: true, purchase: true, amount: "$10" } : { tab: 1, url: "https://github.com/" });
+  await assert.rejects(callTool("browser_type", { tab: 1, text: "a@b.c", submit: true }, automatic, pays.env), code("needs_approval"));
+  assert.equal(pays.calls.length, 1);
+  assert.equal(pays.calls[0].params.preflight, true);
+  await assert.rejects(callTool("browser_type", { tab: 1, ref: "e3", text: "a@b.c", submit: true }, automatic, pays.env), code("needs_approval"));
+  assert.equal(pays.calls.length, 2);
+
+  const quiet = environment({ ask: false }, (_, params) => ({ dry_run: params.dry_run === true, tab: 1, url: "https://github.com/" }));
+  await callTool("browser_type", { tab: 1, text: "rust", submit: true }, automatic, quiet.env);
+  assert.equal(quiet.calls.at(-1)!.params.unless_pays, true);
+  // Without Enter there's nothing to press, and the person's own approved
+  // typing carries no such flag: they saw the card.
+  await callTool("browser_type", { tab: 1, text: "rust" }, automatic, quiet.env);
+  assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
+  await callTool("browser_type", { tab: 1, text: "rust", submit: true }, person, quiet.env);
+  assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
+});

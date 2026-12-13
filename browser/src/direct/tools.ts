@@ -204,7 +204,7 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
     // A click that pays or buys is never automatic: the person approves it
     // on its own card, which names the amount.
     if (checked?.purchase === true) {
-      throw needsApproval("This click pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice.");
+      throw needsApproval("This action pays or buys something, so it needs the person's approval on its own card, whatever the automatic-actions choice.");
     }
     // The person may have restored prompts during the dry run.
     checkAutomatic(environment, caller);
@@ -212,10 +212,10 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   if (isChange && !dryRun) environment.limiter.checkChange();
 
   const params: Params = { ...args };
-  // An automatic click, or Enter or Space on what has focus, is refused by
-  // the extension right before the press if it pays: the page can rename a
-  // button, or move focus to one, after the dry run.
-  if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press")) params.unless_pays = true;
+  // An automatic click, Enter or Space on what has focus, or Enter after
+  // typing, is refused by the extension right before the press if it pays:
+  // the page can rename a button, or move focus to one, after the dry run.
+  if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press" || (method === "type" && args.submit === true))) params.unless_pays = true;
   // A read holds what it may return until it ends, so two reads in one
   // chat at once can't both spend what's left of the hour.
   const reading = name === "browser_read" ? environment.limiter.reserveRead(caller.chat) : null;
