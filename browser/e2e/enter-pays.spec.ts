@@ -20,6 +20,10 @@ const pages = {
   "/outside": `<title>Checkout</title><form id=f ${paid}><input aria-label=Email></form><button form=f>Pay $10</button>`,
   "/card-outside": `<title>Checkout</title><form id=g ${paid}><input aria-label=Email><input name=querySelectorAll aria-label=Reference></form>
     <input form=g autocomplete=cc-number aria-label="Card number"><button form=g>Continue</button>`,
+  // No button at all: Enter in its one field still sends it (implicit
+  // submission), card details in a hidden field.
+  "/buttonless": `<title>Checkout</title><form ${paid}><input type=email aria-label=Email><input type=hidden autocomplete=cc-number name=card value=tok_1></form>`,
+  "/buttonless-search": `<title>Search</title><form onsubmit="event.preventDefault(); document.title = 'Searched ' + q.value"><input id=q aria-label=Query></form>`,
 };
 
 let setup: Setup;
@@ -124,3 +128,26 @@ for (const [path, field, what] of [
     await expect(page).toHaveTitle("Checkout");
   });
 }
+
+test("Enter in a payment form without a button still pays, and in a search form without one still searches", async () => {
+  const { tab, page, ref } = await fixture("/buttonless");
+  const field = ref('"Email"');
+  const preview = await setup.daemon.call("type", { tab, ref: field, text: "a@b.c", submit: true, dry_run: true });
+  expect(preview.error).toBeUndefined();
+  expect(preview.result.purchase).toBe(true);
+  const typing = await setup.daemon.call("type", { tab, ref: field, text: "a@b.c", submit: true, unless_pays: true });
+  expect(typing.error?.code, JSON.stringify(typing)).toBe("needs_approval");
+  expect((await setup.daemon.call("type", { tab, ref: field, text: "a@b.c" })).error).toBeUndefined();
+  const pressed = await setup.daemon.call("press", { tab, key: "Enter", unless_pays: true });
+  expect(pressed.error?.code, JSON.stringify(pressed)).toBe("needs_approval");
+  await expect(page).toHaveTitle("Checkout");
+  // Enter really sends it: the person's approved press pays.
+  const approved = await setup.daemon.call("press", { tab, key: "Enter" });
+  expect(approved.error, JSON.stringify(approved)).toBeUndefined();
+  await expect(page).toHaveTitle("Paid");
+
+  const search = await fixture("/buttonless-search");
+  const automatic = await setup.daemon.call("type", { tab: search.tab, ref: search.ref('"Query"'), text: "rust", submit: true, unless_pays: true });
+  expect(automatic.error, JSON.stringify(automatic)).toBeUndefined();
+  await expect(search.page).toHaveTitle("Searched rust");
+});

@@ -252,8 +252,10 @@ async function paysOrBuys(tabId: number, t: Target, surface: ElementFacts | null
 // as a click on it. Enter in an input sends its form as the form's default
 // button would, so that button is judged too; only in an input: Enter in a
 // textarea or an editor makes a new line. A default button that couldn't
-// be looked up may pay, which the person decides; a form without one sends
-// nothing that pays by a button.
+// be looked up may pay, which the person decides. A form without one is
+// still sent by Enter (with one field to fill, or by the page's own script),
+// so a payment form without a button pays too: one that asks for card
+// details, in it or naming it with form="…", even hidden ones.
 export async function pressPays(tabId: number, key: string, focus: Target | null): Promise<{ purchase?: true; amount?: string }> {
   if (!focus || (key !== "Enter" && key !== "Space")) return {};
   const own = await purchaseOf(tabId, focus);
@@ -265,7 +267,12 @@ export async function pressPays(tabId: number, key: string, focus: Target | null
   } catch {
     return { purchase: true };
   }
-  return submitter ? purchaseOf(tabId, submitter) : own;
+  if (submitter) return purchaseOf(tabId, submitter);
+  // A check that failed counts as one that pays.
+  const payment = await callOn<boolean>(tabId, focus.backendNodeId, PAYMENT_FORM).catch(() => true);
+  if (!payment) return own;
+  const amount = await callOn<string | null>(tabId, focus.backendNodeId, AMOUNT_NEAR).catch(() => null);
+  return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
 }
 
 // Whether a field holds the text typed (all of it, or ending with it when
