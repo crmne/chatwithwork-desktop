@@ -1,7 +1,7 @@
 // The extension's menu: whether it's connected, its tab group, the sites
 // allowed on this computer, and the kill switch.
 
-import { siteEntry, type Settings } from "./direct/settings.js";
+import { siteEntry, type Settings, type SettingsChange } from "./direct/settings.js";
 import type { AuditEntry } from "./direct/audit.js";
 import type { DirectState } from "./direct/connection.js";
 
@@ -148,11 +148,11 @@ function renderDirect(state: PopupState): void {
   ($("site-mode") as HTMLSelectElement).value = settings.all_sites ? "all" : "listed";
   $("allowed").hidden = settings.all_sites;
   (($("allow-input") as HTMLElement).parentElement as HTMLElement).hidden = settings.all_sites;
-  list("allowed", settings.sites, (site) => change({ sites: settings.sites.filter((entry) => entry !== site) }));
+  list("allowed", settings.sites, (site) => void change({ remove: { sites: site } }));
   list("blocked", settings.blocked_sites, (site) => {
     // Removing a block widens what the browser shares: the person says so.
     if (confirm(`Unblock ${site}? Chat with Work may then use it${settings.all_sites ? "" : " if it's allowed"}.`)) {
-      void change({ blocked_sites: settings.blocked_sites.filter((entry) => entry !== site) });
+      void change({ remove: { blocked_sites: site } });
     }
   });
   const activity = $("activity");
@@ -191,9 +191,13 @@ function list(id: string, entries: string[], remove: (entry: string) => void): v
   }));
 }
 
-async function change(next: Partial<Settings>): Promise<void> {
+// Sends only what was pressed: the background applies it to the settings as
+// they are then, so a second press before the first's answer undoes nothing.
+async function change(next: SettingsChange): Promise<void> {
   if (!current?.settings) return;
-  render((await chrome.runtime.sendMessage({ type: "settings", settings: { ...current.settings, ...next } })) as PopupState);
+  const state = (await chrome.runtime.sendMessage({ type: "settings", change: next })) as PopupState;
+  problem = state.problem ?? null;
+  render(state);
 }
 
 // What the last thing pressed couldn't do, until something else is pressed.
@@ -244,8 +248,7 @@ function addSite(input: string, key: "sites" | "blocked_sites"): void {
   $("site-problem").textContent = entry ? "" : "Type a site like github.com, or an address like http://localhost:3000.";
   if (!entry || !current?.settings) return;
   field.value = "";
-  const entries = current.settings[key];
-  if (!entries.includes(entry)) void change(key === "sites" ? { sites: [...entries, entry] } : { blocked_sites: [...entries, entry] });
+  if (!current.settings[key].includes(entry)) void change({ add: { [key]: entry } });
 }
 $("allow").addEventListener("click", () => addSite("allow-input", "sites"));
 $("block").addEventListener("click", () => addSite("block-input", "blocked_sites"));

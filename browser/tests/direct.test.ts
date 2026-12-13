@@ -350,6 +350,7 @@ test("a success that isn't the server's JSON, or lacks what's needed, is refused
 // and WebSocket.
 import { DirectConnection } from "../src/direct/connection.js";
 import { newKey } from "../src/direct/keystore.js";
+import { applyChange } from "../src/direct/settings.js";
 
 function install(name: string, value: unknown): void {
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -553,4 +554,16 @@ test("an account kept for the hosted service counts as signed out in a developme
   assert.equal(world.sockets.length, 0);
   assert.equal(world.connection.snapshot().status, "signed_out");
   world.connection.stop();
+});
+
+test("a menu change applies to the settings as they are, so two presses close together both count", () => {
+  const start: Settings = { ...DEFAULTS, sites: ["github.com"] };
+  const off = applyChange(start, { enabled: false });
+  const both = applyChange(off, { changes: true, add: { sites: "Example.com" } });
+  assert.equal(both.enabled, false, "the second press doesn't undo the first");
+  assert.equal(both.changes, true);
+  assert.deepEqual(both.sites, ["github.com", "example.com"]);
+  assert.deepEqual(applyChange(both, { remove: { sites: "github.com" } }).sites, ["example.com"]);
+  assert.deepEqual(applyChange(both, { add: { sites: "*.evil" }, enabled: "yes", sites: [] }), both, "nothing else, and nothing malformed");
+  assert.deepEqual(start.sites, ["github.com"], "the settings it started from are left alone");
 });

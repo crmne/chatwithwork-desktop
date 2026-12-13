@@ -51,6 +51,36 @@ export function normalize(stored: unknown): Settings {
   };
 }
 
+// What one press in the menu changes: the switches it names, and sites it
+// adds to or takes off a list. Applied here to the settings as they are now,
+// never to the menu's copy, so two presses close together both count.
+export interface SettingsChange {
+  enabled?: boolean;
+  changes?: boolean;
+  ask?: boolean;
+  all_sites?: boolean;
+  bots?: boolean;
+  add?: { sites?: string; blocked_sites?: string };
+  remove?: { sites?: string; blocked_sites?: string };
+}
+
+const SWITCHES = ["enabled", "changes", "ask", "all_sites", "bots"] as const;
+const LISTS = ["sites", "blocked_sites"] as const;
+
+export function applyChange(settings: Settings, change: unknown): Settings {
+  const value = (change && typeof change === "object" ? change : {}) as Record<string, unknown>;
+  const next: Settings = { ...settings, sites: [...settings.sites], blocked_sites: [...settings.blocked_sites] };
+  for (const key of SWITCHES) if (typeof value[key] === "boolean") next[key] = value[key] as boolean;
+  const add = (value.add && typeof value.add === "object" ? value.add : {}) as Record<string, unknown>;
+  const remove = (value.remove && typeof value.remove === "object" ? value.remove : {}) as Record<string, unknown>;
+  for (const key of LISTS) {
+    const added = typeof add[key] === "string" ? siteEntry(add[key] as string) : null;
+    if (added && !next[key].includes(added)) next[key].push(added);
+    if (typeof remove[key] === "string") next[key] = next[key].filter((entry) => entry !== remove[key]);
+  }
+  return normalize(next);
+}
+
 export async function loadSettings(): Promise<Settings> {
   return normalize((await chrome.storage.local.get(KEY))[KEY]);
 }

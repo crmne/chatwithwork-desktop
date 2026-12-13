@@ -14,7 +14,7 @@ import { positionalMethods } from "./positional.js";
 import { cancelScript, scriptEvents, scriptMethods } from "./script.js";
 import { DirectConnection } from "./direct/connection.js";
 import { Limiter, limitsFrom } from "./direct/limits.js";
-import { DEFAULTS, loadSettings, normalize, saveSettings, type Settings } from "./direct/settings.js";
+import { applyChange, DEFAULTS, loadSettings, saveSettings, type Settings } from "./direct/settings.js";
 import { recent } from "./direct/audit.js";
 import { chatFiles } from "./direct/files.js";
 import type { Environment } from "./direct/tools.js";
@@ -73,7 +73,14 @@ const directLoaded = loadDirect();
 function useDirect(): void {
   if (mode === "direct") return;
   mode = "direct";
-  void directLoaded.then(() => direct.start());
+  void Promise.all([directLoaded, loaded]).then(async () => {
+    // Desktop may have answered while the settings loaded: then it's Desktop's.
+    if (mode !== "direct") return;
+    // A Stop Desktop sent stays with Desktop: here only this menu's Stop and
+    // Use this browser decide.
+    await halt(state.stopped || !settings.enabled, stopAll);
+    if (mode === "direct") await direct.start();
+  });
   void refreshBadge();
 }
 
@@ -309,7 +316,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (message?.type === "cancel_sign_in") await direct.cancelPairing();
     if (message?.type === "sign_out") await direct.signOut();
     if (message?.type === "server" && typeof message.server === "string") problem = await direct.setServer(message.server);
-    if (message?.type === "settings" && message.settings) await changeSettings(normalize(message.settings));
+    if (message?.type === "settings" && message.change) await changeSettings(applyChange(settings, message.change));
     // The browser's own page for this extension, where its file access switch is.
     if (message?.type === "file_access") {
       await chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }).catch(() => {});
