@@ -28,8 +28,23 @@ function environment(overrides: Partial<Settings> = {}, answer: (method: string,
 }
 
 const person = { chat: "42", automatic: false };
+const automatic = { chat: "42", automatic: true };
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 const code = (expected: string) => (error: unknown) => error instanceof ToolError && error.code === expected;
+
+test("an automatic Enter on what pays is refused after its dry run, and checked again right before the key", async () => {
+  const { env, calls } = environment({ ask: false }, (_, params) => params.dry_run ? { dry_run: true, tab: 1, url: "https://github.com/", purchase: true, amount: "€10" } : { tab: 1, url: "https://github.com/" });
+  await assert.rejects(callTool("browser_press", { tab: 1, key: "Enter" }, automatic, env), code("needs_approval"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].params.preflight, true);
+
+  const quiet = environment({ ask: false }, (_, params) => ({ dry_run: params.dry_run === true, tab: 1, url: "https://github.com/" }));
+  await callTool("browser_press", { tab: 1, key: "Enter" }, automatic, quiet.env);
+  assert.equal(quiet.calls.at(-1)!.params.unless_pays, true);
+  // The person's own approved press carries no such flag: they saw the card.
+  await callTool("browser_press", { tab: 1, key: "Enter" }, person, quiet.env);
+  assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
+});
 
 const bytes = new TextEncoder().encode("the report");
 async function approvedUpload() {

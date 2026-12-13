@@ -212,9 +212,10 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   if (isChange && !dryRun) environment.limiter.checkChange();
 
   const params: Params = { ...args };
-  // An automatic click is refused by the extension, right before the
-  // press, if it pays: the page can rename a button after the dry run.
-  if (caller.automatic && !dryRun && (method === "click" || method === "click_at")) params.unless_pays = true;
+  // An automatic click, or Enter or Space on what has focus, is refused by
+  // the extension right before the press if it pays: the page can rename a
+  // button, or move focus to one, after the dry run.
+  if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press")) params.unless_pays = true;
   if (name === "browser_read") {
     const allowance = environment.limiter.readAllowance(caller.chat);
     const asked = typeof params.max_chars === "number" ? params.max_chars : 32_000;

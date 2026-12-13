@@ -756,7 +756,9 @@ const SELECT_CONTENTS = `function (clear) {
 }`;
 
 const type: Method = async (params, policy) => {
-  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run"]);
+  // `preflight`: the check right before an automatic typing into what has
+  // focus, which must not replace what the card showed.
+  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", ...(params.ref === undefined ? ["preflight"] : [])]);
   allowedChanges(policy);
   const text = params.text;
   if (typeof text !== "string" || Array.from(text).length > TYPE_MAX_CHARS) {
