@@ -949,6 +949,17 @@ test("Sign in waiting for a start whose unfinished sign-out fails again pairs no
   assert.deepEqual(world.requests, [], "no pairing while the account is still stored");
   assert.match(world.connection.snapshot().message, /Couldn't sign out .*Sign out again/);
   assert.equal(world.connection.snapshot().status, "offline", "Sign out is still offered");
+  // Nor does a browser without Ed25519 replace that error with its own.
+  const subtle = globalThis.crypto.subtle;
+  const generateKey = subtle.generateKey;
+  subtle.generateKey = (async () => { throw new Error("Ed25519 not supported"); }) as typeof subtle.generateKey;
+  try {
+    await world.connection.signIn();
+  } finally {
+    subtle.generateKey = generateKey;
+  }
+  assert.equal(world.connection.snapshot().status, "offline", "Sign out is still offered on a browser that can't sign in");
+  assert.match(world.connection.snapshot().message, /Couldn't sign out .*Sign out again/);
 
   await world.connection.signOut();
   assert.equal(world.storage.directAccount, undefined);

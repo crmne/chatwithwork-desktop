@@ -246,6 +246,7 @@ export class DirectConnection {
   // the menu up.
   async signIn(): Promise<void> {
     await this.starting;
+    if (!this.active) return;
     if (!(await supported())) {
       this.set({ status: "unsupported", message: "Update this browser to sign in: it needs Ed25519 keys (Chrome 137 or later)." });
       return;
