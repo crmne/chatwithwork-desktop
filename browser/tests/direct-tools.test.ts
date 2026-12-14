@@ -372,6 +372,19 @@ test("a download is never sent once Allow actions is turned off while it gets re
   }
 });
 
+test("a receipt with a size no file can have says the download's outcome isn't known", async () => {
+  for (const size of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "3"]) {
+    const { env } = environment({}, page);
+    env.files = chatFiles({ asDevice: async () => new Response(JSON.stringify({ path: "a.pdf", size }), { status: 201 }) });
+    await assert.rejects(callTool("browser_download", download, person, env), unknown("unavailable"));
+  }
+  // An empty file is still a file.
+  const { env } = environment({}, () => ({ ...page(), data: "" }));
+  env.files = chatFiles({ asDevice: async () => new Response(JSON.stringify({ path: "a.pdf", size: 0 }), { status: 201 }) });
+  const saved = await callTool("browser_download", download, person, env);
+  assert.equal(saved.value.size, 0);
+});
+
 test("a download kept by Chat with Work whose receipt was cut off says its outcome isn't known, never a path it made up", async () => {
   for (const body of [new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("{\"pa")); controller.error(new TypeError("network error")); } }), "not json", "{}", "null"]) {
     const { env } = environment({}, page);

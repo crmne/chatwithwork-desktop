@@ -296,7 +296,8 @@ async function download(device: Device, args: Params, environment: Environment, 
   }
   // Kept, by its headers, but the receipt that says where was lost: the path
   // asked for isn't necessarily the one Chat with Work chose, so none is made up.
-  if (!answer || typeof answer.path !== "string" || !answer.path || !Number.isSafeInteger(answer.size)) {
+  // Nor is a size no file has (an empty one's is 0).
+  if (!answer || typeof answer.path !== "string" || !answer.path || !Number.isSafeInteger(answer.size) || (answer.size as number) < 0) {
     throw new ToolError("unavailable", `Chat with Work's answer was cut off. ${SAVED_UNKNOWN}`);
   }
   return finish("browser_download", {
