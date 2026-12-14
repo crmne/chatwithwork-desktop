@@ -221,6 +221,15 @@ test('navigation after completed typing and its requested Enter submission settl
  const {tab,page,ref}=await fixture();await page.locator('#text').evaluate(el=>{const form=document.createElement('form');form.action='/next';el.replaceWith(form);form.append(el)});
  const result=await action('type',{tab,ref:ref('Message'),text:'Written before submit',submit:true});expect(result.error).toBeUndefined();expect(result.result.url).toContain(origin+'/next');await page.close();
 });
+// Enter sends a Continue step, and the page then shows Pay in the same place
+// before the key's release: what's reported is what Enter pressed.
+test('typing whose Enter sent a step that does not pay is reported as it was sent, not as the next step reads',async()=>{
+ const {tab,page,ref}=await fixture();
+ await page.locator('#text').evaluate(el=>{const form=document.createElement('form'),button=document.createElement('button');button.id='pay';button.textContent='Continue';form.onsubmit=e=>{e.preventDefault();button.textContent='Pay $10';document.title='Sent'};el.replaceWith(form);form.append(el,button)});
+ const result=await action('type',{tab,ref:ref('Message'),text:'Next step',submit:true});expect(result.error).toBeUndefined();
+ await expect(page).toHaveTitle('Sent');await expect(page.locator('#pay')).toHaveText('Pay $10');
+ expect(result.result.purchase).toBeUndefined();await page.close();
+});
 test('engine cancellation after Stop never reattaches the debugger',async()=>{
  const {tab,page,ref}=await fixture();let actual=false,stopped=false,stopping:Promise<void>|undefined;
  await inWorker(setup.context,async()=>{const original=chrome.debugger.attach.bind(chrome.debugger);(globalThis as any).engineAttachSpy={original,stopped:false,afterStop:0};chrome.debugger.attach=((...args:any[])=>{if((globalThis as any).engineAttachSpy.stopped)(globalThis as any).engineAttachSpy.afterStop++;return (original as any)(...args)}) as any});

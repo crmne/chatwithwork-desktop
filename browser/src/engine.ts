@@ -25,6 +25,10 @@ interface Operation {
   // from the document the operation owns, and kept for its answer.
   surfaceOwn?: ElementFacts | null;
   pays?: { purchase?: true; amount?: string };
+  // That judgment as it stood when the press or the Enter that submits went:
+  // every later input judges the page again, which may by then show its
+  // next step ("Continue" sent, "Pay now" in its place).
+  sentPays?: { purchase?: true; amount?: string };
   inputQueue: Promise<unknown>; deadline: number; interceptors: Set<string>; commands: number; bytes: number;
 }
 let active: Operation | undefined;
@@ -421,7 +425,8 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
   // never went. Not after it's answered either: one that timed out may
   // still have reached the page.
   const went = () => {
-    if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") op.submitSent = true;
+    if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") { op.submitSent = true; op.sentPays ??= op.pays; }
+    if (pressing && !op.trial) op.sentPays ??= op.pays;
     if (dispatch && !op.trial) op.dispatched = true;
     // A real pointer move reaches the page (hover) without counting as the action.
     if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
@@ -477,13 +482,14 @@ const finish: Method = async (params) => {
     // Before anything was sent (a dry run, a trial), the target is judged
     // again as it now stands. Once input went, the page answers to it: a
     // "Continue" that now reads "Pay now" is the next step, not what was
-    // pressed, so the judgment made before the press (`op.pays`) is the one
-    // reported, and the guard's own answer says whether the press landed.
+    // pressed, so the judgment as the press or Enter went (`op.sentPays`)
+    // is the one reported, and the guard's own answer says whether the press landed.
     if (!op.navigated) { await current(op); if (!op.dispatched) { await semantic(op); await surfaceSafe(op); } }
     else if (!op.dispatched || (op.action !== "click" && !op.submitSent)) fail("action_incomplete");
     const blocked = op.navigated ? null : await evaluate<string | null>(op.tab, guardStatus(op.guard, false));
     if (blocked) fail("page_error", blocked);
     const t = op.target;
+    const pays = op.sentPays ?? op.pays ?? {};
     // Read before the press, from the document the operation owned: after a
     // navigation the old nodes mean nothing in the new page.
     const surface = op.surfaceOwn ?? null;
@@ -494,10 +500,10 @@ const finish: Method = async (params) => {
       : undefined;
     const what = { target: described(t.facts),
       ...(surface ? { activation_surface: surface.tag === "label" ? "associated label" : `the ${surface.role || surface.tag} it's part of` } : {}),
-      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...(op.pays ?? {}) } : {}),
+      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...pays } : {}),
       ...(typedInto ? { typed_into: described(typedInto) } : {}),
       ...(verified !== undefined ? { verified } : {}),
-      ...(op.action === "type" ? { submit: flag(op.params, "submit", false), ...(op.pays ?? {}) } : {}) };
+      ...(op.action === "type" ? { submit: flag(op.params, "submit", false), ...pays } : {}) };
     if (dryRun(op.params)) {
       const shot = await preview({ ...t, backendNodeId: op.surface }, false);
       await current(op);
