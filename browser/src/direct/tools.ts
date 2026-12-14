@@ -168,13 +168,14 @@ export function methodFor(name: string, args: Params): string {
   return name.replace(/^browser_/, "");
 }
 
-async function timed<T>(work: Promise<T>): Promise<T> {
+// Fails at `deadline` (ms since the epoch), which doesn't stop the work.
+async function timed<T>(work: Promise<T>, deadline = Date.now() + CALL_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new ToolError("page_error", "the browser didn't answer in time; the page may still be loading")), CALL_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new ToolError("page_error", "the browser didn't answer in time; the page may still be loading")), Math.max(0, deadline - Date.now()));
       }),
     ]);
   } finally {
@@ -231,6 +232,10 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   // typing, is refused by the extension right before the press if it pays:
   // the page can rename a button, or move focus to one, after the dry run.
   if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press" || (method === "type" && args.submit === true))) params.unless_pays = true;
+  // Its key waits for any other in the tab (bindKey), and timed() doesn't
+  // stop it: it's told when this call stops waiting, so it never goes after.
+  const deadline = Date.now() + CALL_TIMEOUT_MS;
+  if (params.unless_pays && (method === "press" || method === "type")) params.deadline = deadline;
   // A read holds what it may return until it ends, so two reads in one
   // chat at once can't both spend what's left of the hour.
   const reading = name === "browser_read" ? environment.limiter.reserveRead(caller.chat) : null;
@@ -241,7 +246,7 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
       params.max_chars = Math.max(1, Math.min(asked, reading.allowance));
     }
 
-    let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())))) as Record<string, unknown>;
+    let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())), deadline)) as Record<string, unknown>;
     if (!value || typeof value !== "object") throw new ToolError("page_error", "the browser sent no answer");
     // The person may have stopped the browser, or taken a site off the list,
     // while the extension worked: the answer follows the rules as they are now.

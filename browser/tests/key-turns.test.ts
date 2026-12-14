@@ -85,3 +85,28 @@ test("a binding whose outcome can't be read never says the key went unrefused", 
     await binding.stop();
   }
 });
+
+test("a key whose call ran out of time waiting its turn gives the turn up, and the next key never waits on it", async () => {
+  installs.length = 0;
+  const first = await bindKey(TAB, 5, "Enter", "moved");
+  const late = bindKey(TAB, 5, "Enter", "moved", Date.now() + 30);
+  let nextBound = false;
+  const next = bindKey(TAB, 5, "Enter", "moved").then((binding) => { nextBound = true; return binding; });
+  await assert.rejects(late, (error: unknown) => error instanceof ToolError && /time ran out/.test(error.message));
+  assert.equal(installs.length, 1);
+  assert.equal(nextBound, false);
+  await first.stop();
+  const binding = await next;
+  assert.equal(installs.length, 2);
+  await binding.stop();
+});
+
+test("a key is refused right before it goes once its call's deadline passed, binding or not", async () => {
+  const binding = await bindKey(TAB, 5, "Enter", "moved", Date.now() + 20);
+  try {
+    await new Promise((done) => setTimeout(done, 30));
+    await assert.rejects(binding.arm(), (error: unknown) => error instanceof ToolError && /time ran out/.test(error.message));
+  } finally {
+    await binding.stop();
+  }
+});

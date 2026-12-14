@@ -9,7 +9,7 @@
 
 import { about, only, still, tabFor, withDialog, type Method, type Params, type Policy } from "./actions.js";
 import { resolveTab } from "./group.js";
-import { allowedChanges, bindKey, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target, untold } from "./changes.js";
+import { allowedChanges, bindKey, deadlineOf, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target, untold } from "./changes.js";
 import { callOn, isolatedContext, evaluateInContext, send, cleanUp } from "./cdp.js";
 import { guardStatus, INSTALL_POINTER_GUARD } from "./pointer.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
@@ -552,9 +552,10 @@ function keyReason(key: string, focus: ElementFacts | null): string | null {
 const PAYS_KEY = "this key would press something that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice. The key wasn't sent";
 
 const press: Method = async (params, policy) => {
-  only(params, ["tab", "key", "shift", "submits", "dry_run", "preflight", "unless_pays"]);
+  only(params, ["tab", "key", "shift", "submits", "dry_run", "preflight", "unless_pays", "deadline"]);
   allowedChanges(policy);
   const unlessPays = flag(params, "unless_pays", false);
+  const deadline = deadlineOf(params);
   const name = params.key;
   if (typeof name !== "string" || !Object.hasOwn(KEYS, name)) {
     throw new ToolError("invalid_argument", `key is one of ${Object.keys(KEYS).join(", ")}`);
@@ -597,7 +598,7 @@ const press: Method = async (params, policy) => {
   // An automatic Enter or Space is also bound in the page to what was
   // judged, as it was judged (bindKey): the page still runs between that
   // judgment and the key's arrival, and the key goes to what has focus then.
-  const bound = unlessPays && (name === "Enter" || name === "Space") ? await bindKey(tabId, before?.backendNodeId ?? null, key.key, MOVED) : null;
+  const bound = unlessPays && (name === "Enter" || name === "Space") ? await bindKey(tabId, before?.backendNodeId ?? null, key.key, MOVED, deadline) : null;
   const modifiers = shift ? 8 : 0;
   const base = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode, modifiers };
   const started = Date.now();

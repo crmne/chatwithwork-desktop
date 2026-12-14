@@ -1013,27 +1013,58 @@ export interface KeyBinding {
 // arrive, so another call's key must not be the one it judges.
 const keyTurns = new Map<number, Promise<void>>();
 
-async function keyTurn(tabId: number): Promise<() => void> {
+// A call that runs out of time while it waits gives its turn up at once: the
+// next key waits only for the ones before it.
+async function keyTurn(tabId: number, deadline?: number): Promise<() => void> {
   const before = keyTurns.get(tabId) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((done) => { release = done; });
   const turn = before.then(() => mine);
   keyTurns.set(tabId, turn);
-  await before;
-  return () => {
+  const done = () => {
     release();
     if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId);
   };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      before,
+      ...(deadline === undefined ? [] : [new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ToolError("page_error", KEY_LATE)), Math.max(0, deadline - Date.now()));
+      })]),
+    ]);
+  } catch (error) {
+    // Still behind the keys before it: `turn` ends when they have.
+    release();
+    void turn.then(() => { if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId); });
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  return done;
+}
+
+// `deadline`: when the call's caller stops waiting (ms since the epoch),
+// which the standalone route sends with an automatic key (direct/tools.ts).
+export function deadlineOf(params: Params): number | undefined {
+  const deadline = params.deadline;
+  if (deadline === undefined) return undefined;
+  if (typeof deadline !== "number" || !Number.isFinite(deadline)) throw new ToolError("invalid_argument", "deadline must be a time in milliseconds");
+  return deadline;
 }
 
 const KEY_EXPIRED = "the last check before the key took too long, so the key wasn't sent; look again";
+// Past the call's deadline its caller has stopped waiting: no key goes then.
+const KEY_LATE = "the call's time ran out before the key could go, so it wasn't sent; look again";
 
 // Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
 // `backendNodeId`, or to nothing focused, before the last judgment of what
 // it presses (INSTALL_KEY_GUARD). `notFocused` is the refusal when focus
 // already isn't there. Waits for any other bound key in the tab to finish.
-export async function bindKey(tabId: number, backendNodeId: number | null, key: string, notFocused: string): Promise<KeyBinding> {
-  const release = await keyTurn(tabId);
+// `deadline` (ms since the epoch) is when the caller stops waiting: the key
+// never goes after it, nor waits its turn past it.
+export async function bindKey(tabId: number, backendNodeId: number | null, key: string, notFocused: string, deadline?: number): Promise<KeyBinding> {
+  const release = await keyTurn(tabId, deadline);
   const name = `__cwwKeys_${crypto.randomUUID()}`;
   let contextId: number | null = null;
   const stop = async () => {
@@ -1068,6 +1099,8 @@ export async function bindKey(tabId: number, backendNodeId: number | null, key: 
   const arm = async () => {
     const armed = await evaluateInContext<boolean | null>(tabId, id, `globalThis[${JSON.stringify(name)}]?.arm() ?? null`);
     if (armed !== true) throw new ToolError("page_error", KEY_EXPIRED);
+    // Last, as nothing is awaited between the guard's end and the key.
+    if (deadline !== undefined && Date.now() >= deadline) throw new ToolError("page_error", KEY_LATE);
   };
   // A read that failed says neither that the key was held back nor that it
   // went: its outcome is unknown.
@@ -1079,9 +1112,10 @@ const type: Method = async (params, policy) => {
   // focus, which must not replace what the card showed.
   // `unless_pays`: an automatic typing whose Enter would pay is refused, by
   // the field's form as it is right before the key.
-  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", "unless_pays", ...(params.ref === undefined ? ["preflight"] : [])]);
+  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", "unless_pays", "deadline", ...(params.ref === undefined ? ["preflight"] : [])]);
   allowedChanges(policy);
   const unlessPays = flag(params, "unless_pays", false);
+  const deadline = deadlineOf(params);
   const text = params.text;
   if (typeof text !== "string" || Array.from(text).length > TYPE_MAX_CHARS) {
     throw new ToolError("invalid_argument", `text must be a string of up to ${TYPE_MAX_CHARS} characters`);
@@ -1148,7 +1182,7 @@ const type: Method = async (params, policy) => {
       if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
       await bound!.arm();
     } : undefined;
-    const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT) : null;
+    const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT, deadline) : null;
     try {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
       await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });

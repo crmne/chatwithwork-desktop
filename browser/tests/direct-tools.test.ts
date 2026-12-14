@@ -9,7 +9,7 @@ import { chatFiles, sha256Hex } from "../src/direct/files.js";
 import { Limiter, NO_LIMITS } from "../src/direct/limits.js";
 import { handle, MAX_MESSAGE_BYTES, messageBytes, result } from "../src/direct/mcp.js";
 import { DEFAULTS, type Policy, type Settings } from "../src/direct/settings.js";
-import { CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
+import { CALL_TIMEOUT_MS, CallDeadline, callTool, type Environment } from "../src/direct/tools.js";
 import { ToolError } from "../src/errors.js";
 
 function environment(overrides: Partial<Settings> = {}, answer: (method: string, params: Record<string, unknown>) => unknown = () => ({}), limiter = new Limiter()) {
@@ -73,8 +73,13 @@ test("an automatic Enter on what pays is refused after its dry run, and checked 
   assert.equal(calls[0].params.preflight, true);
 
   const quiet = environment({ ask: false }, (_, params) => ({ dry_run: params.dry_run === true, tab: 1, url: "https://github.com/" }));
+  const asked = Date.now();
   await callTool("browser_press", { tab: 1, key: "Enter" }, automatic, quiet.env);
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, true);
+  // With the call's own deadline, so a key that waits its turn never goes
+  // after the call ended.
+  const deadline = quiet.calls.at(-1)!.params.deadline as number;
+  assert.ok(deadline >= asked + CALL_TIMEOUT_MS && deadline <= Date.now() + CALL_TIMEOUT_MS);
   // The person's own approved press carries no such flag: they saw the card.
   await callTool("browser_press", { tab: 1, key: "Enter" }, person, quiet.env);
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
@@ -169,6 +174,7 @@ test("an automatic typing that ends with Enter is refused when Enter would pay, 
   const quiet = environment({ ask: false }, (_, params) => ({ dry_run: params.dry_run === true, tab: 1, url: "https://github.com/" }));
   await callTool("browser_type", { tab: 1, text: "rust", submit: true }, automatic, quiet.env);
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, true);
+  assert.equal(typeof quiet.calls.at(-1)!.params.deadline, "number");
   // Without Enter there's nothing to press, and the person's own approved
   // typing carries no such flag: they saw the card.
   await callTool("browser_type", { tab: 1, text: "rust" }, automatic, quiet.env);
