@@ -879,9 +879,10 @@ export const KEY_ELSEWHERE = "the key went somewhere other than where it was che
 // so the state the page acts on is the one judged; otherwise it's stopped
 // before the page's own listeners and its default action (a form sent, a
 // button pressed). Decided once, on the key's own keydown, for the rest of
-// that key. `this` is the element, or nothing when nothing has focus.
+// that key, and no other key: a person's Tab still goes. `this` is the
+// element, or nothing when nothing has focus.
 // Answers why it can't be bound now (focus isn't on the element), or null.
-const INSTALL_KEY_GUARD = `function (name, key) {
+export const INSTALL_KEY_GUARD = `function (name, key) {
   ${FORM_HELPERS}
   const paymentForm = ${PAYMENT_FORM};
   const defaultButton = ${DEFAULT_BUTTON};
@@ -926,9 +927,9 @@ const INSTALL_KEY_GUARD = `function (name, key) {
   const windows = new Set();
   let result;
   const listener = (event) => {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || event.key !== key) return;
     if (result === undefined) {
-      if (event.type !== "keydown" || event.key !== key) return;
+      if (event.type !== "keydown") return;
       result = decide(event);
       quiet();
     }
