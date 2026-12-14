@@ -837,6 +837,40 @@ test("a file request never goes once Desktop took over while it was getting read
   assert.deepEqual(world.requests, ["/desktop/token refresh_token"]);
 });
 
+test("file calls and the socket share one refresh: a rotated refresh token is never spent twice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Access tokens that are always due, so every caller needs a refresh.
+  let gate = held<void>();
+  const world = browser(async (path) => {
+    if (path !== "/desktop/token") return json({}, 201);
+    await gate.promise;
+    return json({ ...TOKENS, expires_in: 1 });
+  });
+  await signedIn(world);
+  const refreshes = () => world.requests.filter((request) => request.startsWith("/desktop/token ")).length;
+
+  // The socket's own refresh, and two file calls while it's on its way.
+  void world.connection.start();
+  await settle(() => refreshes() === 1);
+  const first = [world.connection.asDevice("POST", "/desktop/chat_file_uploads/g1", { body: "{}" }), world.connection.asDevice("POST", "/desktop/chat_file_uploads/g2", { body: "{}" })];
+  await quiet();
+  gate.release();
+  await Promise.all(first);
+  await settle(() => world.sockets.length === 1);
+  assert.equal(refreshes(), 1);
+
+  // Two file calls at once, with the socket up.
+  gate = held<void>();
+  const second = [world.connection.asDevice("POST", "/desktop/chat_file_uploads/g3", { body: "{}" }), world.connection.asDevice("POST", "/desktop/chat_file_uploads/g4", { body: "{}" })];
+  await settle(() => refreshes() === 2);
+  await quiet();
+  gate.release();
+  await Promise.all(second);
+  assert.equal(refreshes(), 2);
+  assert.equal(world.requests.filter((request) => request.startsWith("/desktop/chat_file_uploads/")).length, 4);
+  world.connection.stop();
+});
+
 test("a sign-out whose removal fails stays off and says so: no alarm connects the account, and Sign out again finishes it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let failures = 1;

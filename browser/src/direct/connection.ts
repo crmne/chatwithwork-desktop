@@ -6,7 +6,7 @@
 
 import { Cable, socketUrl, type Ended } from "./cable.js";
 import { browserName, OAuthError, ServerClient, type Pairing, type Tokens } from "./client.js";
-import { proof, supported, type DeviceKey } from "./dpop.js";
+import { proof, supported } from "./dpop.js";
 import { forgetKey, newKey, storedKey } from "./keystore.js";
 import { handle } from "./mcp.js";
 import type { Environment } from "./tools.js";
@@ -125,6 +125,8 @@ export class DirectConnection {
   // The connection being opened, so a second call joins it rather than
   // opening another socket.
   private connecting: { generation: number; done: Promise<void> } | null = null;
+  // The refresh on its way, which every caller under its generation joins.
+  private refreshing: { generation: number; done: Promise<string> } | null = null;
   // The account's writes and removals, one after another (`store`), so a
   // removal never lands before a write it should undo.
   private storing: Promise<unknown> = Promise.resolve();
@@ -423,11 +425,36 @@ export class DirectConnection {
     return account?.refresh_token && typeof account.server === "string" && validServer(account.server) ? account : null;
   }
 
-  private async liveToken(account: Account, key: DeviceKey, generation: number): Promise<string> {
-    if (this.accessToken && this.accessToken.expires - REFRESH_EARLY_MS > Date.now()) return this.accessToken.value;
+  // An access token for this connection: the one in memory while it's good,
+  // else a refresh that every caller meanwhile (the socket, file calls) joins.
+  // The server may rotate the refresh token, so a second refresh started
+  // before the first stored its answer would spend a token already spent.
+  private liveToken(generation: number): Promise<string> {
+    if (this.fresh()) return Promise.resolve(this.accessToken!.value);
+    if (this.refreshing?.generation === generation) return this.refreshing.done;
+    const done: Promise<string> = this.refresh(generation).finally(() => {
+      if (this.refreshing?.done === done) this.refreshing = null;
+    });
+    this.refreshing = { generation, done };
+    return done;
+  }
+
+  // Reads the account inside the shared refresh, so it uses the refresh
+  // token the last one stored, and ends only once the new one is stored
+  // (`keep`, which stores nothing after a teardown).
+  private async refresh(generation: number): Promise<string> {
+    const account = await this.account();
+    const key = await storedKey();
+    if (generation !== this.generation) throw new Superseded();
+    if (!account || !key) throw new Error("not signed in");
+    if (this.fresh()) return this.accessToken!.value;
     const tokens = await new ServerClient(account.server, key).refresh(account.refresh_token);
     await this.keep(account.server, tokens, generation);
     return tokens.access_token;
+  }
+
+  private fresh(): boolean {
+    return !!this.accessToken && this.accessToken.expires - REFRESH_EARLY_MS > Date.now();
   }
 
   // A request as the device, for the chat's files (files.ts). It belongs to
@@ -444,7 +471,7 @@ export class DirectConnection {
     const key = await storedKey();
     current();
     if (!account || !key) throw new Error("not signed in");
-    const token = await this.liveToken(account, key, generation);
+    const token = await this.liveToken(generation);
     return new ServerClient(account.server, key).asDevice(method, path, token, init, () => {
       current();
       beforeSend?.();
@@ -492,7 +519,7 @@ export class DirectConnection {
     this.set({ status: "connecting", organization: account.organization });
     let token: string;
     try {
-      token = await this.liveToken(account, key, generation);
+      token = await this.liveToken(generation);
     } catch (error) {
       if (error instanceof Superseded || generation !== this.generation) return;
       if (error instanceof OAuthError && error.code === "invalid_grant") {
