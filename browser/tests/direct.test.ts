@@ -467,8 +467,12 @@ function browser(respond: (path: string, grant: string | undefined) => Response 
   return { connection, storage, requests, signedWith, sockets, idb };
 }
 
+// By real time, not turns: a pairing makes real Ed25519 keys, slower on a
+// busy runner, and a check that gave up early let that pairing's request
+// land in the next test's world.
 async function settle(check: () => boolean): Promise<void> {
-  for (let turn = 0; turn < 500 && !check(); turn++) await new Promise((resolve) => setImmediate(resolve));
+  const until = performance.now() + 5_000;
+  while (!check() && performance.now() < until) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(check(), "never happened");
 }
 
