@@ -168,14 +168,19 @@ export function methodFor(name: string, args: Params): string {
   return name.replace(/^browser_/, "");
 }
 
+const NOT_IN_TIME = "the browser didn't answer in time; the page may still be loading";
+// A typing past its deadline changes nothing more, but what went before it
+// stays: the field may have been cleared, or typed into.
+const TYPE_NOT_IN_TIME = "the browser didn't answer in time, and nothing more is typed or pressed now; the field may have been cleared, or typed into, so look at the page before trying again";
+
 // Fails at `deadline` (ms since the epoch), which doesn't stop the work.
-async function timed<T>(work: Promise<T>, deadline = Date.now() + CALL_TIMEOUT_MS): Promise<T> {
+async function timed<T>(work: Promise<T>, deadline = Date.now() + CALL_TIMEOUT_MS, late = NOT_IN_TIME): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       work,
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new ToolError("page_error", "the browser didn't answer in time; the page may still be loading")), Math.max(0, deadline - Date.now()));
+        timer = setTimeout(() => reject(new ToolError("page_error", late)), Math.max(0, deadline - Date.now()));
       }),
     ]);
   } finally {
@@ -234,8 +239,10 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
   if (caller.automatic && !dryRun && (method === "click" || method === "click_at" || method === "press" || (method === "type" && args.submit === true))) params.unless_pays = true;
   // Its key waits for any other in the tab (bindKey), and timed() doesn't
   // stop it: it's told when this call stops waiting, so it never goes after.
+  // Nor does typing change the field after (fillField).
   const deadline = Date.now() + CALL_TIMEOUT_MS;
-  if (params.unless_pays && (method === "press" || method === "type")) params.deadline = deadline;
+  const typing = method === "type" && !dryRun;
+  if ((params.unless_pays && method === "press") || typing) params.deadline = deadline;
   // A read holds what it may return until it ends, so two reads in one
   // chat at once can't both spend what's left of the hour.
   const reading = name === "browser_read" ? environment.limiter.reserveRead(caller.chat) : null;
@@ -246,7 +253,7 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
       params.max_chars = Math.max(1, Math.min(asked, reading.allowance));
     }
 
-    let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())), deadline)) as Record<string, unknown>;
+    let value = (await timed(environment.method(method, params, policyOf(environment.settings(), environment.stopped())), deadline, typing ? TYPE_NOT_IN_TIME : NOT_IN_TIME)) as Record<string, unknown>;
     if (!value || typeof value !== "object") throw new ToolError("page_error", "the browser sent no answer");
     // The person may have stopped the browser, or taken a site off the list,
     // while the extension worked: the answer follows the rules as they are now.

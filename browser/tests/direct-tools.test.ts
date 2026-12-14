@@ -183,6 +183,23 @@ test("an automatic typing that ends with Enter is refused when Enter would pay, 
   assert.equal(quiet.calls.at(-1)!.params.unless_pays, undefined);
 });
 
+test("typing gets its call's deadline, and a typing that ran out of time says the field may have changed", async (t) => {
+  const quiet = environment({ ask: false }, (_, params) => ({ dry_run: params.dry_run === true, tab: 1, url: "https://github.com/" }));
+  // Without Enter, and the person's own, too: no step that changes the field
+  // goes after the call stopped waiting.
+  await callTool("browser_type", { tab: 1, text: "rust" }, automatic, quiet.env);
+  assert.equal(typeof quiet.calls.at(-1)!.params.deadline, "number");
+  assert.equal(quiet.calls.at(-2)!.params.deadline, undefined);
+  await callTool("browser_type", { tab: 1, ref: "e3", text: "rust" }, person, quiet.env);
+  assert.equal(typeof quiet.calls.at(-1)!.params.deadline, "number");
+
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = environment({}, () => new Promise(() => {}));
+  const call = callTool("browser_type", { tab: 1, ref: "e3", text: "rust" }, person, slow.env);
+  t.mock.timers.tick(CALL_TIMEOUT_MS);
+  await assert.rejects(call, (error: unknown) => code("page_error")(error) && /may have been cleared, or typed into/.test((error as Error).message));
+});
+
 test("an upload hands the page its call's signal, which its deadline aborts", async (t) => {
   // The deadline passes only once the page holds the signal, and the page's
   // part never ends by itself: no wall clock decides the order.

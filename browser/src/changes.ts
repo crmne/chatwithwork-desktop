@@ -1045,7 +1045,8 @@ async function keyTurn(tabId: number, deadline?: number): Promise<() => void> {
 }
 
 // `deadline`: when the call's caller stops waiting (ms since the epoch),
-// which the standalone route sends with an automatic key (direct/tools.ts).
+// which the standalone route sends with an automatic key and every typing
+// (direct/tools.ts).
 export function deadlineOf(params: Params): number | undefined {
   const deadline = params.deadline;
   if (deadline === undefined) return undefined;
@@ -1056,6 +1057,8 @@ export function deadlineOf(params: Params): number | undefined {
 const KEY_EXPIRED = "the last check before the key took too long, so the key wasn't sent; look again";
 // Past the call's deadline its caller has stopped waiting: no key goes then.
 const KEY_LATE = "the call's time ran out before the key could go, so it wasn't sent; look again";
+const TYPE_LATE = "the call's time ran out before typing, so nothing was typed and the field wasn't changed; look again";
+const TYPE_LATE_CLEARED = "the call's time ran out once the field's old contents were deleted, so the field may now be empty and the text wasn't typed; look again";
 
 // Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
 // `backendNodeId`, or to nothing focused, before the last judgment of what
@@ -1107,6 +1110,48 @@ export async function bindKey(tabId: number, backendNodeId: number | null, key: 
   return { held: () => guardResult(tabId, id, document, name).catch(() => KEY_UNREAD), arm, stop };
 }
 
+// One key, down then up. Its press goes only if `guard` lets it, checked
+// as it's sent, and one that went is always released, as a pointer's press
+// is (pressAt), even when its own answer timed out: never a key left down.
+export async function keystroke(tabId: number, key: Record<string, unknown>, down: Record<string, unknown>, guard?: () => void | Promise<void>, onSent?: () => void): Promise<void> {
+  let went = false;
+  const release = () => send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...key }, { cleanup: true, existingOnly: true, evenIfStalled: true });
+  try {
+    await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...down, ...key }, { ...(guard ? { guard } : {}), onSent: () => { went = true; onSent?.(); } });
+  } catch (error) {
+    if (went) {
+      const releasing = release().catch(() => {});
+      if (!(error instanceof ToolError && error.code === "timeout")) await releasing;
+    }
+    throw error;
+  }
+  await release();
+}
+
+// Puts `text` in the field `t`, over what's there when `clear`. Past
+// `deadline` (deadlineOf) nothing that changes the field goes: each such
+// step checks it at the moment it's sent. A Delete that went is still
+// released, and once it went the field may be empty, which the refusal
+// says; the text then isn't typed into it.
+export async function fillField(t: Target, text: string, clear: boolean, deadline?: number): Promise<void> {
+  let cleared = false;
+  const inTime = () => {
+    if (deadline === undefined || Date.now() < deadline) return;
+    throw new ToolError("page_error", cleared ? TYPE_LATE_CLEARED : TYPE_LATE);
+  };
+  inTime();
+  await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+  await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [clear]);
+  // In a rich-text editor, text typed over a selection takes the selection's
+  // formatting, so replacing a bold line typed everything bold. Delete the
+  // old contents first, as a person replacing them would, then type.
+  const rich = t.facts.tag !== "input" && t.facts.tag !== "textarea";
+  if (clear && (rich || text.length === 0)) {
+    await keystroke(t.tabId, { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 }, {}, inTime, () => { cleared = true; });
+  }
+  if (text.length > 0) await send(t.tabId, "Input.insertText", { text }, { guard: inTime });
+}
+
 const type: Method = async (params, policy) => {
   // `preflight`: the check right before an automatic typing into what has
   // focus, which must not replace what the card showed.
@@ -1155,17 +1200,7 @@ const type: Method = async (params, policy) => {
   // Into the field the card showed, not one focus moved to since.
   if (intoFocus) sameAsShown(t.tabId, "type", params, [t.backendNodeId]);
   if (unlessPays && pays.purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. Nothing was typed`);
-  await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
-  await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [clear]);
-  // In a rich-text editor, text typed over a selection takes the selection's
-  // formatting, so replacing a bold line typed everything bold. Delete the
-  // old contents first, as a person replacing them would, then type.
-  const rich = t.facts.tag !== "input" && t.facts.tag !== "textarea";
-  if (clear && (rich || text.length === 0)) {
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-  }
-  if (text.length > 0) await send(t.tabId, "Input.insertText", { text });
+  await fillField(t, text, clear, deadline);
   const verified = await callOn<boolean>(t.tabId, t.backendNodeId, VALUE_MATCHES, [text, clear]).then((v) => v === true, () => undefined);
   const started = Date.now();
   if (submit) {
@@ -1183,10 +1218,13 @@ const type: Method = async (params, policy) => {
       await bound!.arm();
     } : undefined;
     const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT, deadline) : null;
+    // Without a binding, whose arm() checks it, the deadline still holds.
+    const enterInTime = () => {
+      if (deadline !== undefined && Date.now() >= deadline) throw new ToolError("page_error", "the call's time ran out before Enter could go; the text was typed, Enter wasn't pressed. Look again");
+    };
     try {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-      await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
-      await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+      await keystroke(t.tabId, enter, { text: "\r" }, judged ?? enterInTime);
       const held = await bound?.held();
       if (untold(held)) throw new ToolError("page_error", `${held}, so what it did can't be told; the text was typed. Look again`);
       if (held) throw new ToolError("page_error", `${held} right as Enter went, so the page never got it; the text was typed, Enter wasn't pressed. Look again`);
