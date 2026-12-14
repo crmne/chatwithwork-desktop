@@ -105,6 +105,14 @@ export interface SendOptions {
   // before the waits: the call's deadline, Stop, the site, what a key
   // would press.
   guard?: () => void | Promise<void>;
+  // Run once the command goes: after the guard and Stop let it, with nothing
+  // awaited in between, so what it records is what the page may have got.
+  // Never run for a command refused before it went (refusedBeforeSending).
+  onSent?: () => void;
+  // A press's release: sent even to a tab that just stopped answering,
+  // without waiting for it to answer first, since its press may have
+  // reached the page before the page stalled.
+  evenIfStalled?: boolean;
   // Nothing but the command itself: no check that the tab answers first, so
   // a tab that would need one counts as not answering. For reads that must
   // not wait on a page that stalled (an action's outcome).
@@ -349,10 +357,13 @@ export async function send<T = any>(
   options: SendOptions = {},
 ): Promise<T> {
   if (halted && !options.cleanup) throw browserStopped();
-  if (responsiveness.verdict(tabId) === "fail") throw new ToolError("timeout", NOT_RESPONDING);
+  const stalledToo = options.evenIfStalled === true;
+  if (!stalledToo && responsiveness.verdict(tabId) === "fail") throw new ToolError("timeout", NOT_RESPONDING);
   await attach(tabId, options);
   touch(tabId);
-  if (!options.noProbe) await responding(tabId);
+  if (stalledToo) {
+    // Straight to the command.
+  } else if (!options.noProbe) await responding(tabId);
   else if (responsiveness.verdict(tabId) !== "send") throw new ToolError("timeout", NOT_RESPONDING);
   const command = async () => {
     if (options.guard) {
@@ -363,6 +374,7 @@ export async function send<T = any>(
       }
     }
     if (halted && !options.cleanup) throw new Refused(browserStopped());
+    options.onSent?.();
     return within(
       chrome.debugger.sendCommand({ tabId }, method, params) as Promise<T>,
       COMMAND_TIMEOUT_MS,

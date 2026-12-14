@@ -2,7 +2,7 @@
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
 import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, pressPays, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
-import { callOn, evaluate, isAttached, isHalted, relatedNode, send, type SendOptions } from "./cdp.js";
+import { callOn, evaluate, isAttached, isHalted, refusedBeforeSending, relatedNode, send, type SendOptions } from "./cdp.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
@@ -32,7 +32,7 @@ let acquiring = false;
 
 // How an operation that ended without success ended, from what the extension
 // itself recorded and can check: whether the action's input left for the page
-// (set before the first such event is sent) and whether all of it did, or
+// (set as the first such event goes, once its guard let it) and whether all of it did, or
 // only a pointer move; then either why nothing was sent, or what the page
 // looks like afterwards. Fixed fields and the extension's own sentences only,
 // never engine text or page content.
@@ -410,17 +410,31 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
     allowedChanges(op.policy);
   };
   live();
-  if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+  const pressing = method === "Input.dispatchMouseEvent" && params.type === "mousePressed";
+  if (pressing) {
     if (op.pressed) fail("action_already_dispatched", "A press was already sent. Read the page before another action.");
     op.pressed = true;
   }
   if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && !op.pressed) fail("invalid_argument");
-  if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") op.submitSent = true;
-  if (dispatch && !op.trial) op.dispatched = true;
-  // A real pointer move reaches the page (hover) without counting as the action.
-  if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
-  if (dispatch && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") op.released = true;
-  const result = await send(op.tab, method, params, dispatch ? { guard: live } : {});
+  // What went to the page is recorded as the command goes, once its guard
+  // let it, never before: a cancellation while it waited reads nothing that
+  // never went. Not after it's answered either: one that timed out may
+  // still have reached the page.
+  const went = () => {
+    if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") op.submitSent = true;
+    if (dispatch && !op.trial) op.dispatched = true;
+    // A real pointer move reaches the page (hover) without counting as the action.
+    if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
+    if (dispatch && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") op.released = true;
+  };
+  let result: any;
+  try {
+    result = await send(op.tab, method, params, dispatch ? { guard: live, onSent: went } : { onSent: went });
+  } catch (error) {
+    // A press refused before it went leaves nothing to release.
+    if (pressing && refusedBeforeSending(error)) op.pressed = false;
+    throw error;
+  }
   if (method === "Runtime.releaseObject") op.interceptors.delete(params.objectId);
   if (interceptor && typeof result?.result?.objectId === "string") {
     const objectId = result.result.objectId;

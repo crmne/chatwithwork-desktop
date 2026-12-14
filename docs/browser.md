@@ -338,8 +338,9 @@ When the engine can't finish, the answer says what is known, from what the
 extension itself recorded and checked (`engine_cancel`'s `outcome`, extension
 0.1.6 and later), never the engine's own text:
 
-- No input left (the extension marks the operation before its first input
-  event goes to the page): "Nothing was clicked", with the extension's reason
+- No input left (the extension marks the operation as its first input event
+  goes to the page, once that event's last check let it, never for one that
+  check refused): "Nothing was clicked", with the extension's reason
   (the element didn't become ready in time because it was disabled, hidden or
   covered, the page changed first, the browser was stopped, changes were turned
   off, or the site was no longer allowed), and that

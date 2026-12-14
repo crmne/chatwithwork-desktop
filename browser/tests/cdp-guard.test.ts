@@ -99,6 +99,44 @@ test("an asynchronous guard runs after the waits, and the command goes right aft
   await detach(13);
 });
 
+test("what a command sent is recorded as it goes, never for one its guard refused", async () => {
+  reset();
+  const order: string[] = [];
+  let open!: () => void;
+  attachGate = new Promise((resolve) => { open = resolve; });
+  // A release that waits for the debugger while the operation is cancelled:
+  // its guard refuses it, and nothing says it went.
+  let cancelled = false;
+  const refused = send(15, "Input.dispatchMouseEvent", { type: "mouseReleased" }, {
+    guard: () => { if (cancelled) throw new ToolError("browser_stopped", "stopped"); },
+    onSent: () => order.push("refused one went"),
+  });
+  cancelled = true;
+  open();
+  await assert.rejects(refused, (error: unknown) => refusedBeforeSending(error));
+  assert.equal(order.length, 0);
+  assert.deepEqual(sent, []);
+  // One that goes is recorded once its guard passed, before the page answers.
+  answers = [() => { order.push("page got it"); return {}; }];
+  await send(15, "Input.dispatchMouseEvent", { type: "mouseReleased" }, {
+    guard: () => { order.push("guard"); },
+    onSent: () => order.push("went"),
+  });
+  assert.deepEqual(order, ["guard", "went", "page got it"]);
+  await detach(15);
+});
+
+test("a release still goes to a tab that just stopped answering", async () => {
+  reset();
+  answers = [() => { throw new ToolError("timeout", "the page didn't answer in time"); }];
+  await assert.rejects(send(16, "Input.dispatchMouseEvent", { type: "mousePressed" }), (error: unknown) => error instanceof ToolError && error.code === "timeout");
+  // Anything else fails at once now; a release doesn't.
+  await assert.rejects(send(16, "Runtime.evaluate"), (error: unknown) => error instanceof ToolError && error.code === "timeout");
+  await send(16, "Input.dispatchMouseEvent", { type: "mouseReleased" }, { cleanup: true, existingOnly: true, evenIfStalled: true });
+  assert.deepEqual(sent.map((s) => s.method), ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"]);
+  await detach(16);
+});
+
 test("an error from the page after the command went isn't a refusal", async () => {
   reset();
   answers = [() => { throw new Error("Node not found"); }];

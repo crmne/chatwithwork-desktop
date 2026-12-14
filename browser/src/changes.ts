@@ -726,8 +726,9 @@ const click: Method = async (params, policy) => {
 // that nothing now covers the point and the control is still ready before
 // the press. Never retried after the press is sent. `ready` is asked
 // right before each press goes, after every wait for the debugger (its
-// guard): it throws to keep the press from going. A press that went is
-// always released, after Stop or a refusal too.
+// guard): it throws to keep the press from going. A press that may have
+// reached the page is released, after Stop, a refusal or its own timeout
+// too, unless the browser let go of the tab first.
 export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>, ready?: () => void): Promise<void> {
   const key = `__cwwPointer_${crypto.randomUUID()}`;
   const document = await mainDocument(t.tabId);
@@ -737,8 +738,9 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
   const mouse = (type: string, extra: object = {}, options: SendOptions = {}) =>
     send(t.tabId, "Input.dispatchMouseEvent", { type, ...location, button: "left", clickCount: 1, ...extra }, options);
   // The release of a press that may have reached the page: sent even after
-  // Stop, but only in the attachment the press went through.
-  const release = (count: number) => mouse("mouseReleased", { buttons: 0, clickCount: count }, { cleanup: true, existingOnly: true });
+  // Stop, and to a tab that stopped answering, but only in the attachment
+  // the press went through.
+  const release = (count: number) => mouse("mouseReleased", { buttons: 0, clickCount: count }, { cleanup: true, existingOnly: true, evenIfStalled: true });
   try {
     await mouse("mouseMoved", { button: "none", clickCount: 0 });
     // Hover may reveal a menu/overlay. Recheck before pressing, and keep the
@@ -766,8 +768,13 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
       try {
         await mouse("mousePressed", { buttons: 1, clickCount: count }, ready ? { guard: ready } : {});
       } catch (error) {
-        // A press that timed out may still have reached the page.
-        if (!refusedBeforeSending(error)) await release(count).catch(() => {});
+        // A press that timed out may still have reached the page: it's
+        // released all the same, the tab stalled or not. A tab that stopped
+        // answering may take its time, so that release isn't waited for.
+        if (!refusedBeforeSending(error)) {
+          const releasing = release(count).catch(() => {});
+          if (!(error instanceof ToolError && error.code === "timeout")) await releasing;
+        }
         throw error;
       }
       await release(count);
