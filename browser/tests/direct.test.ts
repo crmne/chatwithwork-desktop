@@ -413,7 +413,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 // returns for it, and a key write for what `keyWrite` returns, so each lands
 // when the test says, whatever was asked after it.
 interface Holds {
-  storage?: (operation: "set" | "remove", keys: string[]) => Promise<void> | undefined;
+  storage?: (operation: "get" | "set" | "remove", keys: string[]) => Promise<void> | undefined;
   keyWrite?: () => Promise<void> | undefined;
 }
 
@@ -427,7 +427,10 @@ function browser(respond: (path: string, grant: string | undefined) => Response 
   install("chrome", {
     storage: {
       local: {
-        get: async (key: string) => (key in storage ? { [key]: structuredClone(storage[key]) } : {}),
+        get: async (key: string) => {
+          await holds.storage?.("get", [key]);
+          return key in storage ? { [key]: structuredClone(storage[key]) } : {};
+        },
         set: async (items: Record<string, unknown>) => {
           const copy = structuredClone(items);
           await holds.storage?.("set", Object.keys(items));
@@ -592,13 +595,13 @@ test("a menu change applies to the settings as they are, so two presses close to
 const PAIRING = { device_code: "d", user_code: "BCDF-GHJK", verification_uri: "http://localhost:3000/a", verification_uri_complete: "http://localhost:3000/a?c=1", expires_in: 600, interval: 5 };
 
 // Holds the first storage operation `matches` picks until `release`.
-function holdFirst(matches: (operation: "set" | "remove", keys: string[]) => boolean) {
+function holdFirst(matches: (operation: "get" | "set" | "remove", keys: string[]) => boolean) {
   const gate = held<void>();
   let holding = false;
   return {
     get holding() { return holding; },
     release: () => gate.release(),
-    storage: (operation: "set" | "remove", keys: string[]) => {
+    storage: (operation: "get" | "set" | "remove", keys: string[]) => {
       if (holding || !matches(operation, keys)) return undefined;
       holding = true;
       return gate.promise;
@@ -782,6 +785,22 @@ test("sign-out while Desktop takes over leaves the direct connection off", async
   await world.connection.wake();
   await quiet();
   assert.equal(world.sockets.length, 1);
+});
+
+test("Desktop taking over while a start reads the sign-out marker keeps it off", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = holdFirst((operation, keys) => operation === "get" && keys.includes("directLeaving"));
+  const world = browser(() => json(TOKENS), read);
+  await signedIn(world);
+  const starting = world.connection.start();
+  await settle(() => read.holding);
+  world.connection.stop();
+  read.release();
+  await starting;
+  await world.connection.wake();
+  await quiet();
+  assert.equal(world.sockets.length, 0, "no socket after Desktop took over");
+  assert.equal(world.requests.length, 0, "no refresh either");
 });
 
 test("an alarm after Cancel, while the finished pairing is still being removed, opens no socket with its account", async (t) => {

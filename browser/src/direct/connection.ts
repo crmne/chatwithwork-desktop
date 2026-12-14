@@ -149,7 +149,12 @@ export class DirectConnection {
   async start(): Promise<void> {
     // A sign-out a previous worker couldn't finish is finished first; if it
     // fails again, this stays off and says so, as it did then.
-    if ((await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY]) {
+    // Desktop taking over while the marker is read (`stop`) wins: nothing
+    // after it turns this back on.
+    const before = this.generation;
+    const leaving = (await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY];
+    if (before !== this.generation) return;
+    if (leaving) {
       this.active = true;
       await this.signOut();
       if (!this.active) return;
