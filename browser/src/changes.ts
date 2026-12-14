@@ -781,7 +781,7 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
     }
     // Navigation destroys the old isolated context, which is normal after a
     // successful link click. A surviving guard reports intercepted events.
-    const blocked = await pointerResult(t.tabId, contextId, document, key);
+    const blocked = await guardResult(t.tabId, contextId, document, key);
     if (blocked) throw new ToolError("page_error", blocked);
   } finally {
     await cleanUp(t.tabId, async (options) => {
@@ -800,7 +800,7 @@ async function mainDocument(tabId: number): Promise<MainDocument> {
 // Only called after the single press/release completed. A missing old world
 // is expected if that click replaced its document. Other debugger failures,
 // and a guard's real refusal in the surviving document, must remain errors.
-async function pointerResult(tabId: number, contextId: number, before: MainDocument, key: string): Promise<string | null> {
+async function guardResult(tabId: number, contextId: number, before: MainDocument, key: string): Promise<string | null> {
   try {
     return await evaluateInContext<string | null>(tabId, contextId, guardStatus(key, false));
   } catch (error) {
@@ -860,6 +860,137 @@ const HAS_FOCUS = `function () {
   const root = Node.prototype.getRootNode.call(this);
   return root.activeElement === this;
 }`;
+
+// A key the debugger sends goes to whatever has focus when the page gets it,
+// and the page runs while the extension judges what the key would press. So
+// an automatic Enter or Space is bound in the page itself, in the
+// extension's own world: installed before the last judgment, it notes what
+// that judgment depends on (where focus is, the element, the form's default
+// button and what names it, whether the form takes card details, a submit
+// button around the element) and watches it. When the key arrives it's let
+// through only if it goes to that element and none of that changed since,
+// so the state the page acts on is the one judged; otherwise it's stopped
+// before the page's own listeners and its default action (a form sent, a
+// button pressed). Decided once, on the key's own keydown, for the rest of
+// that key. `this` is the element, or nothing when nothing has focus.
+// Answers why it can't be bound now (focus isn't on the element), or null.
+const INSTALL_KEY_GUARD = `function (name, key) {
+  ${FORM_HELPERS}
+  const paymentForm = ${PAYMENT_FORM};
+  const defaultButton = ${DEFAULT_BUTTON};
+  const element = this && typeof this === "object" && this.nodeType === 1 ? this : null;
+  const doc = element ? element.ownerDocument : document;
+  const win = doc.defaultView;
+  const rootOf = (node) => Node.prototype.getRootNode.call(node);
+  const safe = (read) => { try { return read(); } catch { return "failed"; } };
+  if (element && rootOf(element).activeElement !== element) return "focus";
+  // Where the key goes, as the element's document sees it (a shadow root's
+  // host for an element inside one).
+  const goesTo = doc.activeElement;
+  const around = (el) => {
+    const parent = el.parentElement;
+    return parent ? Element.prototype.closest.call(parent, "button, input[type=submit], input[type=image]") : null;
+  };
+  const facts = () => element ? [safe(() => defaultButton.call(element)), safe(() => paymentForm.call(element)), safe(() => around(element))] : [];
+  const judged = facts();
+  // Changes delivered to the observer already, and (takeRecords) those not yet.
+  let changed = false;
+  const observer = new MutationObserver(() => { changed = true; });
+  const watch = (node, options) => { if (node && typeof node === "object" && node.nodeType === 1) observer.observe(node, options); };
+  const whole = { subtree: true, childList: true, attributes: true, characterData: true };
+  const named = (el) => {
+    if (!el || typeof el !== "object" || el.nodeType !== 1) return;
+    watch(el, whole);
+    const labels = safe(() => el.labels);
+    if (labels && typeof labels === "object") for (const label of Array.from(labels)) watch(label, whole);
+    const ids = String(Element.prototype.getAttribute.call(el, "aria-labelledby") || "").split(/\\s+/).filter(Boolean);
+    for (const id of ids) watch(safe(() => rootOf(el).getElementById(id)), whole);
+  };
+  if (element) {
+    named(element);
+    named(judged[0]);
+    named(judged[2]);
+    const form = safe(() => ownerOf(element));
+    if (form !== judged[0] && form !== judged[2]) watch(form, { attributes: true });
+  }
+  let moved = false;
+  const onFocus = () => { moved = true; };
+  let result;
+  const quiet = () => {
+    observer.disconnect();
+    win.removeEventListener("focusin", onFocus, true);
+    win.removeEventListener("focusout", onFocus, true);
+  };
+  const decide = (event) => {
+    if (moved || event.target !== goesTo || (element && rootOf(element).activeElement !== element)) return "the page moved focus";
+    if (changed || observer.takeRecords().length) return "the page changed what the key would press";
+    const now = facts();
+    if (now.some((value, index) => value !== judged[index])) return "the page changed what the key would press";
+    return null;
+  };
+  const listener = (event) => {
+    if (!event.isTrusted) return;
+    if (result === undefined) {
+      if (event.type !== "keydown" || event.key !== key) return;
+      result = decide(event);
+      quiet();
+    }
+    if (result) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  };
+  const events = ["keydown", "keypress", "keyup"];
+  const stop = () => {
+    quiet();
+    for (const type of events) win.removeEventListener(type, listener, true);
+    clearTimeout(timer);
+    delete globalThis[name];
+    return result ?? null;
+  };
+  win.addEventListener("focusin", onFocus, true);
+  win.addEventListener("focusout", onFocus, true);
+  for (const type of events) win.addEventListener(type, listener, { capture: true, passive: false });
+  // Never a lasting key blocker, even if the extension never comes back.
+  const timer = setTimeout(stop, 15000);
+  globalThis[name] = { stop, result: () => result ?? null };
+  return null;
+}`;
+
+export interface KeyBinding {
+  // Why the page held the key back, or null when it let it through.
+  held(): Promise<string | null>;
+  stop(): Promise<void>;
+}
+
+// Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
+// `backendNodeId`, or to nothing focused, before the last judgment of what
+// it presses (INSTALL_KEY_GUARD). `notFocused` is the refusal when focus
+// already isn't there.
+export async function bindKey(tabId: number, backendNodeId: number | null, key: string, notFocused: string): Promise<KeyBinding> {
+  const name = `__cwwKeys_${crypto.randomUUID()}`;
+  const document = await mainDocument(tabId);
+  const contextId = await isolatedContext(tabId);
+  const stop = () => cleanUp(tabId, async (options) => {
+    await evaluateInContext(tabId, contextId, guardStatus(name, true), { ...options, existingOnly: true }).catch(() => {});
+  }, { existingOnly: true });
+  let refused: string | null;
+  try {
+    refused = backendNodeId === null
+      ? await evaluateInContext<string | null>(tabId, contextId, `(${INSTALL_KEY_GUARD}).call(null, ${JSON.stringify(name)}, ${JSON.stringify(key)})`)
+      : await callOn<string | null>(tabId, backendNodeId, INSTALL_KEY_GUARD, [name, key]);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  if (refused) {
+    await stop();
+    throw new ToolError("page_error", notFocused);
+  }
+  // A read that failed can't say the key was held back: it may have gone.
+  return { held: () => guardResult(tabId, contextId, document, name).catch(() => null), stop };
+}
 
 const type: Method = async (params, policy) => {
   // `preflight`: the check right before an automatic typing into what has
@@ -924,16 +1055,26 @@ const type: Method = async (params, policy) => {
   if (submit) {
     // An automatic Enter never pays, judged again right before it goes,
     // after any wait for the debugger (the key's guard): the page may have
-    // renamed its button, or moved focus, as the text went in.
+    // renamed its button, or moved focus, as the text went in. And it's
+    // bound in the page to the field as judged (bindKey), since the page
+    // still runs between that judgment and the key's arrival.
+    const LEFT = "focus left the field as the text went in, so Enter wasn't pressed; look again";
     const judged = unlessPays ? async () => {
       const focusedStill = await callOn<boolean>(t.tabId, t.backendNodeId, HAS_FOCUS).catch(() => false);
-      if (!focusedStill) throw new ToolError("page_error", "focus left the field as the text went in, so Enter wasn't pressed; look again");
+      if (!focusedStill) throw new ToolError("page_error", LEFT);
       const now = { ...t, facts: await surfaceFacts(t.tabId, t.backendNodeId) };
       if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
     } : undefined;
-    const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+    const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT) : null;
+    try {
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
+      await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+      const held = await bound?.held();
+      if (held) throw new ToolError("page_error", `${held} right as Enter went, so the page never got it; the text was typed, Enter wasn't pressed. Look again`);
+    } finally {
+      await bound?.stop();
+    }
   }
   // Checked by reading the field back (before Enter could clear it).
   // Typing into focus comes from acting by position: answer with a fresh

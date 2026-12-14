@@ -9,7 +9,7 @@
 
 import { about, only, still, tabFor, withDialog, type Method, type Params, type Policy } from "./actions.js";
 import { resolveTab } from "./group.js";
-import { allowedChanges, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target } from "./changes.js";
+import { allowedChanges, bindKey, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target } from "./changes.js";
 import { callOn, isolatedContext, evaluateInContext, send, cleanUp } from "./cdp.js";
 import { guardStatus, INSTALL_POINTER_GUARD } from "./pointer.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
@@ -585,18 +585,29 @@ const press: Method = async (params, policy) => {
   // Focus must not have moved since it was checked, and an automatic key
   // never pays: both judged again right before the key goes, after any wait
   // for the debugger (the key's guard).
+  const MOVED = "focus moved since it was checked, so the key wasn't sent; look again";
   const ready = async () => {
     const last = await focused(tabId, policy);
     if ((last?.backendNodeId ?? null) !== (before?.backendNodeId ?? null)) {
-      throw new ToolError("page_error", "focus moved since it was checked, so the key wasn't sent; look again");
+      throw new ToolError("page_error", MOVED);
     }
     if (unlessPays && (await pressPays(tabId, name, last)).purchase) throw new ToolError("needs_approval", PAYS_KEY);
   };
+  // An automatic Enter or Space is also bound in the page to what was
+  // judged, as it was judged (bindKey): the page still runs between that
+  // judgment and the key's arrival, and the key goes to what has focus then.
+  const bound = unlessPays && (name === "Enter" || name === "Space") ? await bindKey(tabId, before?.backendNodeId ?? null, key.key, MOVED) : null;
   const modifiers = shift ? 8 : 0;
   const base = { key: key.key, code: key.code, windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode, modifiers };
   const started = Date.now();
-  await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key.text ? { text: key.text } : {}) }, { guard: ready });
-  await send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  try {
+    await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key.text ? { text: key.text } : {}) }, { guard: ready });
+    await send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    const held = await bound?.held();
+    if (held) throw new ToolError("page_error", `${held} right as the key went, so the page never got it; look again`);
+  } finally {
+    await bound?.stop();
+  }
   captures.delete(tabId);
   const settled = await after(tabId, policy, started) as { allowed?: boolean; closed?: boolean };
   const now = settled.allowed === false || settled.closed ? null : await focused(tabId, policy).catch(() => null);

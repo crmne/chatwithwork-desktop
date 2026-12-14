@@ -9,6 +9,11 @@ import { launch, serve, type Setup } from "./harness.js";
 // makes a new line and sends nothing.
 
 const paid = `onsubmit="event.preventDefault(); document.title = 'Paid'"`;
+// Runs `step` once a task, with `n` counting, from the first text typed
+// until `window.spinning` is false.
+const spin = (step: string) => `<script>let n = 0; window.spinning = false; const ch = new MessageChannel();
+  ch.port1.onmessage = () => { if (!window.spinning) return; n++; ${step}; ch.port2.postMessage(0); };
+  addEventListener("input", () => { if (!window.spinning) { window.spinning = true; ch.port2.postMessage(0); } }, { once: true });</script>`;
 const pages = {
   "/checkout": `<title>Checkout</title><form ${paid}><input type=email aria-label=Email><button>Pay $10</button></form>`,
   "/search": `<title>Search</title><form onsubmit="event.preventDefault(); document.title = 'Searched ' + q.value"><input id=q aria-label=Query><button>Search</button></form>`,
@@ -24,6 +29,14 @@ const pages = {
   // submission), card details in a hidden field.
   "/buttonless": `<title>Checkout</title><form ${paid}><input type=email aria-label=Email><input type=hidden autocomplete=cc-number name=card value=tok_1></form>`,
   "/buttonless-search": `<title>Search</title><form onsubmit="event.preventDefault(); document.title = 'Searched ' + q.value"><input id=q aria-label=Query></form>`,
+  // Once text goes in, the page keeps moving focus between its field and a
+  // Pay button outside the form, a task at a time, so it can land on Pay
+  // between the extension's last check and the key's arrival.
+  "/moves-focus": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = 'Sent'"><input id=i aria-label=Email><button>Continue</button></form>
+    <button type=button id=pay onclick="document.title = 'Paid'">Pay $10</button>${spin("(n % 2 ? i : pay).focus()")}`,
+  // Once text goes in, the page keeps renaming its form's button between
+  // Continue and Pay, a task at a time; sent as Continue, it only goes on.
+  "/flips": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = b.textContent === 'Continue' ? 'Sent' : 'Paid'"><input id=i aria-label=Email><button id=b>Continue</button></form>${spin("b.textContent = n % 2 ? 'Continue' : 'Pay $10'")}`,
 };
 
 let setup: Setup;
@@ -150,4 +163,39 @@ test("Enter in a payment form without a button still pays, and in a search form 
   const automatic = await setup.daemon.call("type", { tab: search.tab, ref: search.ref('"Query"'), text: "rust", submit: true, unless_pays: true });
   expect(automatic.error, JSON.stringify(automatic)).toBeUndefined();
   await expect(search.page).toHaveTitle("Searched rust");
+});
+
+// The page runs while the extension judges what an automatic key presses,
+// and a key goes to whatever has focus when the page gets it: so the key is
+// bound in the page to what was judged, as it was judged, and a page that
+// moves focus or renames its button in between never gets it.
+for (const [path, what] of [
+  ["/moves-focus", "moves focus to a Pay button"],
+  ["/flips", "renames its button to Pay"],
+] as const) {
+  test(`an automatic Enter never pays on a page that keeps ${what.replace("moves", "moving").replace("renames", "renaming")}`, async () => {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const { tab, page, ref } = await fixture(path);
+      try {
+        const typed = await setup.daemon.call("type", { tab, ref: ref('"Email"'), text: "a@b.c", submit: true, unless_pays: true });
+        if (typed.error) expect(["page_error", "needs_approval"], JSON.stringify(typed)).toContain(typed.error.code);
+        expect(await page.title()).not.toBe("Paid");
+        const pressed = await setup.daemon.call("press", { tab, key: "Enter", unless_pays: true });
+        if (pressed.error) expect(["page_error", "needs_approval"], JSON.stringify(pressed)).toContain(pressed.error.code);
+        expect(await page.title()).not.toBe("Paid");
+      } finally {
+        await page.evaluate("window.spinning = false").catch(() => {});
+        await setup.daemon.call("close", { tab });
+      }
+    }
+  });
+}
+
+test("an automatic Enter the page leaves alone still goes", async () => {
+  const { tab, page } = await fixture("/moves-focus");
+  // Nothing typed, so the page stays still: Enter in the field sends its form.
+  await page.locator("#i").focus();
+  const pressed = await setup.daemon.call("press", { tab, key: "Enter", unless_pays: true });
+  expect(pressed.error, JSON.stringify(pressed)).toBeUndefined();
+  await expect(page).toHaveTitle("Sent");
 });
