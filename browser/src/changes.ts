@@ -951,11 +951,14 @@ export const INSTALL_KEY_GUARD = `function (name, key) {
     }
     for (let i = 0; i < w.frames.length; i++) cover(w.frames[i]);
   };
+  // A frame covered while it was the page's own may since have gone to
+  // another site, where touching its window throws: the others still go.
+  const off = (w, type, handler) => { try { w.removeEventListener(type, handler, true); } catch {} };
   const quiet = () => {
     observer.disconnect();
     for (const w of windows) {
-      w.removeEventListener("focusin", onFocus, true);
-      w.removeEventListener("focusout", onFocus, true);
+      off(w, "focusin", onFocus);
+      off(w, "focusout", onFocus);
     }
   };
   const decide = (event) => {
@@ -969,10 +972,13 @@ export const INSTALL_KEY_GUARD = `function (name, key) {
   // the page's own listener took it first: never one judged.
   const outcome = () => result === undefined ? ${JSON.stringify(KEY_ELSEWHERE)} : result;
   const stop = () => {
-    quiet();
-    for (const w of windows) for (const type of events) w.removeEventListener(type, listener, true);
-    clearTimeout(timer);
-    delete globalThis[name];
+    try {
+      quiet();
+      for (const w of windows) for (const type of events) off(w, type, listener);
+    } finally {
+      clearTimeout(timer);
+      delete globalThis[name];
+    }
     return outcome();
   };
   // Never a lasting key blocker, even if the extension never comes back.
