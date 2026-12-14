@@ -251,8 +251,10 @@ export class DirectConnection {
       return;
     }
     const { server } = await serverAddress();
-    // Desktop took over meanwhile: this connection stays off.
-    if (this.desktop) return;
+    // Desktop took over meanwhile, or a sign-out a previous worker left
+    // failed again (its error and Sign out again stay): this stays off,
+    // and a pairing now would open its approval tab and never be polled.
+    if (this.desktop || !this.active) return;
     // A new pairing replaces any before it.
     const generation = ++this.generation;
     clearTimeout(this.polling);

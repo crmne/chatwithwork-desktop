@@ -923,6 +923,38 @@ test("Sign in while a start reads the sign-out marker waits for it, then pairs a
   world.connection.stop();
 });
 
+test("Sign in waiting for a start whose unfinished sign-out fails again pairs nothing and keeps Sign out again, which then lets it pair", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = holdFirst((operation, keys) => operation === "get" && keys.includes("directLeaving"));
+  let failures = 1;
+  const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400), {
+    storage: (operation, keys) => {
+      if (operation === "remove" && keys.includes("directAccount") && failures-- > 0) return Promise.reject(new Error("disk full"));
+      return read.storage(operation, keys);
+    },
+  });
+  await signedIn(world);
+  world.storage.directLeaving = true;
+  const starting = world.connection.start();
+  await settle(() => read.holding);
+  const signingIn = world.connection.signIn();
+  await quiet();
+  read.release();
+  await Promise.all([starting, signingIn]);
+  await quiet();
+  assert.deepEqual(world.requests, [], "no pairing while the account is still stored");
+  assert.match(world.connection.snapshot().message, /Couldn't sign out .*Sign out again/);
+  assert.equal(world.connection.snapshot().status, "offline", "Sign out is still offered");
+
+  await world.connection.signOut();
+  assert.equal(world.storage.directAccount, undefined);
+  await world.connection.signIn();
+  await settle(() => world.connection.snapshot().status === "pairing");
+  t.mock.timers.tick(5_000);
+  await settle(() => world.requests.some((request) => request.startsWith("/desktop/token ")));
+  world.connection.stop();
+});
+
 test("Sign in waiting for a start that Desktop then takes over pairs nothing", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const read = holdFirst((operation, keys) => operation === "get" && keys.includes("directLeaving"));
