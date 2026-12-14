@@ -391,6 +391,17 @@ async function setFiles(tabId: number, backendNodeId: number, files: UploadFile[
   });
 }
 
+// The picker button's press's last check, right before it goes (pressAt's
+// `ready`): the call still runs, Stop wasn't pressed, and actions are still
+// allowed, by the rules as they are then.
+export function pressReady(policy: Policy, check: Check): () => void {
+  return () => {
+    check();
+    if (policy.stopped) throw browserStopped();
+    allowedChanges(policy);
+  };
+}
+
 // Press the page's own button with the file chooser intercepted, and give
 // the field that asked the files. The chooser is intercepted only for this
 // one press, so the person's own pickers in the tab are left alone.
@@ -402,9 +413,10 @@ async function throughChooser(t: Target, policy: Policy, files: { name: string; 
   try {
     // The click tool's guarded press: nothing that appears on hover, or
     // moves under the point, gets pressed instead; and nothing is pressed
-    // once the call ended, checked right before the press goes.
+    // once the call ended, Stop was pressed or actions were turned off,
+    // checked right before the press goes.
     check();
-    await pressAt(t, policy, surface, location, 1, undefined, check);
+    await pressAt(t, policy, surface, location, 1, undefined, pressReady(policy, check));
     const event = await opened.event;
     if (!event) {
       throw new ToolError("page_error", "the button was pressed, but no file picker opened; nothing was uploaded. Read the page again");

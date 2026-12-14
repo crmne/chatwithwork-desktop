@@ -322,6 +322,50 @@ test("past the call's deadline, an upload stops before the page gets the files, 
   await expect(page.locator("#got")).toHaveText("nothing");
 });
 
+test("Desktop taking over while an upload is handed over keeps the files from the page", async () => {
+  test.setTimeout(120_000);
+  const popup = await signIn();
+  await popup.locator("#allow-input").fill(site.origin);
+  await popup.locator("#allow").click();
+  await popup.locator("#changes").check();
+  await expect(popup.locator("#state-text")).toHaveText("Ready");
+
+  const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
+  await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
+  const text = (await server.call("browser_read", { tab })).structuredContent.text as string;
+  const ref = /\[ref=(e\d+)\][^\n]*\[upload/.exec(text)?.[1] ?? /file.*\[ref=(e\d+)\]/i.exec(text)?.[1];
+  const page = context.pages().find((p) => p.url().endsWith("/slow-form"))!;
+
+  const bytes = Buffer.from("hello from the chat");
+  const sha256 = (await import("node:crypto")).createHash("sha256").update(bytes).digest("hex");
+  server.transfers.set("grant-taken", bytes);
+  // The file arrives, the page then answers each debugger command slowly,
+  // and Chat with Work Desktop starts answering on this computer while the
+  // upload works: its host answers from now on, and the extension tries it
+  // again at once, as it does every 30 seconds.
+  server.transferHold = async () => {
+    await page.evaluate("busy()");
+    setTimeout(() => void (async () => {
+      writeFileSync(join(home, "no-desktop.sh"), `#!${process.execPath}
+const body = Buffer.from(JSON.stringify({ event: "daemon", state: "not_running" }));
+const length = Buffer.alloc(4); length.writeUInt32LE(body.length);
+process.stdout.write(Buffer.concat([length, body]));
+process.stdin.resume();
+`);
+      await inWorker(context, () => chrome.alarms.create("reconnect", { when: Date.now() }));
+    })(), 300);
+  };
+  const file = { name: "hello.txt", size: bytes.length, mime_type: "text/plain", sha256 };
+  // Desktop's taking over closes the extension's own connection, so this
+  // call may never be answered.
+  void server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-taken" }] }).catch(() => {});
+  await expect(popup.locator("#state-text")).toHaveText("Chat with Work Desktop isn't running", { timeout: 15_000 });
+  // Long enough for every step left to have run, had it gone on.
+  await new Promise((resolve) => setTimeout(resolve, 15_000));
+  await page.evaluate("clearInterval(window.timer)");
+  await expect(page.locator("#got")).toHaveText("nothing");
+});
+
 test("a site taken off the list while an upload is handed over keeps the files from the page", async () => {
   test.setTimeout(120_000);
   const popup = await signIn();

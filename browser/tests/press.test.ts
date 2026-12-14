@@ -1,7 +1,9 @@
-// A press by the click tool's guarded path (changes.ts's pressAt), run
+// A press by the click tool's guarded path (changes.ts's pressAt), and the
+// last check of an upload's picker button (uploads.ts's pressReady), run
 // against a stand-in for Chrome's debugger: a press that may have reached
-// the page is released, and a press refused right before it goes never
-// goes.
+// the page is released, a press refused right before it goes never goes,
+// and the picker button isn't pressed once actions are off or Stop was
+// pressed.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -49,6 +51,7 @@ const listener = () => ({ addListener: () => {} });
 
 const { POINTER_STATE } = await import("../src/pointer.js");
 const { pressAt } = await import("../src/changes.js");
+const { pressReady } = await import("../src/uploads.js");
 const { detach } = await import("../src/cdp.js");
 
 const policy = () => ({ sites: ["shop.example"], all_sites: false, blocked_sites: [], stopped: false, changes: true });
@@ -87,4 +90,29 @@ test("a press its last check refuses never goes, and nothing is released", async
   await settled();
   assert.deepEqual(mouse(), ["mouseMoved"]);
   await forget();
+});
+
+test("an upload's picker button isn't pressed once actions are turned off while the press waits", async () => {
+  await forget();
+  sent.length = 0;
+  pressed = () => ({});
+  const rules = policy();
+  let checks = 0;
+  // Actions go off between the hover's checks and the press.
+  const ready = pressReady(rules, () => { if (++checks === 1) rules.changes = false; });
+  await assert.rejects(pressAt(t, rules, 5, { x: 10, y: 10 }, 1, undefined, ready), (error: unknown) => error instanceof ToolError && error.code === "not_writable");
+  await settled();
+  assert.deepEqual(mouse(), ["mouseMoved"]);
+  await forget();
+});
+
+test("an upload's picker button's last check: the call's own end, Stop and actions, as they are then", () => {
+  const rules = policy();
+  assert.doesNotThrow(pressReady(rules, () => {}));
+  assert.throws(pressReady(rules, () => { throw new ToolError("page_error", "the browser didn't finish in time"); }), (error: unknown) => error instanceof ToolError && error.code === "page_error");
+  rules.stopped = true;
+  assert.throws(pressReady(rules, () => {}), (error: unknown) => error instanceof ToolError && error.code === "browser_stopped");
+  rules.stopped = false;
+  rules.changes = false;
+  assert.throws(pressReady(rules, () => {}), (error: unknown) => error instanceof ToolError && error.code === "not_writable");
 });

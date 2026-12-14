@@ -53,7 +53,9 @@ let settings: Settings = DEFAULTS;
 const limiter = new Limiter();
 const environment: Environment = {
   settings: () => settings,
-  stopped: () => state.stopped,
+  // Desktop taking over stops what the direct connection still runs, as
+  // Stop does: a call's deadline ends it, and its last checks refuse.
+  stopped: () => state.stopped || mode !== "direct",
   limiter,
   method: (name, params, policy) => runMethod(name, params, policy),
 };
