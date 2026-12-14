@@ -434,7 +434,9 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
   };
   let result: any;
   try {
-    result = await send(op.tab, method, params, dispatch ? { guard: live, onSent: went } : { onSent: went });
+    // A hover reaches the page too, so it's held to the same last check,
+    // without counting as the action.
+    result = await send(op.tab, method, params, dispatch || input ? { guard: live, onSent: went } : { onSent: went });
   } catch (error) {
     // A press refused before it went leaves nothing to release.
     if (pressing && refusedBeforeSending(error)) op.pressed = false;
