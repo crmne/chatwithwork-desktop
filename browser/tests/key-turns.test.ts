@@ -1,0 +1,58 @@
+// Bound keys (changes.ts's bindKey) against a stand-in for Chrome's
+// debugger: a binding judges the first such key to reach the page, so a
+// second call in the same tab waits to bind its key until the first is done,
+// and its key is never the one the first binding judged.
+
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+
+const TAB = 31;
+const installs: string[] = [];
+
+const listener = () => ({ addListener: () => {} });
+(globalThis as unknown as { chrome: unknown }).chrome = {
+  runtime: { id: "ours" },
+  tabs: { onRemoved: listener(), onCreated: listener(), onUpdated: listener() },
+  tabGroups: { query: async () => [] },
+  downloads: { onCreated: listener() },
+  debugger: {
+    attach: async () => {},
+    detach: async () => {},
+    getTargets: async () => [],
+    onEvent: listener(),
+    onDetach: listener(),
+    sendCommand: async (_target: { tabId: number }, method: string, params: Record<string, unknown> = {}) => {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F", loaderId: "L" } } };
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
+      if (method === "DOM.resolveNode") return { object: { objectId: "o" } };
+      if (method === "Runtime.callFunctionOn") {
+        installs.push(String((params.arguments as { value: unknown }[])[0].value));
+        return { result: { value: null } };
+      }
+      return { result: { value: null } };
+    },
+  },
+};
+
+const { bindKey } = await import("../src/changes.js");
+const { detachAll } = await import("../src/cdp.js");
+
+after(() => detachAll());
+
+test("a second bound key in a tab waits until the first binding is done", async () => {
+  installs.length = 0;
+  const first = await bindKey(TAB, 5, "Enter", "moved");
+  let secondBound = false;
+  const second = bindKey(TAB, 5, "Enter", "moved").then((binding) => { secondBound = true; return binding; });
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(secondBound, false);
+  assert.equal(installs.length, 1);
+  await first.stop();
+  const binding = await second;
+  assert.equal(installs.length, 2);
+  assert.notEqual(installs[0], installs[1]);
+  await binding.stop();
+  // Another tab never waits.
+  await (await bindKey(TAB + 1, 5, " ", "moved")).stop();
+});
+

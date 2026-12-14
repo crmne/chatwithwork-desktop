@@ -988,19 +988,48 @@ export interface KeyBinding {
   stop(): Promise<void>;
 }
 
+// One bound key at a time in a tab: a binding judges the first such key to
+// arrive, so another call's key must not be the one it judges.
+const keyTurns = new Map<number, Promise<void>>();
+
+async function keyTurn(tabId: number): Promise<() => void> {
+  const before = keyTurns.get(tabId) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((done) => { release = done; });
+  const turn = before.then(() => mine);
+  keyTurns.set(tabId, turn);
+  await before;
+  return () => {
+    release();
+    if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId);
+  };
+}
+
 // Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
 // `backendNodeId`, or to nothing focused, before the last judgment of what
 // it presses (INSTALL_KEY_GUARD). `notFocused` is the refusal when focus
-// already isn't there.
+// already isn't there. Waits for any other bound key in the tab to finish.
 export async function bindKey(tabId: number, backendNodeId: number | null, key: string, notFocused: string): Promise<KeyBinding> {
+  const release = await keyTurn(tabId);
   const name = `__cwwKeys_${crypto.randomUUID()}`;
-  const document = await mainDocument(tabId);
-  const contextId = await isolatedContext(tabId);
-  const stop = () => cleanUp(tabId, async (options) => {
-    await evaluateInContext(tabId, contextId, guardStatus(name, true), { ...options, existingOnly: true }).catch(() => {});
-  }, { existingOnly: true });
+  let contextId: number | null = null;
+  const stop = async () => {
+    try {
+      if (contextId !== null) {
+        const id = contextId;
+        await cleanUp(tabId, async (options) => {
+          await evaluateInContext(tabId, id, guardStatus(name, true), { ...options, existingOnly: true }).catch(() => {});
+        }, { existingOnly: true });
+      }
+    } finally {
+      release();
+    }
+  };
+  let document: MainDocument;
   let refused: string | null;
   try {
+    document = await mainDocument(tabId);
+    contextId = await isolatedContext(tabId);
     refused = backendNodeId === null
       ? await evaluateInContext<string | null>(tabId, contextId, `(${INSTALL_KEY_GUARD}).call(null, ${JSON.stringify(name)}, ${JSON.stringify(key)})`)
       : await callOn<string | null>(tabId, backendNodeId, INSTALL_KEY_GUARD, [name, key]);
@@ -1012,8 +1041,9 @@ export async function bindKey(tabId: number, backendNodeId: number | null, key: 
     await stop();
     throw new ToolError("page_error", notFocused);
   }
+  const id = contextId;
   // A read that failed can't say the key was held back: it may have gone.
-  return { held: () => guardResult(tabId, contextId, document, name).catch(() => null), stop };
+  return { held: () => guardResult(tabId, id, document, name).catch(() => null), stop };
 }
 
 const type: Method = async (params, policy) => {
