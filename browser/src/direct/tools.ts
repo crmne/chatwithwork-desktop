@@ -142,6 +142,8 @@ function needsApproval(message: string): ToolError {
   return new ToolError("needs_approval", message);
 }
 
+const ALREADY_RAN = "The action may already have run, so the page shouldn't be acted on again before the person checks it";
+
 function notAllowed(url: string): ToolError {
   return new ToolError("site_not_allowed", `${hostOfUrl(url) || "that page"} isn't on the sites the person allowed for Chat with Work in this browser`);
 }
@@ -257,10 +259,12 @@ export async function callTool(name: string, args: Params, caller: Caller, envir
     if (!value || typeof value !== "object") throw new ToolError("page_error", "the browser sent no answer");
     // The person may have stopped the browser, or taken a site off the list,
     // while the extension worked: the answer follows the rules as they are now.
+    // An action has run by then, which the refusal says, never the page.
     const settings = environment.settings();
-    if (environment.stopped() || !settings.enabled) throw browserStopped();
+    const ran = (refusal: ToolError) => isChange && !dryRun ? new ToolError(refusal.code, `${refusal.message}. ${ALREADY_RAN}`, true) : refusal;
+    if (environment.stopped() || !settings.enabled) throw ran(browserStopped());
     const url = typeof value.url === "string" ? value.url : undefined;
-    if (url !== undefined && !siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) throw notAllowed(url);
+    if (url !== undefined && !siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) throw ran(notAllowed(url));
     if (name === "browser_tabs") value = tabsAnswer(value, settings);
     // Counted in characters, as `browser_read` pages its text, so an emoji
     // is one, not two.

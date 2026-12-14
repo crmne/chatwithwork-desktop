@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { AuditEntry } from "../src/direct/audit.js";
 import { chatFiles, sha256Hex } from "../src/direct/files.js";
 import { Limiter, NO_LIMITS } from "../src/direct/limits.js";
 import { handle, MAX_MESSAGE_BYTES, messageBytes, result } from "../src/direct/mcp.js";
@@ -351,7 +352,7 @@ test("a site taken off the list while Chat with Work kept the file is refused, w
     },
   });
   await assert.rejects(callTool("browser_download", { url: "https://github.com/a.pdf", name: "a.pdf", transfer: "g1" }, person, env),
-    (error: unknown) => code("site_not_allowed")(error) && /may already be in the chat's files/.test((error as Error).message));
+    (error: unknown) => code("site_not_allowed")(error) && /may already be in the chat's files/.test((error as Error).message) && (error as ToolError).afterAction);
 });
 
 test("an automatic download is never sent once Ask before actions is turned back on while it gets ready", async () => {
@@ -424,4 +425,31 @@ test("a download kept by Chat with Work whose receipt was cut off says its outco
   env.files = chatFiles({ asDevice: async () => new Response(JSON.stringify({ path: "a (2).pdf", size: 3 }), { status: 201 }) });
   const saved = await callTool("browser_download", download, person, env);
   assert.deepEqual([saved.value.path, saved.value.size], ["a (2).pdf", 3]);
+});
+
+test("an action whose site was taken off the list as it ran returns nothing of the page, says it may have run, and isn't audited as refused", async () => {
+  const entries: AuditEntry[] = [];
+  const { env } = environment({}, (_, params) => {
+    if (!params.dry_run) env.settings().sites = [];
+    return { dry_run: params.dry_run === true, tab: 1, url: "https://github.com/settings", title: "Settings", target: { role: "button", name: "Save" } };
+  });
+  const server = { environment: env, version: "0.2.0", audit: async (entry: AuditEntry) => { entries.push(entry); } };
+  const reply = await handle(server, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "browser_click", arguments: { ref: "e3", submits: false } } });
+  const answer = (reply?.result as { structuredContent: { error: { code: string; message: string } } }).structuredContent;
+  assert.equal(answer.error.code, "site_not_allowed");
+  assert.match(answer.error.message, /may already have run/);
+  assert.doesNotMatch(JSON.stringify(reply), /settings|Settings|Save/);
+  assert.equal(entries.at(-1)!.outcome, "error");
+  assert.equal(entries.at(-1)!.code, "site_not_allowed");
+  assert.equal(entries.at(-1)!.site, undefined);
+  // So with Stop pressed as it ran.
+  env.settings().sites = ["github.com"];
+  const stopped = environment({}, (_, params) => { if (!params.dry_run) stopped.stop(); return { tab: 1, url: "https://github.com/" }; });
+  await handle({ ...server, environment: stopped.env }, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "browser_click", arguments: { ref: "e3", submits: false } } });
+  assert.deepEqual([entries.at(-1)!.outcome, entries.at(-1)!.code], ["error", "browser_stopped"]);
+
+  // A read refused the same way changed nothing: it's a refusal.
+  env.settings().sites = ["github.com"];
+  await handle(server, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "browser_read", arguments: {} } });
+  assert.equal(entries.at(-1)!.outcome, "denied");
 });

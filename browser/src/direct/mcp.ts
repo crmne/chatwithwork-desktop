@@ -121,7 +121,7 @@ async function callFromRequest(server: Server, params: Message): Promise<Message
     return result(answer);
   } catch (error) {
     const failure = error instanceof ToolError ? error : new ToolError("internal", String((error as Error)?.message ?? error).slice(0, 300));
-    const denial = ["browser_stopped", "site_not_allowed", "not_writable", "not_lent", "needs_approval", "sensitive_field", "would_submit", "rate_limited"].includes(failure.code);
+    const denial = !failure.afterAction && ["browser_stopped", "site_not_allowed", "not_writable", "not_lent", "needs_approval", "sensitive_field", "would_submit", "rate_limited"].includes(failure.code);
     void (server.audit ?? append)({
       at: new Date().toISOString(), tool: name, outcome: denial ? "denied" : "error", code: failure.code,
       dry_run: args?.dry_run === true, chat: caller.chat, bot: caller.bot, automatic: caller.automatic, duration_ms: performance.now() - started,

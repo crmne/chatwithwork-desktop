@@ -283,11 +283,11 @@ async function download(device: Device, args: Params, environment: Environment, 
   // nothing more goes out, and the refusal doesn't claim the file wasn't
   // saved.
   if (environment.stopped() || !environment.settings().enabled) {
-    throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser; the file may already be in the chat's files");
+    throw new ToolError("browser_stopped", "the person stopped Chat with Work from using the browser; the file may already be in the chat's files", true);
   }
   const settings = environment.settings();
   if (!siteAllowed(url, settings.sites, settings.all_sites, settings.blocked_sites)) {
-    throw new ToolError("site_not_allowed", `${hostOfUrl(url) || "that page"} isn't on the sites the person allowed for Chat with Work in this browser any more; the file may already be in the chat's files`);
+    throw new ToolError("site_not_allowed", `${hostOfUrl(url) || "that page"} isn't on the sites the person allowed for Chat with Work in this browser any more; the file may already be in the chat's files`, true);
   }
   if (!response.ok) {
     const refusal = answer ?? {};
