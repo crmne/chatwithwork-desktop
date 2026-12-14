@@ -104,9 +104,29 @@ export interface Target {
   facts: ElementFacts;
 }
 
+// For the functions below that look at a form. A form's named controls
+// shadow its own properties (an input named `querySelector` hides the
+// method, and `form.querySelector(…)` throws), so a form is only ever asked
+// through the prototypes; and never by `instanceof`, which a node of a
+// same-origin frame fails. `ownerOf` is a control's form owner (`form="…"`
+// included), else the form around an element.
+const FORM_HELPERS = `
+  const nodeName = (n) => String(Object.getOwnPropertyDescriptor(Node.prototype, "nodeName").get.call(n)).toUpperCase();
+  const isForm = (n) => !!n && typeof n === "object" && nodeName(n) === "FORM";
+  const ownerOf = (el) => {
+    if (!isForm(el) && isForm(el.form)) return el.form;
+    return Element.prototype.closest.call(el, "form");
+  };
+  const all = (scope, selector) => {
+    const type = Object.getOwnPropertyDescriptor(Node.prototype, "nodeType").get.call(scope);
+    return Array.from((type === 9 ? Document : type === 11 ? DocumentFragment : Element).prototype.querySelectorAll.call(scope, selector));
+  };
+`;
+
 const FORM_OF = `function () {
-  const form = this.form || (this.closest && this.closest("form"));
-  return form ? { method: (form.getAttribute("method") || "get").toLowerCase() } : null;
+  ${FORM_HELPERS}
+  const form = ownerOf(this);
+  return form ? { method: String(Element.prototype.getAttribute.call(form, "method") || "get").toLowerCase() } : null;
 }`;
 
 const SHOWN_TEXT = `function () {
@@ -157,10 +177,11 @@ const AMOUNT_NEAR = `function () {
   const AMOUNT = /(?:[€$£¥₹]|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK)\\b)\\s?\\d[\\d.,\\u00a0\\u202f ]*\\d|\\d[\\d.,\\u00a0\\u202f ]*\\d?\\s?(?:€|£|\\b(?:EUR|USD|GBP|CHF|SEK|NOK|DKK|PLN|CZK|zł|kr|Kč)\\b)/;
   const TOTAL = /(total|gesamt|summe|totale|importo|montant|importe|amount|to pay|zu zahlen|da pagare|à payer|a pagar|grand)/i;
   const clean = (text) => String(text || "").replace(/[\\s\\u00a0\\u202f]+/g, " ").trim();
-  const own = clean(this.innerText || this.value || this.getAttribute("aria-label") || "").match(AMOUNT);
+  ${FORM_HELPERS}
+  const own = clean(this.innerText || this.value || Element.prototype.getAttribute.call(this, "aria-label") || "").match(AMOUNT);
   if (own) return clean(own[0]);
-  const scope = this.closest("form") || this.closest("[role=dialog], dialog, main, section, aside") || document.body;
-  const totals = Array.from(scope.querySelectorAll("*")).filter((e) => e.children.length <= 3 && TOTAL.test(e.textContent || "") && AMOUNT.test(e.textContent || ""));
+  const scope = ownerOf(this) || Element.prototype.closest.call(this, "[role=dialog], dialog, main, section, aside") || document.body;
+  const totals = all(scope, "*").filter((e) => e.children.length <= 3 && TOTAL.test(e.textContent || "") && AMOUNT.test(e.textContent || ""));
   const shown = totals.filter((e) => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; });
   const best = shown[shown.length - 1];
   const found = best && clean(best.textContent).match(AMOUNT);
@@ -171,28 +192,86 @@ export const PAYS = "this click pays or buys something, so it needs the person's
 
 // The submit button an element sits inside, if it isn't that button itself.
 const SUBMITTER = `function () {
-  const button = this.parentElement && this.parentElement.closest("button, input[type=submit], input[type=image]");
+  const parent = this.parentElement;
+  const button = parent && Element.prototype.closest.call(parent, "button, input[type=submit], input[type=image]");
   return button && button.form && (button.type === "submit" || button.type === "image") ? button : null;
 }`;
 
-// Whether the element's form asks for card details.
+// Whether the element's form asks for card details: in the form, or a
+// control outside it that names it (`form="…"`).
 export const PAYMENT_FORM = `function () {
-  const form = this.form || this.closest("form");
-  return !!form && !!form.querySelector('[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]');
+  ${FORM_HELPERS}
+  const CARD = '[autocomplete^="cc-"], [autocomplete*=" cc-"], input[name*="card" i], iframe[src*="stripe" i], iframe[src*="adyen" i], iframe[src*="braintree" i], iframe[title*="payment" i]';
+  const form = ownerOf(this);
+  if (!form) return false;
+  if (Element.prototype.querySelector.call(form, CARD)) return true;
+  const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get.call(form);
+  return Array.from(controls).some((control) => Element.prototype.matches.call(control, CARD));
+}`;
+
+// The button Enter in an input presses (HTML's implicit submission): the
+// first submit button in tree order whose form owner is the input's form,
+// inside it or outside it with form="…".
+const DEFAULT_BUTTON = `function () {
+  ${FORM_HELPERS}
+  const form = this.form;
+  if (!isForm(form)) return null;
+  const root = Node.prototype.getRootNode.call(form);
+  return all(root, "button, input").find((el) => el.form === form && (nodeName(el) === "BUTTON" ? el.type === "submit" : el.type === "submit" || el.type === "image")) || null;
 }`;
 
 export async function purchaseOf(tabId: number, t: Target, surface: ElementFacts | null = null, surfaceId?: number): Promise<{ purchase?: true; amount?: string }> {
-  const formPays = await callOn<boolean>(tabId, t.backendNodeId, PAYMENT_FORM).catch(() => false);
+  let pays: boolean;
+  try {
+    pays = await paysOrBuys(tabId, t, surface, surfaceId);
+  } catch {
+    // A check that failed can't say the press doesn't pay: it counts as
+    // one that does, which the person approves on its own card.
+    pays = true;
+  }
+  if (!pays) return {};
+  const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
+  return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
+}
+
+async function paysOrBuys(tabId: number, t: Target, surface: ElementFacts | null, surfaceId?: number): Promise<boolean> {
+  if (purchaseReason(t.facts) || (surface && purchaseReason(surface))) return true;
+  if (submitReason(t.facts) && await callOn<boolean>(tabId, t.backendNodeId, PAYMENT_FORM)) return true;
   // The surface the press lands on counts as much as the element: a radio
   // inside a submit button sends the button's form.
-  const surfacePays = surface && surfaceId !== undefined && submitReason(surface) ? await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM).catch(() => false) : false;
+  if (surface && surfaceId !== undefined && submitReason(surface) && await callOn<boolean>(tabId, surfaceId, PAYMENT_FORM)) return true;
   // A press on something inside a submit button (a span with its own click
   // handler) still sends the button's form.
-  const submitterId = await relatedNode(tabId, t.backendNodeId, SUBMITTER).catch(() => undefined);
-  const submitter = submitterId !== undefined && submitterId !== surfaceId ? await surfaceFacts(tabId, submitterId).catch(() => null) : null;
-  const submitterPays = !!submitter && (!!purchaseReason(submitter) || (!!submitReason(submitter) && await callOn<boolean>(tabId, submitterId!, PAYMENT_FORM).catch(() => false)));
-  if (!purchaseReason(t.facts) && !(surface && purchaseReason(surface)) && !(formPays && submitReason(t.facts)) && !surfacePays && !submitterPays) return {};
-  const amount = await callOn<string | null>(tabId, surfaceId ?? t.backendNodeId, AMOUNT_NEAR).catch(() => null);
+  const submitterId = await relatedNode(tabId, t.backendNodeId, SUBMITTER);
+  if (submitterId === undefined || submitterId === surfaceId) return false;
+  const submitter = await surfaceFacts(tabId, submitterId);
+  return !!purchaseReason(submitter) || (!!submitReason(submitter) && await callOn<boolean>(tabId, submitterId, PAYMENT_FORM));
+}
+
+// Whether Enter or Space on what has focus pays or buys, by the same rule
+// as a click on it. Enter in an input sends its form as the form's default
+// button would, so that button is judged too; only in an input: Enter in a
+// textarea or an editor makes a new line. A default button that couldn't
+// be looked up may pay, which the person decides. A form without one is
+// still sent by Enter (with one field to fill, or by the page's own script),
+// so a payment form without a button pays too: one that asks for card
+// details, in it or naming it with form="…", even hidden ones.
+export async function pressPays(tabId: number, key: string, focus: Target | null): Promise<{ purchase?: true; amount?: string }> {
+  if (!focus || (key !== "Enter" && key !== "Space")) return {};
+  const own = await purchaseOf(tabId, focus);
+  if (own.purchase || key !== "Enter" || focus.facts.tag !== "input") return own;
+  let submitter: Target | null;
+  try {
+    const id = await relatedNode(tabId, focus.backendNodeId, DEFAULT_BUTTON);
+    submitter = id === undefined ? null : { tabId, backendNodeId: id, facts: await surfaceFacts(tabId, id) };
+  } catch {
+    return { purchase: true };
+  }
+  if (submitter) return purchaseOf(tabId, submitter);
+  // A check that failed counts as one that pays.
+  const payment = await callOn<boolean>(tabId, focus.backendNodeId, PAYMENT_FORM).catch(() => true);
+  if (!payment) return own;
+  const amount = await callOn<string | null>(tabId, focus.backendNodeId, AMOUNT_NEAR).catch(() => null);
   return { purchase: true, ...(amount ? { amount: amount.slice(0, 40) } : {}) };
 }
 
@@ -645,15 +724,23 @@ const click: Method = async (params, policy) => {
 // Press `surface` of `t` at `location` once, as the click tool does: a
 // guard against a layout change during dispatch, a hover, then a recheck
 // that nothing now covers the point and the control is still ready before
-// the press. Never retried after the press is sent.
-export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>): Promise<void> {
+// the press. Never retried after the press is sent. `ready` is asked
+// right before each press goes, after every wait for the debugger (its
+// guard): it throws to keep the press from going. A press that may have
+// reached the page is released, after Stop, a refusal or its own timeout
+// too, unless the browser let go of the tab first.
+export async function pressAt(t: Target, policy: Policy, surface: number, location: Point, clicks = 1, beforePress?: (count: number) => Promise<void>, ready?: () => void): Promise<void> {
   const key = `__cwwPointer_${crypto.randomUUID()}`;
   const document = await mainDocument(t.tabId);
   const contextId = await isolatedContext(t.tabId);
   const obstruction = await callOn<string | null>(t.tabId, t.backendNodeId, INSTALL_POINTER_GUARD, [key, location], [surface]);
   if (obstruction) throw new ToolError("page_error", obstruction);
-  const mouse = (type: string, extra: object = {}) =>
-    send(t.tabId, "Input.dispatchMouseEvent", { type, ...location, button: "left", clickCount: 1, ...extra });
+  const mouse = (type: string, extra: object = {}, options: SendOptions = {}) =>
+    send(t.tabId, "Input.dispatchMouseEvent", { type, ...location, button: "left", clickCount: 1, ...extra }, options);
+  // The release of a press that may have reached the page: sent even after
+  // Stop, and to a tab that stopped answering, but only in the attachment
+  // the press went through.
+  const release = (count: number) => mouse("mouseReleased", { buttons: 0, clickCount: count }, { cleanup: true, existingOnly: true, evenIfStalled: true });
   try {
     await mouse("mouseMoved", { button: "none", clickCount: 0 });
     // Hover may reveal a menu/overlay. Recheck before pressing, and keep the
@@ -678,12 +765,26 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
         // And so can the first press.
         await beforePress?.(count);
       }
-      await mouse("mousePressed", { buttons: 1, clickCount: count });
-      await mouse("mouseReleased", { buttons: 0, clickCount: count });
+      // Whether the press went: one that failed before it did (refused, or
+      // the tab stalled just before) has nothing to release.
+      let went = false;
+      try {
+        await mouse("mousePressed", { buttons: 1, clickCount: count }, { ...(ready ? { guard: ready } : {}), onSent: () => { went = true; } });
+      } catch (error) {
+        // A press that timed out may still have reached the page: it's
+        // released all the same, the tab stalled or not. A tab that stopped
+        // answering may take its time, so that release isn't waited for.
+        if (went) {
+          const releasing = release(count).catch(() => {});
+          if (!(error instanceof ToolError && error.code === "timeout")) await releasing;
+        }
+        throw error;
+      }
+      await release(count);
     }
     // Navigation destroys the old isolated context, which is normal after a
     // successful link click. A surviving guard reports intercepted events.
-    const blocked = await pointerResult(t.tabId, contextId, document, key);
+    const blocked = await guardResult(t.tabId, contextId, document, key);
     if (blocked) throw new ToolError("page_error", blocked);
   } finally {
     await cleanUp(t.tabId, async (options) => {
@@ -702,7 +803,7 @@ async function mainDocument(tabId: number): Promise<MainDocument> {
 // Only called after the single press/release completed. A missing old world
 // is expected if that click replaced its document. Other debugger failures,
 // and a guard's real refusal in the surviving document, must remain errors.
-async function pointerResult(tabId: number, contextId: number, before: MainDocument, key: string): Promise<string | null> {
+async function guardResult(tabId: number, contextId: number, before: MainDocument, key: string): Promise<string | null> {
   try {
     return await evaluateInContext<string | null>(tabId, contextId, guardStatus(key, false));
   } catch (error) {
@@ -755,9 +856,311 @@ const SELECT_CONTENTS = `function (clear) {
   selection.addRange(range);
 }`;
 
+const TYPE_PAYS = "Enter in this field would press a button that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice";
+
+// Whether the element has focus, through shadow roots.
+const HAS_FOCUS = `function () {
+  const root = Node.prototype.getRootNode.call(this);
+  return root.activeElement === this;
+}`;
+
+// Why a bound key wasn't judged: it never reached the element's window or
+// its frames, so it may have gone, but not where it was checked.
+export const KEY_ELSEWHERE = "the key went somewhere other than where it was checked (a frame the page moved focus into, say)";
+// Why a bound key's outcome isn't known: reading it back failed, so it may
+// have been held back, or may have gone.
+export const KEY_UNREAD = "the key's check couldn't be read back";
+
+// Whether a bound key's outcome (KeyBinding.held) can't say what it did.
+export function untold(held: string | null | undefined): boolean {
+  return held === KEY_ELSEWHERE || held === KEY_UNREAD;
+}
+
+// A key the debugger sends goes to whatever has focus when the page gets it,
+// and the page runs while the extension judges what the key would press. So
+// an automatic Enter or Space is bound in the page itself, in the
+// extension's own world: installed before the last judgment, it notes what
+// that judgment depends on (where focus is, the element, the form's default
+// button and what names it, whether the form takes card details, a submit
+// button around the element) and watches it. When the key arrives it's let
+// through only if it goes to that element and none of that changed since,
+// so the state the page acts on is the one judged; otherwise it's stopped
+// before the page's own listeners and its default action (a form sent, a
+// button pressed). Decided once, on the key's own keydown, for the rest of
+// that key, and no other key: a person's Tab still goes. `this` is the
+// element, or nothing when nothing has focus.
+// Answers why it can't be bound now (focus isn't on the element), or null.
+export const INSTALL_KEY_GUARD = `function (name, key) {
+  ${FORM_HELPERS}
+  const paymentForm = ${PAYMENT_FORM};
+  const defaultButton = ${DEFAULT_BUTTON};
+  const element = this && typeof this === "object" && this.nodeType === 1 ? this : null;
+  const doc = element ? element.ownerDocument : document;
+  const win = doc.defaultView;
+  const rootOf = (node) => Node.prototype.getRootNode.call(node);
+  const safe = (read) => { try { return read(); } catch { return "failed"; } };
+  if (element && rootOf(element).activeElement !== element) return "focus";
+  // Where the key goes, as the element's document sees it (a shadow root's
+  // host for an element inside one).
+  const goesTo = doc.activeElement;
+  const around = (el) => {
+    const parent = el.parentElement;
+    return parent ? Element.prototype.closest.call(parent, "button, input[type=submit], input[type=image]") : null;
+  };
+  const facts = () => element ? [safe(() => defaultButton.call(element)), safe(() => paymentForm.call(element)), safe(() => around(element))] : [];
+  const judged = facts();
+  // Changes delivered to the observer already, and (takeRecords) those not yet.
+  let changed = false;
+  const observer = new MutationObserver(() => { changed = true; });
+  const watch = (node, options) => { if (node && typeof node === "object" && node.nodeType === 1) observer.observe(node, options); };
+  const whole = { subtree: true, childList: true, attributes: true, characterData: true };
+  const named = (el) => {
+    if (!el || typeof el !== "object" || el.nodeType !== 1) return;
+    watch(el, whole);
+    const labels = safe(() => el.labels);
+    if (labels && typeof labels === "object") for (const label of Array.from(labels)) watch(label, whole);
+    const ids = String(Element.prototype.getAttribute.call(el, "aria-labelledby") || "").split(/\\s+/).filter(Boolean);
+    for (const id of ids) watch(safe(() => rootOf(el).getElementById(id)), whole);
+  };
+  if (element) {
+    named(element);
+    named(judged[0]);
+    named(judged[2]);
+    const form = safe(() => ownerOf(element));
+    if (form !== judged[0] && form !== judged[2]) watch(form, { attributes: true });
+  }
+  let moved = false;
+  // The key goes to the frame that has focus when it arrives, so the page's
+  // own frames are watched too: any that are there whenever focus moves.
+  const windows = new Set();
+  let result;
+  const listener = (event) => {
+    if (!event.isTrusted || event.key !== key) return;
+    if (result === undefined) {
+      if (event.type !== "keydown") return;
+      result = decide(event);
+      quiet();
+    }
+    if (result) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  };
+  const events = ["keydown", "keypress", "keyup"];
+  const onFocus = () => { moved = true; cover(win); };
+  const cover = (w) => {
+    try { if (!w.document) return; } catch { return; }
+    if (!windows.has(w)) {
+      windows.add(w);
+      w.addEventListener("focusin", onFocus, true);
+      w.addEventListener("focusout", onFocus, true);
+      for (const type of events) w.addEventListener(type, listener, { capture: true, passive: false });
+    }
+    for (let i = 0; i < w.frames.length; i++) cover(w.frames[i]);
+  };
+  // A frame covered while it was the page's own may since have gone to
+  // another site, where touching its window throws: the others still go.
+  const off = (w, type, handler) => { try { w.removeEventListener(type, handler, true); } catch {} };
+  const quiet = () => {
+    observer.disconnect();
+    for (const w of windows) {
+      off(w, "focusin", onFocus);
+      off(w, "focusout", onFocus);
+    }
+  };
+  const decide = (event) => {
+    if (moved || event.target !== goesTo || (element && rootOf(element).activeElement !== element)) return "the page moved focus";
+    if (changed || observer.takeRecords().length) return "the page changed what the key would press";
+    const now = facts();
+    if (now.some((value, index) => value !== judged[index])) return "the page changed what the key would press";
+    return null;
+  };
+  // A key no listener here saw went elsewhere (a frame of another site), or
+  // the page's own listener took it first: never one judged.
+  const outcome = () => result === undefined ? ${JSON.stringify(KEY_ELSEWHERE)} : result;
+  const stop = () => {
+    try {
+      quiet();
+      for (const w of windows) for (const type of events) off(w, type, listener);
+    } finally {
+      clearTimeout(timer);
+      delete globalThis[name];
+    }
+    return outcome();
+  };
+  // Never a lasting key blocker, even if the extension never comes back.
+  let timer = setTimeout(stop, 15000);
+  // Right before the key goes: the binding still stands (or this isn't
+  // there to call), and now lasts as long as the key's press and release
+  // may take to arrive (15 seconds each).
+  const arm = () => { clearTimeout(timer); timer = setTimeout(stop, 40000); return true; };
+  cover(win);
+  globalThis[name] = { stop, arm, result: outcome };
+  return null;
+}`;
+
+export interface KeyBinding {
+  // Why the page held the key back, or null when it let it through;
+  // KEY_ELSEWHERE or KEY_UNREAD (untold) when that isn't known.
+  held(): Promise<string | null>;
+  // Right before the key goes: refuses it once the binding has expired.
+  arm(): Promise<void>;
+  stop(): Promise<void>;
+}
+
+// One bound key at a time in a tab: a binding judges the first such key to
+// arrive, so another call's key must not be the one it judges.
+const keyTurns = new Map<number, Promise<void>>();
+
+// A call that runs out of time while it waits gives its turn up at once: the
+// next key waits only for the ones before it.
+async function keyTurn(tabId: number, deadline?: number): Promise<() => void> {
+  const before = keyTurns.get(tabId) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((done) => { release = done; });
+  const turn = before.then(() => mine);
+  keyTurns.set(tabId, turn);
+  const done = () => {
+    release();
+    if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      before,
+      ...(deadline === undefined ? [] : [new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ToolError("page_error", KEY_LATE)), Math.max(0, deadline - Date.now()));
+      })]),
+    ]);
+  } catch (error) {
+    // Still behind the keys before it: `turn` ends when they have.
+    release();
+    void turn.then(() => { if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId); });
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  return done;
+}
+
+// `deadline`: when the call's caller stops waiting (ms since the epoch),
+// which the standalone route sends with an automatic key and every typing
+// (direct/tools.ts).
+export function deadlineOf(params: Params): number | undefined {
+  const deadline = params.deadline;
+  if (deadline === undefined) return undefined;
+  if (typeof deadline !== "number" || !Number.isFinite(deadline)) throw new ToolError("invalid_argument", "deadline must be a time in milliseconds");
+  return deadline;
+}
+
+const KEY_EXPIRED = "the last check before the key took too long, so the key wasn't sent; look again";
+// Past the call's deadline its caller has stopped waiting: no key goes then.
+const KEY_LATE = "the call's time ran out before the key could go, so it wasn't sent; look again";
+const TYPE_LATE = "the call's time ran out before typing, so nothing was typed and the field wasn't changed; look again";
+const TYPE_LATE_CLEARED = "the call's time ran out once the field's old contents were deleted, so the field may now be empty and the text wasn't typed; look again";
+
+// Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
+// `backendNodeId`, or to nothing focused, before the last judgment of what
+// it presses (INSTALL_KEY_GUARD). `notFocused` is the refusal when focus
+// already isn't there. Waits for any other bound key in the tab to finish.
+// `deadline` (ms since the epoch) is when the caller stops waiting: the key
+// never goes after it, nor waits its turn past it.
+export async function bindKey(tabId: number, backendNodeId: number | null, key: string, notFocused: string, deadline?: number): Promise<KeyBinding> {
+  const release = await keyTurn(tabId, deadline);
+  const name = `__cwwKeys_${crypto.randomUUID()}`;
+  let contextId: number | null = null;
+  const stop = async () => {
+    try {
+      if (contextId !== null) {
+        const id = contextId;
+        await cleanUp(tabId, async (options) => {
+          await evaluateInContext(tabId, id, guardStatus(name, true), { ...options, existingOnly: true }).catch(() => {});
+        }, { existingOnly: true });
+      }
+    } finally {
+      release();
+    }
+  };
+  let document: MainDocument;
+  let refused: string | null;
+  try {
+    document = await mainDocument(tabId);
+    contextId = await isolatedContext(tabId);
+    refused = backendNodeId === null
+      ? await evaluateInContext<string | null>(tabId, contextId, `(${INSTALL_KEY_GUARD}).call(null, ${JSON.stringify(name)}, ${JSON.stringify(key)})`)
+      : await callOn<string | null>(tabId, backendNodeId, INSTALL_KEY_GUARD, [name, key]);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  if (refused) {
+    await stop();
+    throw new ToolError("page_error", notFocused);
+  }
+  const id = contextId;
+  const arm = async () => {
+    const armed = await evaluateInContext<boolean | null>(tabId, id, `globalThis[${JSON.stringify(name)}]?.arm() ?? null`);
+    if (armed !== true) throw new ToolError("page_error", KEY_EXPIRED);
+    // Last, as nothing is awaited between the guard's end and the key.
+    if (deadline !== undefined && Date.now() >= deadline) throw new ToolError("page_error", KEY_LATE);
+  };
+  // A read that failed says neither that the key was held back nor that it
+  // went: its outcome is unknown.
+  return { held: () => guardResult(tabId, id, document, name).catch(() => KEY_UNREAD), arm, stop };
+}
+
+// One key, down then up. Its press goes only if `guard` lets it, checked
+// as it's sent, and one that went is always released, as a pointer's press
+// is (pressAt), even when its own answer timed out: never a key left down.
+export async function keystroke(tabId: number, key: Record<string, unknown>, down: Record<string, unknown>, guard?: () => void | Promise<void>, onSent?: () => void): Promise<void> {
+  let went = false;
+  const release = () => send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...key }, { cleanup: true, existingOnly: true, evenIfStalled: true });
+  try {
+    await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...down, ...key }, { ...(guard ? { guard } : {}), onSent: () => { went = true; onSent?.(); } });
+  } catch (error) {
+    if (went) {
+      const releasing = release().catch(() => {});
+      if (!(error instanceof ToolError && error.code === "timeout")) await releasing;
+    }
+    throw error;
+  }
+  await release();
+}
+
+// Puts `text` in the field `t`, over what's there when `clear`. Past
+// `deadline` (deadlineOf) nothing that changes the field goes: each such
+// step checks it at the moment it's sent. A Delete that went is still
+// released, and once it went the field may be empty, which the refusal
+// says; the text then isn't typed into it.
+export async function fillField(t: Target, text: string, clear: boolean, deadline?: number): Promise<void> {
+  let cleared = false;
+  const inTime = () => {
+    if (deadline === undefined || Date.now() < deadline) return;
+    throw new ToolError("page_error", cleared ? TYPE_LATE_CLEARED : TYPE_LATE);
+  };
+  inTime();
+  await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
+  await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [clear]);
+  // In a rich-text editor, text typed over a selection takes the selection's
+  // formatting, so replacing a bold line typed everything bold. Delete the
+  // old contents first, as a person replacing them would, then type.
+  const rich = t.facts.tag !== "input" && t.facts.tag !== "textarea";
+  if (clear && (rich || text.length === 0)) {
+    await keystroke(t.tabId, { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 }, {}, inTime, () => { cleared = true; });
+  }
+  if (text.length > 0) await send(t.tabId, "Input.insertText", { text }, { guard: inTime });
+}
+
 const type: Method = async (params, policy) => {
-  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run"]);
+  // `preflight`: the check right before an automatic typing into what has
+  // focus, which must not replace what the card showed.
+  // `unless_pays`: an automatic typing whose Enter would pay is refused, by
+  // the field's form as it is right before the key.
+  only(params, ["tab", "ref", "text", "submit", "clear", "dry_run", "unless_pays", "deadline", ...(params.ref === undefined ? ["preflight"] : [])]);
   allowedChanges(policy);
+  const unlessPays = flag(params, "unless_pays", false);
+  const deadline = deadlineOf(params);
   const text = params.text;
   if (typeof text !== "string" || Array.from(text).length > TYPE_MAX_CHARS) {
     throw new ToolError("invalid_argument", `text must be a string of up to ${TYPE_MAX_CHARS} characters`);
@@ -783,7 +1186,10 @@ const type: Method = async (params, policy) => {
     );
   }
   if (!editable(t.facts)) throw new ToolError("invalid_argument", "that element isn't a field to type in");
-  const what = { target: described(t.facts), text, submit, clear };
+  // Enter after the text presses the form's default button: one that pays
+  // makes this typing a purchase, as a click on that button would be.
+  const pays = submit ? await pressPays(t.tabId, "Enter", t) : {};
+  const what = { target: described(t.facts), text, submit, clear, ...pays };
   const intoFocus = params.ref === undefined;
   if (dry) {
     const shot = await preview(t);
@@ -793,23 +1199,38 @@ const type: Method = async (params, policy) => {
   }
   // Into the field the card showed, not one focus moved to since.
   if (intoFocus) sameAsShown(t.tabId, "type", params, [t.backendNodeId]);
-  await send(t.tabId, "DOM.focus", { backendNodeId: t.backendNodeId }).catch(() => {});
-  await callOn(t.tabId, t.backendNodeId, SELECT_CONTENTS, [clear]);
-  // In a rich-text editor, text typed over a selection takes the selection's
-  // formatting, so replacing a bold line typed everything bold. Delete the
-  // old contents first, as a person replacing them would, then type.
-  const rich = t.facts.tag !== "input" && t.facts.tag !== "textarea";
-  if (clear && (rich || text.length === 0)) {
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 });
-  }
-  if (text.length > 0) await send(t.tabId, "Input.insertText", { text });
+  if (unlessPays && pays.purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. Nothing was typed`);
+  await fillField(t, text, clear, deadline);
   const verified = await callOn<boolean>(t.tabId, t.backendNodeId, VALUE_MATCHES, [text, clear]).then((v) => v === true, () => undefined);
   const started = Date.now();
   if (submit) {
-    const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter });
-    await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+    // An automatic Enter never pays, judged again right before it goes,
+    // after any wait for the debugger (the key's guard): the page may have
+    // renamed its button, or moved focus, as the text went in. And it's
+    // bound in the page to the field as judged (bindKey), since the page
+    // still runs between that judgment and the key's arrival.
+    const LEFT = "focus left the field as the text went in, so Enter wasn't pressed; look again";
+    const judged = unlessPays ? async () => {
+      const focusedStill = await callOn<boolean>(t.tabId, t.backendNodeId, HAS_FOCUS).catch(() => false);
+      if (!focusedStill) throw new ToolError("page_error", LEFT);
+      const now = { ...t, facts: await surfaceFacts(t.tabId, t.backendNodeId) };
+      if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
+      await bound!.arm();
+    } : undefined;
+    const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT, deadline) : null;
+    // Without a binding, whose arm() checks it, the deadline still holds.
+    const enterInTime = () => {
+      if (deadline !== undefined && Date.now() >= deadline) throw new ToolError("page_error", "the call's time ran out before Enter could go; the text was typed, Enter wasn't pressed. Look again");
+    };
+    try {
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await keystroke(t.tabId, enter, { text: "\r" }, judged ?? enterInTime);
+      const held = await bound?.held();
+      if (untold(held)) throw new ToolError("page_error", `${held}, so what it did can't be told; the text was typed. Look again`);
+      if (held) throw new ToolError("page_error", `${held} right as Enter went, so the page never got it; the text was typed, Enter wasn't pressed. Look again`);
+    } finally {
+      await bound?.stop();
+    }
   }
   // Checked by reading the field back (before Enter could clear it).
   // Typing into focus comes from acting by position: answer with a fresh

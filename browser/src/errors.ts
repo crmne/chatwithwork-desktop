@@ -4,6 +4,9 @@ export class ToolError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    // A refusal that came after the action already ran (its answer held
+    // back): audited as an error, not as a call refused before it went.
+    readonly afterAction = false,
   ) {
     super(message);
   }

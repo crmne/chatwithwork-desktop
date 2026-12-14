@@ -28,7 +28,15 @@ if (existsSync(join(root, "tests", "tsconfig.json"))) {
   execFileSync(tsc, ["-p", join(root, "tests")], { stdio: "inherit" });
 }
 
+// Only the packages people install talk to chatwithwork.com by default; every
+// other build (tests, e2e, `npm run build` for development) keeps
+// src/direct/build-info.ts, which refuses the hosted service outright.
+export const RELEASE_BUILD_INFO = `export const DEFAULT_SERVER = "https://chatwithwork.com";
+export const HOSTED_ALLOWED = true;
+export const HOSTED_HOSTS = ["chatwithwork.com", "staging.chatwithwork.com"];
+`;
 if (store || unpacked) {
+  writeFileSync(join(out, "js", "direct", "build-info.js"), RELEASE_BUILD_INFO);
   if (store) {
     delete manifest.key;
     writeFileSync(join(out, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);

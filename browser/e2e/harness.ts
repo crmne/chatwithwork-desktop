@@ -14,6 +14,9 @@ import { dirname, join, resolve } from "node:path";
 export const extensionDir = resolve("build");
 export const repo = resolve("..");
 export const EXTENSION_ID = "ehjfihpogoacjodjnanclodinjnnpmcp";
+// Every e2e browser resolves Chat with Work's hosted service to a closed
+// port, so no test can reach production or staging, whatever it's told.
+export const NO_HOSTED_SERVICE = "--host-resolver-rules=MAP chatwithwork.com 127.0.0.1:9, MAP *.chatwithwork.com 127.0.0.1:9";
 
 export function cwwBinary(): string {
   const exe = process.env.CWW_BROWSER_HOST_BINARY ?? join(repo, "target", "debug", process.platform === "win32" ? "cww.exe" : "cww");
@@ -205,7 +208,7 @@ export async function launchBrowser(home: string, options: { deviceScaleFactor?:
   const context = await chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: process.env.HEADED !== "1",
-    args: [...(options.deviceScaleFactor ? [`--force-device-scale-factor=${options.deviceScaleFactor}`] : []),`--disable-extensions-except=${[extensionDir, ...(options.extensions ?? [])].join(",")}`, `--load-extension=${[extensionDir, ...(options.extensions ?? [])].join(",")}`,
+    args: [NO_HOSTED_SERVICE, ...(options.deviceScaleFactor ? [`--force-device-scale-factor=${options.deviceScaleFactor}`] : []),`--disable-extensions-except=${[extensionDir, ...(options.extensions ?? [])].join(",")}`, `--load-extension=${[extensionDir, ...(options.extensions ?? [])].join(",")}`,
       ...(hardwareCheck ? ["--use-angle=gl-egl", "--use-gl=angle"] : [])],
     env: { ...process.env, CWW_HOME: home } as Record<string, string>,
   });

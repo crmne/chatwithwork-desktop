@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "server": {
+      "title": "Chat with Work server",
+      "description": "The address of your Chat with Work, such as https://chatwithwork.example.com, when the extension connects without Chat with Work Desktop. Set, it can't be changed in the extension's menu.",
+      "type": "string"
+    },
+    "calls_per_minute": {
+      "title": "Tool calls a minute",
+      "description": "At most this many tool calls a minute. 0 is no limit.",
+      "type": "integer"
+    },
+    "changes_per_minute": {
+      "title": "Actions a minute",
+      "description": "At most this many actions a minute. 0 is no limit.",
+      "type": "integer"
+    },
+    "read_chars_per_chat_hour": {
+      "title": "Characters read per chat an hour",
+      "description": "At most this many characters of page text per chat in a rolling hour. 0 is no limit.",
+      "type": "integer"
+    }
+  }
+}

@@ -17,7 +17,10 @@
     --negative: light-dark(#b91c1c, #f87171);
   }
   * { box-sizing: border-box; }
-  body { margin: 0; width: 320px; background: var(--canvas); color: var(--ink);
+  /* At most the window's width: a menu taller than its window gets a
+     scrollbar, which takes its width from the page, and a fixed 320px then
+     scrolled sideways. */
+  body { margin: 0; width: 320px; max-width: 100%; background: var(--canvas); color: var(--ink);
     font: 14px/1.45 Geist, system-ui, -apple-system, "Segoe UI", sans-serif; }
   header { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
   header img { width: 24px; height: 24px; }
@@ -39,6 +42,18 @@
   button.negative { color: var(--negative); }
   button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   [hidden] { display: none !important; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 13px; }
+  .row small { display: block; color: var(--ink-muted); font-size: 12px; }
+  input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ink); flex: none; }
+  input[type=text], select { font: inherit; font-size: 13px; width: 100%; padding: 5px 8px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+  .add { display: flex; gap: 6px; margin-top: 6px; }
+  .add button { flex: none; padding: 5px 10px; }
+  li.site { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  li.site button { padding: 0 8px; font-size: 12px; border: none; background: none; color: var(--ink-muted); }
+  .code { font: 600 18px/1.4 "Geist Mono", ui-monospace, monospace; letter-spacing: 0.08em; margin-top: 6px; }
+  .error { color: var(--negative); }
+  .activity li { display: flex; justify-content: space-between; gap: 8px; color: var(--ink-muted); }
 </style>
 </head>
 <body>
@@ -50,6 +65,32 @@
   <div id="state" class="state"><span class="dot"></span><span id="state-text">Checking…</span></div>
   <p id="state-detail"></p>
 </section>
+<section id="account" hidden>
+  <div id="signed-out" hidden>
+    <p style="margin:0">Sign in to let Chat with Work use this browser. Without Chat with Work Desktop, nothing else to install.</p>
+    <p><button id="sign-in">Sign in</button></p>
+    <details id="server-box"><summary class="label" style="cursor:pointer;margin-top:8px">Server</summary>
+      <div class="add"><input type="text" id="server" spellcheck="false" aria-label="Server address"><button id="server-save">Save</button></div>
+      <p id="server-note"></p>
+    </details>
+  </div>
+  <div id="pairing" hidden>
+    <p style="margin:0">Approve the code in the tab that opened.</p>
+    <div class="code" id="user-code"></div>
+    <p><button id="cancel-sign-in">Cancel</button></p>
+  </div>
+  <div id="signed-in" hidden>
+    <p style="margin:0" id="organization"></p>
+  </div>
+  <p id="account-problem" class="error"></p>
+</section>
+<section id="switches" hidden>
+  <p class="label">This browser</p>
+  <label class="row"><span>Use this browser</span><input type="checkbox" id="enabled"></label>
+  <label class="row"><span>Allow actions<small>Open, click, type, choose</small></span><input type="checkbox" id="changes"></label>
+  <label class="row"><span>Ask before actions<small>Payments and uploads always ask</small></span><input type="checkbox" id="ask"></label>
+  <label class="row"><span>Let bots use it<small>On the same sites, always asking</small></span><input type="checkbox" id="bots"></label>
+</section>
 <section>
   <p class="label">Its tab group</p>
   <p id="tabs" style="margin:0"></p>
@@ -59,12 +100,30 @@
   <p style="margin:0">To upload files, turn on “Allow access to file URLs” on this extension’s Details page.</p>
   <p><button id="file-access">Open Details</button></p>
 </section>
-<section>
+<section id="desktop-sites">
   <p class="label">Sites</p>
   <ul id="sites"></ul>
   <p>Change them in Chat with Work Desktop’s Browser settings.</p>
 </section>
+<section id="direct-sites" hidden>
+  <p class="label">Sites</p>
+  <select id="site-mode" aria-label="Which sites">
+    <option value="listed">Only these sites</option>
+    <option value="all">All sites except blocked</option>
+  </select>
+  <ul id="allowed" style="margin-top:6px"></ul>
+  <div class="add"><input type="text" id="allow-input" placeholder="github.com" spellcheck="false" aria-label="Site to allow"><button id="allow">Allow</button></div>
+  <p class="label" style="margin-top:10px">Blocked</p>
+  <ul id="blocked"></ul>
+  <div class="add"><input type="text" id="block-input" placeholder="bank.example" spellcheck="false" aria-label="Site to block"><button id="block">Block</button></div>
+  <p id="site-problem" class="error"></p>
+</section>
+<section id="activity-box" hidden>
+  <p class="label">Recent activity</p>
+  <ul id="activity" class="activity"></ul>
+</section>
 <footer>
+  <button id="sign-out" hidden>Sign out</button>
   <button id="stop" class="negative" hidden>Stop</button>
   <button id="resume" hidden>Resume</button>
 </footer>

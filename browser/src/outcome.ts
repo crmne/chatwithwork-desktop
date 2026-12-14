@@ -1,6 +1,6 @@
 // What an engine operation that ended without success sent to the page, from
-// the flags the extension sets itself before each input event goes out
-// (engine.ts). Shared by the outcome check and its fallback when the check
+// the flags the extension sets itself as each input event goes out, once
+// its guard let it (engine.ts). Shared by the outcome check and its fallback when the check
 // runs out of time, so a pointer move or partial input is never lost.
 
 export interface SentFlags {

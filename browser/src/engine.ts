@@ -1,8 +1,8 @@
 // Private transport for the bundled, pinned engine. These are daemon methods,
 // never model tools. All browser authority still originates on this computer.
 import { about, integer, only, still, type Method, type Params, type Policy } from "./actions.js";
-import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
-import { callOn, evaluate, isAttached, isHalted, relatedNode, send } from "./cdp.js";
+import { allowedChanges, CHOOSE, clearOfOverlays, described, dryRun, editable, flag, PAYS, pressPays, preview, purchaseOf, settle, surfaceFacts, target, VALUE_MATCHES, whyNotClickable, wouldSubmit, type Target } from "./changes.js";
+import { callOn, evaluate, isAttached, isHalted, refusedBeforeSending, relatedNode, send, type SendOptions } from "./cdp.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
 import { documentIdentity, requireRef, sameDocument, type DocumentIdentity } from "./engine-refs.js";
 import { INSTALL_ENGINE_GUARD } from "./engine-guard.js";
@@ -25,6 +25,10 @@ interface Operation {
   // from the document the operation owns, and kept for its answer.
   surfaceOwn?: ElementFacts | null;
   pays?: { purchase?: true; amount?: string };
+  // That judgment as it stood when the press or the Enter that submits went:
+  // every later input judges the page again, which may by then show its
+  // next step ("Continue" sent, "Pay now" in its place).
+  sentPays?: { purchase?: true; amount?: string };
   inputQueue: Promise<unknown>; deadline: number; interceptors: Set<string>; commands: number; bytes: number;
 }
 let active: Operation | undefined;
@@ -32,7 +36,7 @@ let acquiring = false;
 
 // How an operation that ended without success ended, from what the extension
 // itself recorded and can check: whether the action's input left for the page
-// (set before the first such event is sent) and whether all of it did, or
+// (set as the first such event goes, once its guard let it) and whether all of it did, or
 // only a pointer move; then either why nothing was sent, or what the page
 // looks like afterwards. Fixed fields and the extension's own sentences only,
 // never engine text or page content.
@@ -62,7 +66,11 @@ async function outcomeOf(op: Operation): Promise<Outcome> {
   const until = Date.now() + OUTCOME_TOTAL_MS;
   const siteStillAllowed = () => siteAllowed(op.targetInfo.url ?? "", op.policy.sites, op.policy.all_sites, op.policy.blocked_sites);
   const guard = () => Date.now() < until && !isHalted() && !op.policy.stopped && op.policy.changes && siteStillAllowed();
-  const options = { guard };
+  // Every check sends only its own command, in the attachment the action
+  // used, never retried, and refused the moment `guard` says no.
+  const options: SendOptions = { existingOnly: true, noProbe: true, guard: () => {
+    if (!guard()) throw new ToolError("browser_stopped", "the check stopped: access changed or its time ran out");
+  } };
   const allowed = async () => guard()
     && await within(still(op.tab, op.policy).then(() => true, () => false), OUTCOME_CHECK_MS) === true
     && guard();
@@ -151,6 +159,12 @@ async function semantic(op: Operation): Promise<Target> {
     // page can rename a button between the dry run and the press.
     if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", PAYS);
   }
+  // Enter after the text presses the form's default button: one that pays
+  // makes the typing a purchase, judged again before every input.
+  if (op.action === "type" && op.params.submit === true) {
+    op.pays = await pressPays(op.tab, "Enter", current);
+    if (op.pays.purchase && op.params.unless_pays === true) fail("needs_approval", "Enter in this field would press a button that pays or buys, so it needs the person's approval on its own card, whatever the automatic-actions choice.");
+  }
   if (op.action === "type" && isSensitiveField(current.facts)) fail("sensitive_field", "Chat with Work never types into password, payment or one-time code fields; the person fills those in themselves");
   if (op.action === "type" && !editable(current.facts)) fail("invalid_argument", "that element isn't a field to type in; read the page for the field itself");
   if (op.action === "select") {
@@ -225,9 +239,9 @@ const begin: Method = async (params, policy) => {
     const args = params.params;
     if (!args || typeof args !== "object" || Array.isArray(args)) fail("invalid_argument");
     const input = args as Params;
-    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit"] : ["tab", "ref", "dry_run", "values"]);
+    only(input, action === "click" ? ["tab", "ref", "dry_run", "submits", "unless_pays"] : action === "type" ? ["tab", "ref", "dry_run", "text", "clear", "submit", "unless_pays"] : ["tab", "ref", "dry_run", "values"]);
     allowedChanges(policy); dryRun(input);
-    if (action === "click") flag(input, "unless_pays", false);
+    if (action === "click" || action === "type") flag(input, "unless_pays", false);
     if (action === "type") {
       flag(input, "clear", true); flag(input, "submit", false);
       if (typeof input.text !== "string" || [...input.text].length > 10_000) fail("invalid_argument");
@@ -393,20 +407,41 @@ async function commandResult(op: Operation, command: Command): Promise<unknown> 
     // too: focus the page moves after that is never followed.
     if (op.typedInto === undefined) op.typedInto = destination;
   }
-  // A policy update while the asynchronous checks ran wins before input.
-  if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
-  allowedChanges(op.policy);
-  if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+  // A policy update while the asynchronous checks ran wins before input,
+  // and again right before it goes, after any wait for the debugger.
+  const live = () => {
+    if (active !== op || op.cancelled || isHalted() || op.policy.stopped || Date.now() >= op.deadline) fail("browser_stopped");
+    allowedChanges(op.policy);
+  };
+  live();
+  const pressing = method === "Input.dispatchMouseEvent" && params.type === "mousePressed";
+  if (pressing) {
     if (op.pressed) fail("action_already_dispatched", "A press was already sent. Read the page before another action.");
     op.pressed = true;
   }
   if (method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && !op.pressed) fail("invalid_argument");
-  if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") op.submitSent = true;
-  if (dispatch && !op.trial) op.dispatched = true;
-  // A real pointer move reaches the page (hover) without counting as the action.
-  if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
-  if (dispatch && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") op.released = true;
-  const result = await send(op.tab, method, params);
+  // What went to the page is recorded as the command goes, once its guard
+  // let it, never before: a cancellation while it waited reads nothing that
+  // never went. Not after it's answered either: one that timed out may
+  // still have reached the page.
+  const went = () => {
+    if (op.action === "type" && op.written && op.params.submit === true && method === "Input.dispatchKeyEvent" && params.type === "keyDown" && params.key === "Enter") { op.submitSent = true; op.sentPays ??= op.pays; }
+    if (pressing && !op.trial) op.sentPays ??= op.pays;
+    if (dispatch && !op.trial) op.dispatched = true;
+    // A real pointer move reaches the page (hover) without counting as the action.
+    if (input && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseMoved") op.moved = true;
+    if (dispatch && !op.trial && method === "Input.dispatchMouseEvent" && params.type === "mouseReleased") op.released = true;
+  };
+  let result: any;
+  try {
+    // A hover reaches the page too, so it's held to the same last check,
+    // without counting as the action.
+    result = await send(op.tab, method, params, dispatch || input ? { guard: live, onSent: went } : { onSent: went });
+  } catch (error) {
+    // A press refused before it went leaves nothing to release.
+    if (pressing && refusedBeforeSending(error)) op.pressed = false;
+    throw error;
+  }
   if (method === "Runtime.releaseObject") op.interceptors.delete(params.objectId);
   if (interceptor && typeof result?.result?.objectId === "string") {
     const objectId = result.result.objectId;
@@ -449,13 +484,14 @@ const finish: Method = async (params) => {
     // Before anything was sent (a dry run, a trial), the target is judged
     // again as it now stands. Once input went, the page answers to it: a
     // "Continue" that now reads "Pay now" is the next step, not what was
-    // pressed, so the judgment made before the press (`op.pays`) is the one
-    // reported, and the guard's own answer says whether the press landed.
+    // pressed, so the judgment as the press or Enter went (`op.sentPays`)
+    // is the one reported, and the guard's own answer says whether the press landed.
     if (!op.navigated) { await current(op); if (!op.dispatched) { await semantic(op); await surfaceSafe(op); } }
     else if (!op.dispatched || (op.action !== "click" && !op.submitSent)) fail("action_incomplete");
     const blocked = op.navigated ? null : await evaluate<string | null>(op.tab, guardStatus(op.guard, false));
     if (blocked) fail("page_error", blocked);
     const t = op.target;
+    const pays = op.sentPays ?? op.pays ?? {};
     // Read before the press, from the document the operation owned: after a
     // navigation the old nodes mean nothing in the new page.
     const surface = op.surfaceOwn ?? null;
@@ -466,10 +502,10 @@ const finish: Method = async (params) => {
       : undefined;
     const what = { target: described(t.facts),
       ...(surface ? { activation_surface: surface.tag === "label" ? "associated label" : `the ${surface.role || surface.tag} it's part of` } : {}),
-      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...(op.pays ?? {}) } : {}),
+      ...(op.action === "click" ? { submits: flag(op.params, "submits", true) || reason !== null, ...(reason ? { reason } : {}), ...pays } : {}),
       ...(typedInto ? { typed_into: described(typedInto) } : {}),
       ...(verified !== undefined ? { verified } : {}),
-      ...(op.action === "type" ? { submit: flag(op.params, "submit", false) } : {}) };
+      ...(op.action === "type" ? { submit: flag(op.params, "submit", false), ...pays } : {}) };
     if (dryRun(op.params)) {
       const shot = await preview({ ...t, backendNodeId: op.surface }, false);
       await current(op);
