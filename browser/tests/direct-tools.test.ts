@@ -353,6 +353,25 @@ test("an automatic download is never sent once Ask before actions is turned back
   assert.equal(approved.value.path, "a.pdf");
 });
 
+test("a download is never sent once Allow actions is turned off while it gets ready, approved by the person or not", async () => {
+  for (const caller of [person, automatic]) {
+    const posted: string[] = [];
+    const { env } = environment({ ask: false }, (_, params) => params.dry_run ? { dry_run: true, url: "https://github.com/a.pdf", name: "a.pdf" } : page());
+    env.files = chatFiles({
+      asDevice: async (_method: string, path: string, _init?: RequestInit, beforeSend?: () => void) => {
+        // The person made the browser read-only while the file was hashed
+        // and the request got its token and proof.
+        env.settings().changes = false;
+        beforeSend?.();
+        posted.push(path);
+        return new Response(JSON.stringify({ path: "a.pdf", size: 3 }), { status: 201 });
+      },
+    });
+    await assert.rejects(callTool("browser_download", download, caller, env), code("not_writable"));
+    assert.deepEqual(posted, []);
+  }
+});
+
 test("a download kept by Chat with Work whose receipt was cut off says its outcome isn't known, never a path it made up", async () => {
   for (const body of [new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("{\"pa")); controller.error(new TypeError("network error")); } }), "not json", "{}", "null"]) {
     const { env } = environment({}, page);

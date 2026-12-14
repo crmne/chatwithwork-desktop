@@ -261,12 +261,15 @@ async function download(device: Device, args: Params, environment: Environment, 
   // The person may have pressed Stop, or taken the site off the list, while
   // the file was fetched and hashed, or while the request got its token and
   // proof: it's sent only under the rules as they are right before it goes.
-  // So may they have turned Ask before actions back on: an automatic call
-  // goes only while it's still off. One already accepted by Chat with Work
-  // can't be taken back.
+  // So may they have turned Allow actions off, which no approval outlives,
+  // or Ask before actions back on: an automatic call goes only while it's
+  // still off. One already accepted by Chat with Work can't be taken back.
   const url = checkSite(fetched.url, environment);
   const ready = () => {
     checkSite(fetched.url, environment);
+    if (!environment.settings().changes) {
+      throw new ToolError("not_writable", "the person allowed Chat with Work only to read in this browser; they can allow actions in the extension's menu");
+    }
     if (automatic) checkAutomatic();
   };
   const response = await asDevice(device, deadline, "couldn't send the file to Chat with Work; nothing was saved", ready, "POST", `/desktop/chat_file_uploads/${encodeURIComponent(args.transfer)}`, {
