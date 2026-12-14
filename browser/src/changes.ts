@@ -867,6 +867,14 @@ const HAS_FOCUS = `function () {
 // Why a bound key wasn't judged: it never reached the element's window or
 // its frames, so it may have gone, but not where it was checked.
 export const KEY_ELSEWHERE = "the key went somewhere other than where it was checked (a frame the page moved focus into, say)";
+// Why a bound key's outcome isn't known: reading it back failed, so it may
+// have been held back, or may have gone.
+export const KEY_UNREAD = "the key's check couldn't be read back";
+
+// Whether a bound key's outcome (KeyBinding.held) can't say what it did.
+export function untold(held: string | null | undefined): boolean {
+  return held === KEY_ELSEWHERE || held === KEY_UNREAD;
+}
 
 // A key the debugger sends goes to whatever has focus when the page gets it,
 // and the page runs while the extension judges what the key would press. So
@@ -993,7 +1001,8 @@ export const INSTALL_KEY_GUARD = `function (name, key) {
 }`;
 
 export interface KeyBinding {
-  // Why the page held the key back, or null when it let it through.
+  // Why the page held the key back, or null when it let it through;
+  // KEY_ELSEWHERE or KEY_UNREAD (untold) when that isn't known.
   held(): Promise<string | null>;
   // Right before the key goes: refuses it once the binding has expired.
   arm(): Promise<void>;
@@ -1060,8 +1069,9 @@ export async function bindKey(tabId: number, backendNodeId: number | null, key: 
     const armed = await evaluateInContext<boolean | null>(tabId, id, `globalThis[${JSON.stringify(name)}]?.arm() ?? null`);
     if (armed !== true) throw new ToolError("page_error", KEY_EXPIRED);
   };
-  // A read that failed can't say the key was held back: it may have gone.
-  return { held: () => guardResult(tabId, id, document, name).catch(() => null), arm, stop };
+  // A read that failed says neither that the key was held back nor that it
+  // went: its outcome is unknown.
+  return { held: () => guardResult(tabId, id, document, name).catch(() => KEY_UNREAD), arm, stop };
 }
 
 const type: Method = async (params, policy) => {
@@ -1144,7 +1154,7 @@ const type: Method = async (params, policy) => {
       await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
       await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
       const held = await bound?.held();
-      if (held === KEY_ELSEWHERE) throw new ToolError("page_error", `${held}, so what it did can't be told; the text was typed. Look again`);
+      if (untold(held)) throw new ToolError("page_error", `${held}, so what it did can't be told; the text was typed. Look again`);
       if (held) throw new ToolError("page_error", `${held} right as Enter went, so the page never got it; the text was typed, Enter wasn't pressed. Look again`);
     } finally {
       await bound?.stop();

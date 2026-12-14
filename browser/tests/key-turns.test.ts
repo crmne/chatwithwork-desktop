@@ -9,6 +9,8 @@ import { after, test } from "node:test";
 const TAB = 31;
 const installs: string[] = [];
 let armed: unknown = true;
+// Whether reading a binding's outcome fails, as a tab that stalled makes it.
+let resultFails = false;
 
 const listener = () => ({ addListener: () => {} });
 (globalThis as unknown as { chrome: unknown }).chrome = {
@@ -31,12 +33,13 @@ const listener = () => ({ addListener: () => {} });
         return { result: { value: null } };
       }
       if (method === "Runtime.evaluate" && String(params.expression).includes(".arm()")) return { result: { value: armed } };
+      if (method === "Runtime.evaluate" && resultFails && String(params.expression).includes(".result()")) return { exceptionDetails: { text: "stalled" } };
       return { result: { value: null } };
     },
   },
 };
 
-const { bindKey } = await import("../src/changes.js");
+const { bindKey, KEY_UNREAD } = await import("../src/changes.js");
 const { ToolError } = await import("../src/errors.js");
 const { detachAll } = await import("../src/cdp.js");
 
@@ -68,6 +71,17 @@ test("a binding that expired before the key went refuses the key", async () => {
     await binding.arm();
   } finally {
     armed = true;
+    await binding.stop();
+  }
+});
+
+test("a binding whose outcome can't be read never says the key went unrefused", async () => {
+  const binding = await bindKey(TAB, 5, "Enter", "moved");
+  try {
+    resultFails = true;
+    assert.equal(await binding.held(), KEY_UNREAD);
+  } finally {
+    resultFails = false;
     await binding.stop();
   }
 });
