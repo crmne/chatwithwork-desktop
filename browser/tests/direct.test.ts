@@ -842,6 +842,36 @@ test("a sign-out whose removal fails stays off and says so: no alarm connects th
   world.connection.stop();
 });
 
+test("a worker that restarts after a sign-out failed to remove the account finishes signing out, never connects it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let failures = 2;
+  const world = browser(() => json(TOKENS), {
+    storage: (operation, keys) => operation === "remove" && keys.includes("directAccount") && failures-- > 0 ? Promise.reject(new Error("disk full")) : undefined,
+  });
+  await signedIn(world);
+  await world.connection.start();
+  await settle(() => world.sockets.length === 1);
+  await world.connection.signOut();
+  assert.ok(world.storage.directAccount, "the account is still stored");
+  world.connection.stop();
+  // The worker restarts; its first try to finish fails again.
+  const restarted = new DirectConnection(environment().env, "0.2.0", () => {});
+  await restarted.start();
+  await restarted.wake();
+  await quiet();
+  assert.equal(world.sockets.length, 1, "no socket with the account the person signed out of");
+  assert.equal(world.requests.length, 1, "no refresh with it either");
+  assert.match(restarted.snapshot().message, /Couldn't sign out .*Sign out again/);
+  // The next restart finishes it.
+  const again = new DirectConnection(environment().env, "0.2.0", () => {});
+  await again.start();
+  assert.equal(world.storage.directAccount, undefined);
+  assert.equal(world.storage.directLeaving, undefined);
+  assert.equal(again.snapshot().status, "signed_out");
+  again.stop();
+  restarted.stop();
+});
+
 test("a pairing cancelled while it opened its approval tab never takes over the newer pairing's poll", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400));

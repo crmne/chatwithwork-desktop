@@ -21,6 +21,10 @@ const PAIRING_KEY = "directPairing";
 // unavailable (the organization turned browsers off), kept so a worker that
 // restarts meanwhile waits out the rest.
 const RETRY_KEY = "directRetry";
+// Set before a sign-out removes the account and key, and cleared once both
+// are gone: a worker that restarts after a removal that failed finds it and
+// finishes signing out, rather than connecting the account the person left.
+const LEAVING_KEY = "directLeaving";
 const UNAVAILABLE_WAIT_MS = 5 * 60_000;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 60_000;
@@ -143,6 +147,13 @@ export class DirectConnection {
 
   // Connects while signed in. Called whenever Desktop isn't there.
   async start(): Promise<void> {
+    // A sign-out a previous worker couldn't finish is finished first; if it
+    // fails again, this stays off and says so, as it did then.
+    if ((await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY]) {
+      this.active = true;
+      await this.signOut();
+      if (!this.active) return;
+    }
     this.active = true;
     const generation = this.generation;
     const { server, locked } = await serverAddress();
@@ -260,8 +271,12 @@ export class DirectConnection {
     this.accessToken = null;
     this.leaving = true;
     try {
-      await this.store(() => chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]));
+      await this.store(async () => {
+        await chrome.storage.local.set({ [LEAVING_KEY]: true });
+        await chrome.storage.local.remove([ACCOUNT_KEY, PAIRING_KEY, RETRY_KEY]);
+      });
       await forgetKey();
+      await this.store(() => chrome.storage.local.remove(LEAVING_KEY));
     } catch (error) {
       this.set({ status: "offline", userCode: undefined, message: `Couldn't sign out (${String((error as Error)?.message ?? error).slice(0, 120)}). Sign out again.` });
       return;
@@ -365,6 +380,7 @@ export class DirectConnection {
   // development build of the same extension (build-info.ts).
   private async account(): Promise<Account | null> {
     if (this.leaving) return null;
+    if ((await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY]) return null;
     const account = (await chrome.storage.local.get(ACCOUNT_KEY))[ACCOUNT_KEY] as Account | undefined;
     return account?.refresh_token && typeof account.server === "string" && validServer(account.server) ? account : null;
   }
