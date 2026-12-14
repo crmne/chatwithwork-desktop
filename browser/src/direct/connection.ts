@@ -147,23 +147,10 @@ export class DirectConnection {
 
   // Connects while signed in. Called whenever Desktop isn't there.
   async start(): Promise<void> {
-    // A sign-out a previous worker couldn't finish is finished first; if it
-    // fails again, this stays off and says so, as it did then.
-    // Desktop taking over while the marker is read (`stop`) wins: nothing
-    // after it turns this back on.
-    const before = this.generation;
-    const leaving = (await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY];
-    if (before !== this.generation) return;
-    if (leaving) {
-      this.active = true;
-      await this.signOut();
-      if (!this.active) return;
-    }
-    this.active = true;
+    if (!(await this.ready())) return;
     const generation = this.generation;
-    const { server, locked } = await serverAddress();
-    if (generation !== this.generation) return;
-    this.set({ server, serverLocked: locked });
+    const server = await this.loadServer();
+    if (server === null) return;
     const pairing = (await chrome.storage.local.get(PAIRING_KEY))[PAIRING_KEY] as StoredPairing | undefined;
     if (generation !== this.generation) return;
     if (pairing && pairing.expires_at > Date.now() && pairing.server === server) {
@@ -179,6 +166,36 @@ export class DirectConnection {
       }
     }
     if (await this.account() && generation === this.generation) await this.connect();
+  }
+
+  // Turns this on, once a sign-out a previous worker couldn't finish is
+  // finished; if that fails again, this stays off and says so, as it did
+  // then. Desktop taking over while the marker is read (`stop`) wins:
+  // nothing after it turns this back on. True once on.
+  private async ready(): Promise<boolean> {
+    const before = this.generation;
+    const leaving = (await chrome.storage.local.get(LEAVING_KEY))[LEAVING_KEY];
+    if (before !== this.generation) return false;
+    if (leaving) {
+      this.active = true;
+      await this.signOut();
+      if (!this.active) {
+        // Still the server the menu shows and Sign out again leaves it on.
+        await this.loadServer();
+        return false;
+      }
+    }
+    this.active = true;
+    return true;
+  }
+
+  // The server's address for the menu; null if a teardown came meanwhile.
+  private async loadServer(): Promise<string | null> {
+    const generation = this.generation;
+    const { server, locked } = await serverAddress();
+    if (generation !== this.generation) return null;
+    this.set({ server, serverLocked: locked });
+    return server;
   }
 
   // Desktop is there: this connection steps aside, so one browser is never

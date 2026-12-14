@@ -891,6 +891,22 @@ test("a worker that restarts after a sign-out failed to remove the account finis
   restarted.stop();
 });
 
+test("a worker whose unfinished sign-out fails again still shows the server it signs in to", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const world = browser(() => json(TOKENS), {
+    storage: (operation, keys) => operation === "remove" && keys.includes("directAccount") ? Promise.reject(new Error("disk full")) : undefined,
+  });
+  await signedIn(world, "http://localhost:4000");
+  world.storage.directServer = "http://localhost:4000";
+  world.storage.directLeaving = true;
+  await world.connection.start();
+  assert.match(world.connection.snapshot().message, /Couldn't sign out/);
+  assert.equal(world.connection.snapshot().server, "http://localhost:4000");
+  await quiet();
+  assert.equal(world.sockets.length, 0, "still off");
+  world.connection.stop();
+});
+
 test("a pairing cancelled while it opened its approval tab never takes over the newer pairing's poll", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400));
