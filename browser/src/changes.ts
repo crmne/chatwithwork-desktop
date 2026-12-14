@@ -864,6 +864,10 @@ const HAS_FOCUS = `function () {
   return root.activeElement === this;
 }`;
 
+// Why a bound key wasn't judged: it never reached the element's window or
+// its frames, so it may have gone, but not where it was checked.
+export const KEY_ELSEWHERE = "the key went somewhere other than where it was checked (a frame the page moved focus into, say)";
+
 // A key the debugger sends goes to whatever has focus when the page gets it,
 // and the page runs while the extension judges what the key would press. So
 // an automatic Enter or Space is bound in the page itself, in the
@@ -917,20 +921,10 @@ const INSTALL_KEY_GUARD = `function (name, key) {
     if (form !== judged[0] && form !== judged[2]) watch(form, { attributes: true });
   }
   let moved = false;
-  const onFocus = () => { moved = true; };
+  // The key goes to the frame that has focus when it arrives, so the page's
+  // own frames are watched too: any that are there whenever focus moves.
+  const windows = new Set();
   let result;
-  const quiet = () => {
-    observer.disconnect();
-    win.removeEventListener("focusin", onFocus, true);
-    win.removeEventListener("focusout", onFocus, true);
-  };
-  const decide = (event) => {
-    if (moved || event.target !== goesTo || (element && rootOf(element).activeElement !== element)) return "the page moved focus";
-    if (changed || observer.takeRecords().length) return "the page changed what the key would press";
-    const now = facts();
-    if (now.some((value, index) => value !== judged[index])) return "the page changed what the key would press";
-    return null;
-  };
   const listener = (event) => {
     if (!event.isTrusted) return;
     if (result === undefined) {
@@ -945,19 +939,45 @@ const INSTALL_KEY_GUARD = `function (name, key) {
     }
   };
   const events = ["keydown", "keypress", "keyup"];
+  const onFocus = () => { moved = true; cover(win); };
+  const cover = (w) => {
+    try { if (!w.document) return; } catch { return; }
+    if (!windows.has(w)) {
+      windows.add(w);
+      w.addEventListener("focusin", onFocus, true);
+      w.addEventListener("focusout", onFocus, true);
+      for (const type of events) w.addEventListener(type, listener, { capture: true, passive: false });
+    }
+    for (let i = 0; i < w.frames.length; i++) cover(w.frames[i]);
+  };
+  const quiet = () => {
+    observer.disconnect();
+    for (const w of windows) {
+      w.removeEventListener("focusin", onFocus, true);
+      w.removeEventListener("focusout", onFocus, true);
+    }
+  };
+  const decide = (event) => {
+    if (moved || event.target !== goesTo || (element && rootOf(element).activeElement !== element)) return "the page moved focus";
+    if (changed || observer.takeRecords().length) return "the page changed what the key would press";
+    const now = facts();
+    if (now.some((value, index) => value !== judged[index])) return "the page changed what the key would press";
+    return null;
+  };
+  // A key no listener here saw went elsewhere (a frame of another site), or
+  // the page's own listener took it first: never one judged.
+  const outcome = () => result === undefined ? ${JSON.stringify(KEY_ELSEWHERE)} : result;
   const stop = () => {
     quiet();
-    for (const type of events) win.removeEventListener(type, listener, true);
+    for (const w of windows) for (const type of events) w.removeEventListener(type, listener, true);
     clearTimeout(timer);
     delete globalThis[name];
-    return result ?? null;
+    return outcome();
   };
-  win.addEventListener("focusin", onFocus, true);
-  win.addEventListener("focusout", onFocus, true);
-  for (const type of events) win.addEventListener(type, listener, { capture: true, passive: false });
   // Never a lasting key blocker, even if the extension never comes back.
   const timer = setTimeout(stop, 15000);
-  globalThis[name] = { stop, result: () => result ?? null };
+  cover(win);
+  globalThis[name] = { stop, result: outcome };
   return null;
 }`;
 
@@ -1074,6 +1094,7 @@ const type: Method = async (params, policy) => {
       await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...enter }, { guard: judged });
       await send(t.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...enter });
       const held = await bound?.held();
+      if (held === KEY_ELSEWHERE) throw new ToolError("page_error", `${held}, so what it did can't be told; the text was typed. Look again`);
       if (held) throw new ToolError("page_error", `${held} right as Enter went, so the page never got it; the text was typed, Enter wasn't pressed. Look again`);
     } finally {
       await bound?.stop();

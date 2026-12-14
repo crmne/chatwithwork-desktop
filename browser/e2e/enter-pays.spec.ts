@@ -36,6 +36,11 @@ const pages = {
     <button type=button id=pay onclick="document.title = 'Paid'">Pay $10</button>${spin("(n % 2 ? i : pay).focus()")}`,
   // Once text goes in, the page keeps renaming its form's button between
   // Continue and Pay, a task at a time; sent as Continue, it only goes on.
+  // The same, but its Pay button is in a frame of the page's own: a key
+  // that lands there goes to the frame's document, not the page's.
+  "/frame-focus": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = 'Sent'"><input id=i aria-label=Email><button>Continue</button></form>
+    <iframe id=f src="/pay-frame"></iframe>${spin("(n % 2 ? i : f.contentDocument.getElementById('pay')).focus()")}`,
+  "/pay-frame": `<button type=button id=pay onclick="parent.document.title = 'Paid'">Pay $10</button>`,
   "/flips": `<title>Checkout</title><form onsubmit="event.preventDefault(); document.title = b.textContent === 'Continue' ? 'Sent' : 'Paid'"><input id=i aria-label=Email><button id=b>Continue</button></form>${spin("b.textContent = n % 2 ? 'Continue' : 'Pay $10'")}`,
 };
 
@@ -188,6 +193,35 @@ for (const [path, what] of [
         await setup.daemon.call("close", { tab });
       }
     }
+  });
+}
+
+// A key goes to the frame that has focus when it arrives: a page that moves
+// focus into one of its frames, right after the last check, must not get
+// Enter there, typed or pressed, nor the call say it went.
+for (const how of ["typed", "pressed"] as const) {
+  test(`an automatic Enter ${how} never pays in a frame the page moves focus into`, async () => {
+    let wentThrough = 0;
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const { tab, page, ref } = await fixture("/frame-focus");
+      await page.frameLocator("#f").locator("#pay").waitFor();
+      try {
+        const field = ref('"Email"');
+        const call = how === "typed"
+          ? await setup.daemon.call("type", { tab, ref: field, text: "a@b.c", submit: true, unless_pays: true })
+          : (await setup.daemon.call("type", { tab, ref: field, text: "a@b.c" }), await setup.daemon.call("press", { tab, key: "Enter", unless_pays: true }));
+        if (call.error) expect(["page_error", "needs_approval"], JSON.stringify(call)).toContain(call.error.code);
+        else wentThrough++;
+        expect(await page.title()).not.toBe("Paid");
+        // A call that went through had its Enter reach the field and send
+        // the form, never the frame.
+        if (!call.error) await expect(page).toHaveTitle("Sent");
+      } finally {
+        await page.evaluate("window.spinning = false").catch(() => {});
+        await setup.daemon.call("close", { tab });
+      }
+    }
+    test.info().annotations.push({ type: "went through", description: String(wentThrough) });
   });
 }
 

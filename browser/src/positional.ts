@@ -9,7 +9,7 @@
 
 import { about, only, still, tabFor, withDialog, type Method, type Params, type Policy } from "./actions.js";
 import { resolveTab } from "./group.js";
-import { allowedChanges, bindKey, described, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target } from "./changes.js";
+import { allowedChanges, bindKey, described, KEY_ELSEWHERE, dryRun, editable, flag, PAYS, pressAt, pressPays, preview, purchaseOf, settle, target, type Target } from "./changes.js";
 import { callOn, isolatedContext, evaluateInContext, send, cleanUp } from "./cdp.js";
 import { guardStatus, INSTALL_POINTER_GUARD } from "./pointer.js";
 import { isSensitiveField, submitReason, type ElementFacts } from "./classify.js";
@@ -604,6 +604,7 @@ const press: Method = async (params, policy) => {
     await send(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...base, ...(key.text ? { text: key.text } : {}) }, { guard: ready });
     await send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...base });
     const held = await bound?.held();
+    if (held === KEY_ELSEWHERE) throw new ToolError("page_error", `${held}, so what it did can't be told; look again`);
     if (held) throw new ToolError("page_error", `${held} right as the key went, so the page never got it; look again`);
   } finally {
     await bound?.stop();
