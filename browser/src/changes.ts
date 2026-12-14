@@ -976,15 +976,21 @@ export const INSTALL_KEY_GUARD = `function (name, key) {
     return outcome();
   };
   // Never a lasting key blocker, even if the extension never comes back.
-  const timer = setTimeout(stop, 15000);
+  let timer = setTimeout(stop, 15000);
+  // Right before the key goes: the binding still stands (or this isn't
+  // there to call), and now lasts as long as the key's press and release
+  // may take to arrive (15 seconds each).
+  const arm = () => { clearTimeout(timer); timer = setTimeout(stop, 40000); return true; };
   cover(win);
-  globalThis[name] = { stop, result: outcome };
+  globalThis[name] = { stop, arm, result: outcome };
   return null;
 }`;
 
 export interface KeyBinding {
   // Why the page held the key back, or null when it let it through.
   held(): Promise<string | null>;
+  // Right before the key goes: refuses it once the binding has expired.
+  arm(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -1004,6 +1010,8 @@ async function keyTurn(tabId: number): Promise<() => void> {
     if (keyTurns.get(tabId) === turn) keyTurns.delete(tabId);
   };
 }
+
+const KEY_EXPIRED = "the last check before the key took too long, so the key wasn't sent; look again";
 
 // Bind `key` (a KeyboardEvent key, "Enter" or " ") to the element
 // `backendNodeId`, or to nothing focused, before the last judgment of what
@@ -1042,8 +1050,12 @@ export async function bindKey(tabId: number, backendNodeId: number | null, key: 
     throw new ToolError("page_error", notFocused);
   }
   const id = contextId;
+  const arm = async () => {
+    const armed = await evaluateInContext<boolean | null>(tabId, id, `globalThis[${JSON.stringify(name)}]?.arm() ?? null`);
+    if (armed !== true) throw new ToolError("page_error", KEY_EXPIRED);
+  };
   // A read that failed can't say the key was held back: it may have gone.
-  return { held: () => guardResult(tabId, id, document, name).catch(() => null), stop };
+  return { held: () => guardResult(tabId, id, document, name).catch(() => null), arm, stop };
 }
 
 const type: Method = async (params, policy) => {
@@ -1118,6 +1130,7 @@ const type: Method = async (params, policy) => {
       if (!focusedStill) throw new ToolError("page_error", LEFT);
       const now = { ...t, facts: await surfaceFacts(t.tabId, t.backendNodeId) };
       if ((await pressPays(t.tabId, "Enter", now)).purchase) throw new ToolError("needs_approval", `${TYPE_PAYS}. The text was typed, Enter wasn't pressed`);
+      await bound!.arm();
     } : undefined;
     const bound = unlessPays ? await bindKey(t.tabId, t.backendNodeId, "Enter", LEFT) : null;
     try {

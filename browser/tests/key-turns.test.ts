@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 
 const TAB = 31;
 const installs: string[] = [];
+let armed: unknown = true;
 
 const listener = () => ({ addListener: () => {} });
 (globalThis as unknown as { chrome: unknown }).chrome = {
@@ -29,12 +30,14 @@ const listener = () => ({ addListener: () => {} });
         installs.push(String((params.arguments as { value: unknown }[])[0].value));
         return { result: { value: null } };
       }
+      if (method === "Runtime.evaluate" && String(params.expression).includes(".arm()")) return { result: { value: armed } };
       return { result: { value: null } };
     },
   },
 };
 
 const { bindKey } = await import("../src/changes.js");
+const { ToolError } = await import("../src/errors.js");
 const { detachAll } = await import("../src/cdp.js");
 
 after(() => detachAll());
@@ -56,3 +59,15 @@ test("a second bound key in a tab waits until the first binding is done", async 
   await (await bindKey(TAB + 1, 5, " ", "moved")).stop();
 });
 
+test("a binding that expired before the key went refuses the key", async () => {
+  const binding = await bindKey(TAB, 5, "Enter", "moved");
+  try {
+    armed = null;
+    await assert.rejects(binding.arm(), (error: unknown) => error instanceof ToolError && /took too long/.test(error.message));
+    armed = true;
+    await binding.arm();
+  } finally {
+    armed = true;
+    await binding.stop();
+  }
+});

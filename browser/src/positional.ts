@@ -592,6 +592,7 @@ const press: Method = async (params, policy) => {
       throw new ToolError("page_error", MOVED);
     }
     if (unlessPays && (await pressPays(tabId, name, last)).purchase) throw new ToolError("needs_approval", PAYS_KEY);
+    await bound?.arm();
   };
   // An automatic Enter or Space is also bound in the page to what was
   // judged, as it was judged (bindKey): the page still runs between that

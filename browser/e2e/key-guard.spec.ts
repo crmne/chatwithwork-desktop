@@ -51,3 +51,24 @@ test("a refused Enter holds back only Enter, never the keys a person presses nex
   await page.close();
 });
 
+test("a binding stands until the key goes once armed, and can't be armed once it expired", async () => {
+  const page = await setup.context.newPage();
+  await page.clock.install();
+  await page.goto(origin + "/form");
+  await bound(page);
+  // The last judgment took longer than the binding lasts unarmed.
+  await page.clock.runFor(15_001);
+  expect(await page.evaluate(`globalThis.guard?.arm() ?? null`)).toBeNull();
+
+  await bound(page);
+  await page.clock.runFor(10_000);
+  expect(await page.evaluate("guard.arm()")).toBe(true);
+  // Past the unarmed lifetime, the key still meets the binding.
+  await page.clock.runFor(10_000);
+  await page.evaluate(`b.textContent = "Pay $10"`);
+  await page.keyboard.press("Enter");
+  expect(await page.evaluate("guard.result()")).toBe("the page changed what the key would press");
+  await expect(page).toHaveTitle("Checkout");
+  expect(await page.evaluate("keys")).toEqual([]);
+  await page.close();
+});
