@@ -907,6 +907,37 @@ test("a worker whose unfinished sign-out fails again still shows the server it s
   world.connection.stop();
 });
 
+test("Sign in while a start reads the sign-out marker waits for it, then pairs and polls", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = holdFirst((operation, keys) => operation === "get" && keys.includes("directLeaving"));
+  const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400), read);
+  const starting = world.connection.start();
+  await settle(() => read.holding);
+  const signingIn = world.connection.signIn();
+  await quiet();
+  read.release();
+  await Promise.all([starting, signingIn]);
+  await settle(() => world.connection.snapshot().status === "pairing");
+  t.mock.timers.tick(5_000);
+  await settle(() => world.requests.some((request) => request.startsWith("/desktop/token ")));
+  world.connection.stop();
+});
+
+test("Sign in waiting for a start that Desktop then takes over pairs nothing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = holdFirst((operation, keys) => operation === "get" && keys.includes("directLeaving"));
+  const world = browser(() => json(PAIRING), read);
+  const starting = world.connection.start();
+  await settle(() => read.holding);
+  const signingIn = world.connection.signIn();
+  world.connection.stop();
+  read.release();
+  await Promise.all([starting, signingIn]);
+  await quiet();
+  assert.deepEqual(world.requests, []);
+  assert.equal(world.connection.snapshot().status, "signed_out");
+});
+
 test("a pairing cancelled while it opened its approval tab never takes over the newer pairing's poll", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const world = browser((path) => path === "/desktop/device_authorizations" ? json(PAIRING) : json({ error: "authorization_pending" }, 400));

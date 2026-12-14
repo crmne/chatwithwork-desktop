@@ -138,6 +138,12 @@ export class DirectConnection {
   // account and then take it back; a reconnect waits for it to end first,
   // since taking the account back can't close a socket opened with it.
   private redemption: { generation: number; done: Promise<void> } | null = null;
+  // The latest start getting this on (`ready`), which Sign in waits for: a
+  // new pairing then would count as a teardown and leave it off, its
+  // approval tab open and never polled.
+  private starting: Promise<void> = Promise.resolve();
+  // Desktop took over (`stop`) since the latest start.
+  private desktop = false;
 
   constructor(private readonly environment: Environment, private readonly version: string, private readonly onChange: () => void) {}
 
@@ -147,7 +153,10 @@ export class DirectConnection {
 
   // Connects while signed in. Called whenever Desktop isn't there.
   async start(): Promise<void> {
-    if (!(await this.ready())) return;
+    this.desktop = false;
+    const ready = this.ready();
+    this.starting = ready.then(() => {}, () => {});
+    if (!(await ready)) return;
     const generation = this.generation;
     const server = await this.loadServer();
     if (server === null) return;
@@ -202,6 +211,7 @@ export class DirectConnection {
   // two devices. Whatever was still on its way (a refresh, a socket being
   // opened) is dropped when it arrives.
   stop(): void {
+    this.desktop = true;
     this.active = false;
     this.resumeAfterLeaving = false;
     this.teardown();
@@ -235,11 +245,14 @@ export class DirectConnection {
   // doesn't change where it signs in; the requests go on without holding
   // the menu up.
   async signIn(): Promise<void> {
+    await this.starting;
     if (!(await supported())) {
       this.set({ status: "unsupported", message: "Update this browser to sign in: it needs Ed25519 keys (Chrome 137 or later)." });
       return;
     }
     const { server } = await serverAddress();
+    // Desktop took over meanwhile: this connection stays off.
+    if (this.desktop) return;
     // A new pairing replaces any before it.
     const generation = ++this.generation;
     clearTimeout(this.polling);
