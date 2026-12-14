@@ -536,7 +536,13 @@ export class DirectConnection {
 
   private async answer(cable: Cable, message: unknown): Promise<void> {
     if (!message || typeof message !== "object") return;
-    const reply = await handle({ environment: this.environment, version: this.version }, message as Record<string, unknown>);
+    // A call belongs to the connection that accepted it: once that's torn
+    // down (signing out, Desktop taking over) its checks find it stopped, so
+    // an upload never hands the page its files after, and signing in again
+    // starts a new connection that never brings it back.
+    const generation = this.generation;
+    const environment: Environment = { ...this.environment, stopped: () => generation !== this.generation || this.environment.stopped() };
+    const reply = await handle({ environment, version: this.version }, message as Record<string, unknown>);
     if (reply && cable === this.cable) cable.send(reply);
   }
 

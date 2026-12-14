@@ -451,7 +451,7 @@ function browser(respond: (path: string, grant: string | undefined) => Response 
     const path = new URL(input).pathname;
     const dpop = (init.headers as Record<string, string>).DPoP;
     if (dpop) signedWith.push((decode(dpop.split(".")[0]).jwk as { x: string }).x);
-    const grant = (JSON.parse(String(init.body)) as { grant_type?: string }).grant_type;
+    const grant = init.body ? (JSON.parse(String(init.body)) as { grant_type?: string }).grant_type : undefined;
     requests.push(grant ? `${path} ${grant}` : path);
     return respond(path, grant);
   });
@@ -960,4 +960,43 @@ test("a pairing cancelled while it opened its approval tab never takes over the 
   await settle(() => world.requests.some((request) => request.startsWith("/desktop/token ")));
   assert.equal(world.connection.snapshot().status, "pairing");
   world.connection.stop();
+});
+
+test("an upload a signed-out connection accepted never hands the page its files, even once signed in again", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const bytes = new TextEncoder().encode("the report");
+  const file = { name: "report.pdf", size: bytes.length, mime_type: "application/pdf", sha256: await sha256Hex(bytes), transfer: "t1" };
+  const world = browser((path) => path === "/desktop/token" ? json(TOKENS) : new Response(bytes, { status: 200 }));
+  const handing = held<void>();
+  let handOver = false;
+  const handed: boolean[] = [];
+  const { env } = environment({}, () => ({}));
+  // The upload's last look before the page gets the files, as uploads.ts's.
+  env.method = async (method, _params, policy) => {
+    if (method === "upload_bytes") {
+      handOver = true;
+      await handing.promise;
+      handed.push(!policy.stopped);
+    }
+    return { url: "https://github.com/upload", chosen: [{ name: "report.pdf", size: bytes.length }] };
+  };
+  const connection = new DirectConnection(env, "0.2.0", () => {});
+  env.files = chatFiles(connection);
+  await signedIn(world);
+  await connection.start();
+  await settle(() => world.sockets.length === 1);
+  const socket = world.sockets[0] as unknown as { onmessage(event: { data: string }): void };
+  const hear = (frame: unknown) => socket.onmessage({ data: JSON.stringify(frame) });
+  hear({ type: "welcome" });
+  hear({ type: "confirm_subscription", identifier: IDENTIFIER });
+  hear({ identifier: IDENTIFIER, message: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_upload", arguments: { ref: "e3", files: ["report.pdf"], chat_files: [file] } } } });
+  await settle(() => handOver);
+  await connection.signOut();
+  await signedIn(world);
+  await connection.wake();
+  await settle(() => world.sockets.length === 2);
+  handing.release();
+  await settle(() => handed.length === 1);
+  assert.deepEqual(handed, [false], "the old connection's call finds itself stopped");
+  connection.stop();
 });
