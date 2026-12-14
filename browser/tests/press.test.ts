@@ -44,6 +44,7 @@ const listener = () => ({ addListener: () => {} });
         return { result: { value: params.functionDeclaration === POINTER_STATE ? {} : null } };
       }
       if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") return pressed();
+      if (method === "Test.stall") throw new ToolError("timeout", "the page didn't answer Test.stall in time");
       return { result: { value: null } };
     },
   },
@@ -52,7 +53,7 @@ const listener = () => ({ addListener: () => {} });
 const { POINTER_STATE } = await import("../src/pointer.js");
 const { pressAt } = await import("../src/changes.js");
 const { pressReady } = await import("../src/uploads.js");
-const { detach } = await import("../src/cdp.js");
+const { detach, send } = await import("../src/cdp.js");
 
 const policy = () => ({ sites: ["shop.example"], all_sites: false, blocked_sites: [], stopped: false, changes: true });
 const t = { tabId: TAB, backendNodeId: 5, facts: { tag: "button", attrs: {}, role: "button", name: "Choose file" } };
@@ -76,6 +77,18 @@ test("a press that timed out after it may have reached the page is still release
   await settled();
   // The tab now counts as not answering; the release goes all the same.
   assert.deepEqual(mouse(), ["mouseMoved", "mousePressed", "mouseReleased"]);
+  await forget();
+});
+
+test("a press that never went because the tab stalled just before it is not released", async () => {
+  await forget();
+  sent.length = 0;
+  pressed = () => ({});
+  // Another command to the tab times out between the hover and the press.
+  const stall = async () => { await send(TAB, "Test.stall").catch(() => {}); };
+  await assert.rejects(pressAt(t, policy(), 5, { x: 10, y: 10 }, 1, stall), (error: unknown) => error instanceof ToolError && error.code === "timeout");
+  await settled();
+  assert.deepEqual(mouse(), ["mouseMoved"]);
   await forget();
 });
 

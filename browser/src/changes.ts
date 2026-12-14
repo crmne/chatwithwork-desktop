@@ -17,7 +17,7 @@ import {
   type Params,
   type Policy,
 } from "./actions.js";
-import { callOn, cleanUp, evaluateInContext, isolatedContext, refusedBeforeSending, relatedNode, send, type SendOptions } from "./cdp.js";
+import { callOn, cleanUp, evaluateInContext, isolatedContext, relatedNode, send, type SendOptions } from "./cdp.js";
 import { isSensitiveField, plainClickable, purchaseReason, submitReason, type ElementFacts } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { openInGroup, resolveTab } from "./group.js";
@@ -765,13 +765,16 @@ export async function pressAt(t: Target, policy: Policy, surface: number, locati
         // And so can the first press.
         await beforePress?.(count);
       }
+      // Whether the press went: one that failed before it did (refused, or
+      // the tab stalled just before) has nothing to release.
+      let went = false;
       try {
-        await mouse("mousePressed", { buttons: 1, clickCount: count }, ready ? { guard: ready } : {});
+        await mouse("mousePressed", { buttons: 1, clickCount: count }, { ...(ready ? { guard: ready } : {}), onSent: () => { went = true; } });
       } catch (error) {
         // A press that timed out may still have reached the page: it's
         // released all the same, the tab stalled or not. A tab that stopped
         // answering may take its time, so that release isn't waited for.
-        if (!refusedBeforeSending(error)) {
+        if (went) {
           const releasing = release(count).catch(() => {});
           if (!(error instanceof ToolError && error.code === "timeout")) await releasing;
         }
