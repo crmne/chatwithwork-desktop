@@ -204,6 +204,9 @@ async function upload(device: Device, args: Params, environment: Environment, ca
   // before the page gets them.
   deadline.check();
   params.signal = deadline.signal;
+  // Once the files went to the page, the call ending can't say nothing was
+  // done: the page may hold them.
+  if (!dry) params.handed = () => deadline.outcomeUnknown("The page may already have the files: read it to see what it holds before trying again.");
   const value = await environment.method("upload_bytes", params, livePolicy(environment)) as Record<string, unknown>;
   // The page took the files and then closed its tab or went to a site that
   // isn't allowed: the upload happened, and the answer says so with only

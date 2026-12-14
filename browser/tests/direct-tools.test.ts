@@ -201,6 +201,27 @@ test("an upload hands the page its call's signal, which its deadline aborts", as
   }
 });
 
+test("an upload whose files went to the page before its deadline passed says the page may have them", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let held: () => void = () => {};
+  const holding = new Promise<void>((resolve) => { held = resolve; });
+  const { env } = environment({}, (_, params) => {
+    // The hand-over passed its last check and went; the page's answer never comes.
+    (params.handed as () => void)();
+    held();
+    return new Promise(() => {});
+  });
+  const deadline = new CallDeadline(30);
+  try {
+    const call = deadline.race(chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) }).call("browser_upload", await approvedUpload(), env, person, deadline));
+    await holding;
+    t.mock.timers.tick(30);
+    await assert.rejects(call, (error: Error) => /may already have the files/.test(error.message) && !/nothing more was done/.test(error.message));
+  } finally {
+    deadline.end();
+  }
+});
+
 test("an upload reads the sites as they are each time it looks, not as they were when it started", async () => {
   const { env, calls } = environment({}, () => ({ dry_run: false, tab: 1, url: "https://github.com/", chosen: [] }));
   env.files = chatFiles({ asDevice: async () => new Response(bytes, { status: 200 }) });

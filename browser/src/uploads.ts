@@ -86,16 +86,19 @@ function byPath(files: UploadFile[]): Hand {
 
 // Throws once the call that asked for the upload has ended (its deadline,
 // or Stop), so no step that hasn't started yet starts. What's already made
-// is still released.
-type Check = () => void;
+// is still released. `handed`, when the call gave one, is told the moment
+// the files' hand-over passes its last check and goes to the page.
+type Check = (() => void) & { handed?: () => void };
 
 const NO_CHECK: Check = () => {};
 
-function checkOf(signal: AbortSignal | undefined): Check {
-  return () => {
+function checkOf(signal: AbortSignal | undefined, handed?: () => void): Check {
+  const check: Check = () => {
     if (!signal?.aborted) return;
     throw signal.reason instanceof ToolError ? signal.reason : new ToolError("browser_stopped", "the upload was stopped; nothing more was handed to the page");
   };
+  check.handed = handed;
+  return check;
 }
 
 // Base64 in pieces small enough for one debugger message.
@@ -374,6 +377,9 @@ function readyFor(tabId: number, backendNodeId: number, policy: Policy, check: C
     if (url === undefined || (!own && !siteAllowed(url, policy.sites, policy.all_sites, policy.blocked_sites))) {
       throw new ToolError("site_not_allowed", `${(url && hostOfUrl(url)) || "the page the files would go to"} isn't on the sites the person allowed for Chat with Work any more; nothing was uploaded`);
     }
+    // Every check passed and the command goes next: from here the page may
+    // have the files, whatever happens to the call.
+    check.handed?.();
   };
 }
 
@@ -484,10 +490,11 @@ const upload: Method = async (params: Params, policy: Policy) => {
 // the call's own (direct/tools.ts's CallDeadline): once it's aborted, no
 // further step starts, and the page is never handed the files.
 const uploadBytes: Method = async (params: Params, policy: Policy) => {
-  only(params, ["tab", "ref", "files", "drop", "dry_run", "signal"]);
+  only(params, ["tab", "ref", "files", "drop", "dry_run", "signal", "handed"]);
   allowedChanges(policy);
   if (params.signal !== undefined && !(params.signal instanceof AbortSignal)) throw new ToolError("invalid_argument", "signal must be an AbortSignal");
-  const check = checkOf(params.signal as AbortSignal | undefined);
+  if (params.handed !== undefined && typeof params.handed !== "function") throw new ToolError("invalid_argument", "handed must be a function");
+  const check = checkOf(params.signal as AbortSignal | undefined, params.handed as (() => void) | undefined);
   const files = checkBytesFiles(params.files, dryRun(params));
   return handOver(params, policy, files, byBytes(files, check), check);
 };
