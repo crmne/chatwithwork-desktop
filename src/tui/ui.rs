@@ -257,7 +257,19 @@ fn chats_section(
         ]),
         SideItem::NewChat,
     );
-    if pane.can_make_bots() {
+    let reading_copy = pane.cached_at().is_some();
+    if reading_copy {
+        let retry = highlight(
+            Line::from(vec![
+                marker(SideItem::Reconnect),
+                Span::styled("r ", theme.strong()),
+                Span::styled("Reconnect", theme.ink()),
+            ]),
+            SideItem::Reconnect,
+        );
+        frame.render_widget(Paragraph::new(retry), top);
+        hits.add(top, Hit::Side(SideItem::Reconnect));
+    } else if pane.can_make_bots() {
         let half = top.width / 2;
         let left = Rect { width: half, ..top };
         let right = Rect {
@@ -334,7 +346,14 @@ fn chats_section(
         None => Line::from(vec![
             Span::raw(" "),
             Span::styled("/ ", theme.faint()),
-            Span::styled("Search chats and bots", theme.faint()),
+            Span::styled(
+                if reading_copy {
+                    "Search chats"
+                } else {
+                    "Search chats and bots"
+                },
+                theme.faint(),
+            ),
         ]),
     };
     frame.render_widget(Paragraph::new(search), row(area, 2));
@@ -345,6 +364,11 @@ fn chats_section(
     let mut targets: Vec<Vec<(u16, u16, Hit)>> = Vec::new();
     let mut selected_line = 0;
     let filter_words = |lines: &mut Vec<Line<'static>>, targets: &mut Vec<_>, label: &str| {
+        if reading_copy {
+            lines.push(Line::styled(format!(" {label}"), theme.micro()));
+            targets.push(Vec::new());
+            return;
+        }
         let mut right = Vec::new();
         let mut spots = Vec::new();
         let mut x = 0u16;
@@ -580,7 +604,9 @@ fn side_row(
             };
             name_style = theme.faint();
         }
-        SideItem::NewBot | SideItem::NewChat | SideItem::Decisions => return Line::raw(""),
+        SideItem::Reconnect | SideItem::NewBot | SideItem::NewChat | SideItem::Decisions => {
+            return Line::raw("");
+        }
     }
     let used: usize = left.iter().chain(&right).map(Span::width).sum();
     let title = ellipsize(&name, width.saturating_sub(used + 1));
@@ -875,6 +901,10 @@ fn cards(app: &App) -> Vec<Card> {
                     CardLine::Keys(vec![("c", "reconnect")]),
                 ],
             }),
+            // The chat card explains both the outage and what can be read.
+            "offline"
+                if matches!(&app.chat.access, Access::Unavailable(failure)
+                if failure.code == "unreachable") => {}
             "offline" => cards.push(Card {
                 signal: Signal::Attention,
                 title: "Can't reach Chat with Work".into(),
@@ -978,7 +1008,12 @@ fn chat_card(app: &App) -> Option<Card> {
                 signal,
                 title: title.into(),
                 lines: vec![
-                    CardLine::Text(failure.message.clone()),
+                    CardLine::Text(if failure.code == "unreachable" {
+                        "No saved chats on this computer. We'll try again when you're online."
+                            .into()
+                    } else {
+                        failure.message.clone()
+                    }),
                     CardLine::Keys(vec![("r", "try again")]),
                 ],
             })
@@ -2173,7 +2208,6 @@ const INPUT_ROWS: usize = 8;
 
 /// The composer's content for a box `width` columns wide inside.
 fn composer_view(app: &App, theme: &Theme, width: usize, now: OffsetDateTime) -> ComposerView {
-    let _ = now;
     let pane = &app.chat;
     let locked = pane.locked_reason();
     let usable = pane.ready() && locked.is_none();
@@ -2185,6 +2219,26 @@ fn composer_view(app: &App, theme: &Theme, width: usize, now: OffsetDateTime) ->
         cursor: None,
         rows: Vec::new(),
     };
+
+    if let Some(at) = pane.cached_at()
+        && pane.picker.is_none()
+    {
+        let age = super::views::ago(Some(at), now);
+        let saved = match age.as_str() {
+            "" => "saved copy".to_string(),
+            "now" => "saved just now".to_string(),
+            _ => format!("saved {age} ago"),
+        };
+        let mut message = format!("Offline · {saved}");
+        if message.chars().count() + " · reconnect to reply".chars().count() <= room {
+            message.push_str(" · reconnect to reply");
+        }
+        view.lines.push(Line::styled(
+            ellipsize(&message, room),
+            theme.signal_ink(Signal::Attention),
+        ));
+        return view;
+    }
 
     // A picker navigates, so it works while asking is locked (out of
     // credits, say): only sending is refused.

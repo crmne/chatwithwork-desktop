@@ -104,6 +104,25 @@ Everything the sidebar does has a slash command too, so the chat can take the wh
 
 The UI uses no CPU while nothing happens and draws in your terminal's own colours: it never paints a background, so it looks the same as the rest of your terminal, light or dark, themed or not. It uses your foreground with bold and dim, reverse video for the selection, and the 16 ANSI colours only for state (green done, blue working, yellow waiting for you, red failed), which your theme restyles. With `NO_COLOR` set it uses no colour at all.
 
+## Reading without a connection
+
+Open a chat in the terminal while you're online. If the connection drops, you
+can still open that chat from the saved list, even after restarting the
+computer. The terminal shows when it saved the copy. Reading and scrolling
+work offline. Reconnect to reply, start a new chat or approve a change.
+Nothing you type offline is sent later.
+
+The terminal saves encrypted copies on this computer when your organization
+allows it. Anyone using your unlocked sign-in can read them. Sign out with
+`cww logout` to remove them or turn off saving on this computer by setting
+`enabled = false` under `[chat_cache]` in `config.toml`, then run `cww reload`.
+This clears the terminal's copies. The web app keeps its copies separately.
+
+The usual limits are 200 MiB of chat history and 30 days since you last
+opened a copy. To keep fewer, set `max_mb` and `max_age_days` under the same
+heading. Zero turns off saving. A change to your access can only take effect
+on a disconnected computer once it connects again.
+
 ## Bots from the terminal
 
 `cww bots` makes and manages your Chat with Work bots from a terminal, for you or for an agent running there, as many as you like. It does what the Bots pages do, as you, and nothing you couldn't do there.

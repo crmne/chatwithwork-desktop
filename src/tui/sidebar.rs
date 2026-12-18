@@ -379,6 +379,9 @@ impl ChatPane {
     /// The rows at the top that stay put: New bot (for those who make
     /// bots), New chat, and Decisions (from a server that has them).
     pub fn top_items(&self) -> Vec<SideItem> {
+        if self.cached_at().is_some() {
+            return vec![SideItem::Reconnect];
+        }
         let mut items = Vec::new();
         if self.can_make_bots() {
             items.push(SideItem::NewBot);

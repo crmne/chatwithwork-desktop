@@ -52,6 +52,9 @@ struct ServerState {
     log: Vec<String>,
     /// The owner lets this computer use their chats.
     chat_access: bool,
+    offline_copies: bool,
+    /// Drop every incoming connection to model going offline.
+    down: bool,
     /// The next chat call says the token predates chat access.
     stale_scope: bool,
     /// Questions posted to the chat API.
@@ -122,6 +125,9 @@ async fn handle(
     };
     let head = String::from_utf8_lossy(&buf[..n]).to_string();
     let request_line = head.lines().next().unwrap_or_default().to_string();
+    if state.lock().unwrap().down {
+        return;
+    }
     state.lock().unwrap().log.push(request_line.clone());
     if request_line.starts_with("GET /desktop ") {
         websocket(stream, state, origin, sockets).await;
@@ -931,11 +937,11 @@ fn chat_api(state: &Mutex<ServerState>, origin: &str, request: ChatRequest) -> (
         ("GET", "/desktop/chats") => (
             200,
             json!({ "account": { "name": "Plenty" }, "user": { "name": "Carmine" }, "locked_reason": null,
-                    "projects": [], "chats": [chat(7, "Q3 budget", "idle")] }),
+                    "offline_copies": st.offline_copies, "projects": [], "chats": [chat(7, "Q3 budget", "idle")] }),
         ),
         ("GET", "/desktop/chats/7") => (
             200,
-            json!({ "chat": chat(7, "Q3 budget", "idle"), "locked_reason": null, "entries": [
+            json!({ "chat": chat(7, "Q3 budget", "idle"), "offline_copies": st.offline_copies, "locked_reason": null, "entries": [
                 { "kind": "user", "id": 1, "content": "What did we budget for Q3?" },
                 { "kind": "activity", "id": 2, "title": "Searched Drive", "details": "1 search", "services": ["Drive"],
                   "pending": false, "steps": [{ "summary": "Searched Drive for “q3”", "pending": false, "files": ["Q3 plan.pdf"] }] },
@@ -2888,6 +2894,170 @@ fn link_dir(target: &Path, link: &Path) {
         .unwrap()
         .status;
     assert!(status.success(), "mklink /J failed");
+}
+
+/// Exercise the real control socket, token-bound chat client and disk cache.
+/// Dropping the server's HTTP connections leaves the daemon running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_chats_are_read_only_and_respect_both_permission_switches() {
+    use cww::tui::chat::{Chats, Entry};
+
+    let fx = fixture();
+    let mut server = FakeServer::start().await;
+    pair(&fx, &server);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.chat_access = true;
+        state.offline_copies = true;
+    }
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(cww::daemon::run(fx.paths.clone(), shutdown.clone(), false));
+    let _socket = tokio::time::timeout(Duration::from_secs(20), server.sockets.recv())
+        .await
+        .expect("the daemon connects")
+        .unwrap();
+    let chats = Chats::new(&fx.paths.socket_path());
+    let state = server.state.clone();
+    let dir = cww::chat_cache::dir(&fx.paths);
+    let c = chats.clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(c.list().unwrap().cached_at.is_none());
+        assert!(c.show(7).unwrap().cached_at.is_none());
+        assert!(dir.join("chat-7.cwwc").is_file());
+        state.lock().unwrap().down = true;
+        let list = c.list().unwrap();
+        assert!(list.cached_at.is_some());
+        assert_eq!(list.chats[0].number, 7);
+        let saved = c.show(7).unwrap();
+        assert!(saved.cached_at.is_some());
+        assert!(saved.chat.can.is_none());
+        assert!(matches!(&saved.entries[2], Entry::Assistant { content, .. } if content == "It's **€40k**."));
+        assert_eq!(c.show(8).unwrap_err().code, "unreachable");
+        assert!(c.send(Some(7), "Don't send this").is_err());
+        assert!(c.delete(7).is_err());
+        assert!(state.lock().unwrap().questions.is_empty());
+        assert!(c.show(7).is_ok(), "an offline delete didn't happen");
+
+        // A live refusal wins over a perfectly good copy.
+        {
+            let mut s = state.lock().unwrap();
+            s.down = false;
+            s.chat_access = false;
+        }
+        assert_eq!(c.show(7).unwrap_err().code, "chat_access_required");
+        assert!(!dir.join("chat-7.cwwc").exists());
+        state.lock().unwrap().down = true;
+        assert!(c.list().is_err());
+        assert!(c.show(7).is_err());
+
+        // The server can permit reading live and prohibit local copies.
+        {
+            let mut s = state.lock().unwrap();
+            s.down = false;
+            s.chat_access = true;
+        }
+        c.list().unwrap();
+        c.show(7).unwrap();
+        state.lock().unwrap().offline_copies = false;
+        assert!(c.list().unwrap().cached_at.is_none());
+        assert!(c.show(7).unwrap().cached_at.is_none());
+        assert!(!dir.join("chat-7.cwwc").exists());
+        state.lock().unwrap().offline_copies = true;
+        c.list().unwrap();
+        c.show(7).unwrap();
+        assert!(dir.join("chat-7.cwwc").exists());
+    }).await.unwrap();
+
+    let mut config = Config::load(&fx.paths).unwrap();
+    config.chat_cache.enabled = false;
+    config.save(&fx.paths).unwrap();
+    control(&fx.paths, ControlRequest::Reload).await;
+    let _new_socket = tokio::time::timeout(Duration::from_secs(20), server.sockets.recv())
+        .await
+        .expect("the daemon applies the new preference")
+        .unwrap();
+    control(&fx.paths, ControlRequest::Reload).await;
+    let dir = cww::chat_cache::dir(&fx.paths);
+    tokio::task::spawn_blocking(move || {
+        assert!(chats.show(7).unwrap().cached_at.is_none());
+        assert!(!dir.exists());
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .expect("daemon stops")
+        .unwrap()
+        .unwrap();
+}
+
+/// A saved chat can still be opened if the daemon starts without a connection.
+/// That includes the first access-token refresh after starting again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_chats_can_be_read_after_a_restart_without_internet() {
+    use cww::tui::chat::Chats;
+
+    let fx = fixture();
+    let mut server = FakeServer::start().await;
+    pair(&fx, &server);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.chat_access = true;
+        state.offline_copies = true;
+    }
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(cww::daemon::run(fx.paths.clone(), shutdown.clone(), false));
+    let socket = tokio::time::timeout(Duration::from_secs(20), server.sockets.recv())
+        .await
+        .expect("the daemon connects")
+        .unwrap();
+    let chats = Chats::new(&fx.paths.socket_path());
+    let c = chats.clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(c.list().unwrap().cached_at.is_none());
+        assert!(c.show(7).unwrap().cached_at.is_none());
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .expect("daemon stops")
+        .unwrap()
+        .unwrap();
+    drop(socket);
+
+    server.state.lock().unwrap().down = true;
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn(cww::daemon::run(fx.paths.clone(), shutdown.clone(), false));
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let list = loop {
+            match chats.list() {
+                Ok(list) => break list,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(failure) => panic!("offline list: {}", failure.code),
+            }
+        };
+        assert!(list.cached_at.is_some());
+        assert_eq!(list.chats[0].number, 7);
+        let saved = chats.show(7).unwrap();
+        assert!(saved.cached_at.is_some());
+        assert!(saved.chat.can.is_none());
+        assert!(chats.send(Some(7), "Unsent").is_err());
+    })
+    .await
+    .unwrap();
+    assert!(server.state.lock().unwrap().questions.is_empty());
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), daemon)
+        .await
+        .expect("daemon stops")
+        .unwrap()
+        .unwrap();
 }
 
 /// The terminal's chats go through the daemon: it calls the chat API with

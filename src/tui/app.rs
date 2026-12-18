@@ -932,6 +932,7 @@ impl Default for ChatPane {
 /// A row of the sidebar that can be selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideItem {
+    Reconnect,
     NewBot,
     NewChat,
     Decisions,
@@ -1252,6 +1253,13 @@ impl ChatPane {
         self.access == Access::Ready
     }
 
+    pub fn cached_at(&self) -> Option<&str> {
+        self.transcript
+            .as_ref()
+            .and_then(|t| t.cached_at.as_deref())
+            .or(self.list.cached_at.as_deref())
+    }
+
     /// The chats the sidebar's rows show, in their order.
     pub fn visible(&self) -> Vec<&ChatSummary> {
         self.side_items()
@@ -1390,13 +1398,15 @@ impl ChatPane {
 
     /// An answer is on its way in the open chat.
     pub fn working(&self) -> bool {
-        self.sending || self.open_summary().is_some_and(ChatSummary::processing)
+        self.cached_at().is_none()
+            && (self.sending || self.open_summary().is_some_and(ChatSummary::processing))
     }
 
     /// An answer runs in the open chat, so what's sent now waits in its
     /// queue: Enter steers the answer, Alt-Enter waits for it to end.
     pub fn queues(&self) -> bool {
-        !self.sending
+        self.cached_at().is_none()
+            && !self.sending
             && self.open.is_some()
             && self.open_summary().is_some_and(ChatSummary::processing)
     }
@@ -1413,6 +1423,9 @@ impl ChatPane {
 
     /// The change this person can decide now in the open chat.
     pub fn pending_decision(&self) -> Option<&Approval> {
+        if self.cached_at().is_some() {
+            return None;
+        }
         self.transcript
             .as_ref()
             .filter(|t| Some(t.chat.number) == self.open && !t.chat.processing())
@@ -1422,7 +1435,7 @@ impl ChatPane {
     /// The question from a tool's server this person can answer now, once
     /// no change waits for them first.
     pub fn pending_question(&self) -> Option<&super::chat::Question> {
-        if self.pending_decision().is_some() {
+        if self.cached_at().is_some() || self.pending_decision().is_some() {
             return None;
         }
         self.transcript
@@ -1608,6 +1621,9 @@ impl ChatPane {
 
     /// Why a question can't be asked right now, as the composer says it.
     pub fn locked_reason(&self) -> Option<&str> {
+        if self.cached_at().is_some() {
+            return Some("Offline · reconnect to reply");
+        }
         if self.open.is_some() {
             self.transcript
                 .as_ref()
@@ -1790,10 +1806,26 @@ impl App {
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
         let mut effects = self.handle(msg);
-        if self.view != View::Chat || !self.chat.ready() || self.quit {
+        let reading_copy = self.chat.cached_at().is_some();
+        if self.view != View::Chat || !self.chat.ready() || self.quit || reading_copy {
             effects.extend(self.cancel_dictation());
         }
         effects.append(&mut self.later);
+        if reading_copy {
+            // A key, mouse click or a delayed command from a live screen
+            // can only navigate or revalidate a copy. Nothing queues offline.
+            effects.retain(|effect| match effect {
+                Effect::Chat(command) => matches!(
+                    command,
+                    ChatCommand::List
+                        | ChatCommand::Open(_)
+                        | ChatCommand::Follow(_)
+                        | ChatCommand::FollowList(_)
+                        | ChatCommand::CancelDictation
+                ),
+                _ => true,
+            });
+        }
         effects
     }
 
@@ -1817,7 +1849,9 @@ impl App {
             Msg::Key(key) => self.key(key),
             Msg::Mouse(event) => self.mouse(event),
             Msg::Paste(text) => {
-                self.paste(&text);
+                if self.chat.cached_at().is_none() || self.view != View::Chat {
+                    self.paste(&text);
+                }
                 Vec::new()
             }
             Msg::Resize => Vec::new(),
@@ -2094,6 +2128,12 @@ impl App {
                 }
             }
             KeyCode::Char('n') if offer.is_some() => self.offer_dismissed = true,
+            KeyCode::Char('n' | 'c' | 'b') if side && self.chat.cached_at().is_some() => {
+                self.notice(
+                    super::theme::Signal::Attention,
+                    "Reconnect to start something new.",
+                );
+            }
             KeyCode::Char('n' | 'c') if side && self.chat.ready() => return self.new_chat(),
             KeyCode::Char('b') if side && self.chat.can_make_bots() => return self.open_new_bot(),
             KeyCode::Char('r') => {
@@ -2319,6 +2359,7 @@ impl App {
                         self.chat.select(SideItem::Bot(id));
                         self.open_bot(id)
                     }
+                    _ if self.chat.cached_at().is_some() => Vec::new(),
                     _ => self.new_chat(),
                 };
             }
@@ -2570,6 +2611,21 @@ impl App {
     }
 
     fn composer_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.chat.cached_at().is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab => self.focus = Focus::Chats,
+                KeyCode::Up => self.scroll_transcript(1),
+                KeyCode::Down => self.scroll_transcript(-1),
+                KeyCode::PageUp => self.scroll_transcript(10),
+                KeyCode::PageDown => self.scroll_transcript(-10),
+                KeyCode::End => self.scroll_transcript(isize::MIN),
+                _ => self.notice(
+                    super::theme::Signal::Attention,
+                    "Reconnect to reply or take action.",
+                ),
+            }
+            return Vec::new();
+        }
         if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.dictate();
         }
@@ -4080,7 +4136,29 @@ impl App {
     /// What a row of the sidebar does when it's opened: a chat or a bot
     /// opens, a project opens or closes, "N more" shows more in place.
     fn open_item(&mut self, item: SideItem) -> Vec<Effect> {
+        if self.chat.cached_at().is_some()
+            && matches!(
+                item,
+                SideItem::NewBot
+                    | SideItem::NewChat
+                    | SideItem::Decisions
+                    | SideItem::Bot(_)
+                    | SideItem::PinnedBot(_)
+                    | SideItem::More(_)
+            )
+        {
+            self.notice(
+                super::theme::Signal::Attention,
+                "Reconnect to open this. Saved chats are available offline.",
+            );
+            return Vec::new();
+        }
         match item {
+            SideItem::Reconnect => {
+                let mut effects = vec![Effect::Daemon(DaemonCommand::Retry)];
+                effects.extend(self.refresh_view());
+                effects
+            }
             SideItem::NewBot => self.open_new_bot(),
             SideItem::NewChat => self.new_chat(),
             SideItem::Decisions => self.open_decisions(),
@@ -5216,7 +5294,8 @@ impl App {
         let retry = match &self.chat.access {
             Access::Unknown => true,
             Access::Unavailable(_) | Access::NeedsApproval { .. } => reconnected,
-            Access::Loading | Access::Ready => false,
+            Access::Loading => false,
+            Access::Ready => reconnected && self.chat.cached_at().is_some(),
         };
         if !retry {
             return Vec::new();
@@ -5294,6 +5373,17 @@ impl App {
                 };
                 let was_ready = self.chat.ready();
                 self.chat.access = Access::Ready;
+                if list.cached_at.is_none()
+                    && let Some(number) = self.chat.open
+                    && self.chat.cached_at().is_some()
+                    && !list.chats.iter().any(|chat| chat.number == number)
+                {
+                    self.chat.transcript = None;
+                    self.chat.streamed.clear();
+                    self.chat.error = Some(
+                        "This chat is no longer in the list. Open it again to check access.".into(),
+                    );
+                }
                 self.chat.set_list(list);
                 // Allowed again (or for the first time): the server may have
                 // refused to keep the list current until now.
@@ -5337,8 +5427,16 @@ impl App {
                 match result {
                     Ok(transcript) => self.take_transcript(transcript),
                     Err(failure) if failure.code == "not_found" => {
+                        self.chat.remove_chat(chat);
+                        self.chat.transcript = None;
+                        self.chat.streamed.clear();
                         self.chat.error =
                             Some("This chat is gone, or you can't see it anymore.".into());
+                    }
+                    Err(failure)
+                        if failure.code == "unreachable" && self.chat.cached_at().is_some() =>
+                    {
+                        self.chat.error = Some("This chat hasn't been saved on this computer. Open it when you're online.".into());
                     }
                     Err(failure) if is_access_failure(&failure) => self.chat_failure(failure),
                     Err(failure) => self.chat.error = Some(failure.message),
@@ -6054,6 +6152,11 @@ impl App {
                 }
             }
             ListLive::Missed => return self.catch_up(),
+            ListLive::Refused | ListLive::Unsupported if self.chat.cached_at().is_some() => {
+                let mut effects = self.reset_chat_scope();
+                effects.extend(self.load_chats(false));
+                return effects;
+            }
             ListLive::Refused | ListLive::Unsupported | ListLive::Offline => {
                 self.chat.list_live = false;
             }
@@ -6105,7 +6208,9 @@ impl App {
                 }
             }
             ListLive::Account(account) => {
-                if self.account_changed(&account.account.id) {
+                if self.account_changed(&account.account.id)
+                    || (!account.offline_copies && self.chat.cached_at().is_some())
+                {
                     let mut effects = self.reset_chat_scope();
                     effects.extend(self.load_chats(false));
                     return effects;
@@ -6288,6 +6393,11 @@ impl App {
     }
 
     fn chat_failure(&mut self, failure: Failure) {
+        if is_access_failure(&failure) {
+            self.chat.list = ChatList::default();
+            self.chat.transcript = None;
+            self.chat.streamed.clear();
+        }
         self.chat.access = match failure.code.as_str() {
             "chat_access_required" => Access::NeedsApproval {
                 requested: failure.requested,
@@ -6328,7 +6438,14 @@ fn host(url: &str) -> String {
 fn is_access_failure(failure: &Failure) -> bool {
     matches!(
         failure.code.as_str(),
-        "chat_access_required" | "daemon_stopped" | "not_paired" | "revoked" | "unsupported"
+        "chat_access_required"
+            | "daemon_stopped"
+            | "not_paired"
+            | "revoked"
+            | "unsupported"
+            | "forbidden"
+            | "insufficient_scope"
+            | "invalid_token"
     )
 }
 

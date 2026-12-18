@@ -315,6 +315,8 @@ pub struct Named {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct ChatList {
+    /// Set only on a saved copy returned while the service was unreachable.
+    pub cached_at: Option<String>,
     /// Newest first.
     pub chats: Vec<ChatSummary>,
     pub projects: Vec<Project>,
@@ -395,6 +397,8 @@ fn whole<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct AccountUpdate {
+    /// An older server did not permit a local history.
+    pub offline_copies: bool,
     pub account: Named,
     pub user: Named,
     pub copy_answers_as: crate::account_settings::CopyFormat,
@@ -595,6 +599,8 @@ pub struct Attachment {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Transcript {
+    /// An offline transcript has no live approvals or input.
+    pub cached_at: Option<String>,
     pub chat: ChatSummary,
     pub locked_reason: Option<String>,
     pub entries: Vec<Entry>,

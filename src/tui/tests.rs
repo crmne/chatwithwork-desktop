@@ -1502,6 +1502,125 @@ fn summary(number: u64, title: &str, updated_at: &str) -> ChatSummary {
     }
 }
 
+fn saved_chat() -> App {
+    let mut app = app();
+    running(&mut app, status("offline", vec![]));
+    let mut list = chat_list();
+    list.cached_at = Some("2026-09-25T08:13:00Z".into());
+    app.update(Msg::Chat(ChatMsg::Listed(Ok(list))));
+    assert!(app.chat.select(SideItem::Chat(42)));
+    app.update(key(KeyCode::Enter));
+    let mut copy = budget_transcript("idle");
+    copy.cached_at = Some("2026-09-25T08:14:00Z".into());
+    app.update(Msg::Chat(ChatMsg::Shown {
+        chat: 42,
+        result: Ok(copy),
+    }));
+    app
+}
+
+#[test]
+fn snapshot_offline_chat() {
+    let mut app = saved_chat();
+    app.update(key(KeyCode::Esc));
+    assert_snapshot("offline_chat", &app);
+    let narrow = render_to_string(&app, 76, 24);
+    assert!(narrow.contains("Offline · saved 6 min ago"));
+    assert!(!narrow.contains("reconnect to…"));
+    assert!(!narrow.contains("New chat"));
+    assert!(narrow.contains("Reconnect"));
+}
+
+#[test]
+fn offline_reading_never_sends_or_queues_a_question() {
+    let mut app = saved_chat();
+    for message in [char('q'), char('x'), char('/'), key(KeyCode::Enter)] {
+        assert!(app.update(message).is_empty());
+    }
+    assert!(app.chat.input.is_empty());
+    assert!(!app.chat.sending);
+    assert!(!app.quit);
+    app.update(key(KeyCode::Esc));
+    app.update(char('n'));
+    assert_eq!(app.chat.open, Some(42));
+    assert!(app.chat.select(SideItem::Reconnect));
+    let effects = app.update(key(KeyCode::Enter));
+    assert!(effects.contains(&Effect::Chat(ChatCommand::List)));
+    assert!(effects.contains(&Effect::Chat(ChatCommand::Open(42))));
+}
+
+#[test]
+fn coming_back_online_refreshes_both_the_list_and_the_open_transcript() {
+    let mut app = saved_chat();
+    let effects = app.update(Msg::Daemon(DaemonMsg::Status(Box::new(status(
+        "connected",
+        vec![],
+    )))));
+    assert!(effects.contains(&Effect::Chat(ChatCommand::List)));
+    assert!(effects.contains(&Effect::Chat(ChatCommand::Open(42))));
+    app.update(Msg::Chat(ChatMsg::Listed(Ok(chat_list()))));
+    assert!(
+        app.chat.cached_at().is_some(),
+        "wait for the transcript too"
+    );
+    app.update(Msg::Chat(ChatMsg::Shown {
+        chat: 42,
+        result: Ok(budget_transcript("idle")),
+    }));
+    assert!(app.chat.cached_at().is_none());
+    assert!(app.chat.locked_reason().is_none());
+}
+
+#[test]
+fn a_live_refusal_or_a_policy_change_drops_the_saved_screen() {
+    for live in [
+        ListLive::Refused,
+        ListLive::Account(super::chat::AccountUpdate::default()),
+    ] {
+        let mut app = saved_chat();
+        let old_generation = app.chat_generation;
+        app.update(Msg::Chat(ChatMsg::ListLive(live)));
+        assert!(app.chat_generation != old_generation);
+        assert!(app.chat.list.chats.is_empty());
+        assert!(app.chat.transcript.is_none());
+    }
+    let mut app = saved_chat();
+    let mut list = chat_list();
+    list.chats.retain(|c| c.number != 42);
+    app.update(Msg::Chat(ChatMsg::Listed(Ok(list))));
+    assert!(app.chat.transcript.is_none());
+    assert!(!render_to_string(&app, 100, 30).contains("signed off by"));
+}
+
+#[test]
+fn an_unread_chat_and_a_refusal_never_display_the_previous_copy() {
+    let mut app = saved_chat();
+    app.update(key(KeyCode::Esc));
+    let other = app
+        .chat
+        .list
+        .chats
+        .iter()
+        .find(|c| c.number != 42 && c.project.is_none())
+        .unwrap()
+        .number;
+    assert!(app.chat.select(SideItem::Chat(other)));
+    app.update(key(KeyCode::Enter));
+    app.update(Msg::Chat(ChatMsg::Shown {
+        chat: other,
+        result: Err(Failure::new("unreachable", "offline")),
+    }));
+    let screen = render_to_string(&app, 100, 30);
+    assert!(screen.contains("hasn't been saved"), "{screen}");
+    assert!(!screen.contains("signed off by"));
+    app.update(Msg::Chat(ChatMsg::Shown {
+        chat: other,
+        result: Err(Failure::new("forbidden", "Denied")),
+    }));
+    assert!(app.chat.list.chats.is_empty());
+    assert!(app.chat.transcript.is_none());
+}
+
 fn chat_list() -> ChatList {
     let mut launch = summary(40, "Launch plan for Falcon", "2026-09-25T07:02:00Z");
     launch.project = Some(Project {
@@ -1511,6 +1630,7 @@ fn chat_list() -> ChatList {
     });
     launch.mine = false;
     ChatList {
+        cached_at: None,
         copy_answers_as: Default::default(),
         chats: vec![
             summary(42, "Q3 budget", "2026-09-25T08:14:03Z"),
@@ -1568,6 +1688,7 @@ fn budget_transcript(state: &str) -> Transcript {
     let mut chat = summary(42, "Q3 budget", "2026-09-25T08:14:03Z");
     chat.state = state.into();
     Transcript {
+        cached_at: None,
         chat,
         locked_reason: None,
         approvals: vec![],
@@ -2211,6 +2332,26 @@ fn live_updates_for_another_chat_are_ignored_and_offline_shows() {
         vec![Effect::Chat(ChatCommand::Open(42))],
         "catch up on what happened while offline"
     );
+}
+
+#[test]
+fn offline_without_a_saved_chat_list_gives_one_way_back() {
+    let mut app = app();
+    running(&mut app, status("offline", vec![]));
+    app.update(Msg::Chat(ChatMsg::Listed(Err(Failure::new(
+        "unreachable",
+        "No connection.",
+    )))));
+    for (columns, rows) in [(76, 24), (100, 30)] {
+        let screen = render_to_string(&app, columns, rows);
+        assert_eq!(
+            screen.matches("Can't reach Chat with Work").count(),
+            1,
+            "{screen}"
+        );
+        assert!(screen.contains("No saved chats"), "{screen}");
+        assert!(screen.contains("try again"), "{screen}");
+    }
 }
 
 #[test]

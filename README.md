@@ -44,7 +44,7 @@ Print a chat's PDF on a printer you allow, through your system's own printing. [
 
 ### Chat with Work in a window, and in your terminal
 
-Chat with Work in a window of its own, and `cww tui` in your terminal: chats, bots and Decisions. [The terminal](docs/terminal.md), [the app](docs/desktop-app.md)
+Chat with Work in a window of its own, and `cww tui` in your terminal: chats, bots and Decisions. [The terminal](docs/terminal.md), [reading saved chats offline](docs/terminal.md#reading-without-a-connection), [the app](docs/desktop-app.md)
 
 <a href="docs/terminal.md"><img src="https://github.com/crmne/chatwithwork-desktop/releases/download/v0.18.0/terminal-decisions.png" width="760" alt="The terminal app's Decisions page beside its sidebar, with a Slack change and a question waiting; synthetic data"></a>
 
