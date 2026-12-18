@@ -1241,6 +1241,17 @@ fn fixture() -> Fixture {
     }
 }
 
+fn signed_in_claude_fixture(fx: &Fixture) {
+    const TOKEN: &str = "sk-ant-oat01-e2ePLANtokenPLAN0123456789abcdefghijklmnopqrs";
+    let home = fx.paths.person_home.as_ref().unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude/.credentials.json"),
+        json!({ "claudeAiOauth": { "accessToken": TOKEN, "subscriptionType": "max" } }).to_string(),
+    )
+    .unwrap();
+}
+
 fn pair(fixture: &Fixture, server: &FakeServer) {
     let key = DeviceKey::generate().unwrap();
     server.state.lock().unwrap().public_key = Some(key.public_key());
@@ -5229,6 +5240,8 @@ async fn a_bots_unattended_commands_need_this_computers_yes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_coding_bot_asks_and_only_this_computer_allows_claude_code() {
     let fx = fixture();
+    // A real installation on PATH also checks the fixture's sign-in.
+    signed_in_claude_fixture(&fx);
     let mut server = FakeServer::start().await;
     pair_for_changes(&fx, &server, true, None);
     let mut config = Config::load(&fx.paths).unwrap();
@@ -6666,15 +6679,8 @@ async fn a_chat_thinks_with_a_plan_only_once_this_computer_said_yes() {
     if !command_sandbox_works() {
         return;
     }
-    const TOKEN: &str = "sk-ant-oat01-e2ePLANtokenPLAN0123456789abcdefghijklmnopqrs";
     let fx = fixture();
-    let home = fx.paths.person_home.clone().unwrap();
-    std::fs::create_dir_all(home.join(".claude")).unwrap();
-    std::fs::write(
-        home.join(".claude/.credentials.json"),
-        json!({ "claudeAiOauth": { "accessToken": TOKEN, "subscriptionType": "max" } }).to_string(),
-    )
-    .unwrap();
+    signed_in_claude_fixture(&fx);
     let mut server = FakeServer::start().await;
     pair_for_changes(&fx, &server, false, None);
     let install = fx.base.join("claude-install");
