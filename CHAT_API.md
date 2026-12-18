@@ -15,6 +15,31 @@ Pairing lets Chat with Work call the background agent's tools: four that read, t
 - You can turn chats off there at any time without unsharing folders or unpairing. The server refuses the chat API at once, even with a live token, and closes the socket, so followed chats stop.
 - The server only ever shows the chats you could see in the browser, in the organization the computer is paired with, and records every use as `desktop.chat_*` events without their contents.
 
+## Saved chats
+
+The terminal asks the daemon for the chat list and each conversation it
+opens. The daemon always asks the server first. Only a transport failure can
+give back a saved response, marked with `cached_at`. An HTTP refusal never
+opens a saved copy. Offline, the sidebar offers **Reconnect** and the saved
+list. The transcript is read-only. Actions have no offline queue.
+
+The server must explicitly allow saving for that organization. The daemon
+keeps the minimum navigation data and displayed transcript entries. It
+leaves out queued questions, pending approvals, bot drafts, share links and
+action permissions. Each pairing has its own files. A live removal, a new
+list missing a previously saved chat, or a refusal drops the affected copy.
+Turning off the organization's policy clears the copies as soon as the
+daemon hears about it.
+
+`chat-cache/` in each pairing's data directory holds an encrypted list and a
+file per saved chat. The daemon derives the encryption key from the device
+key and the server's origin using HKDF-SHA256. AES-256-GCM binds each file
+to the origin, format version and chat number or list. A new pairing cannot
+open an old pairing's files. File names and modification dates can still
+reveal which numbered chats were opened and when. A person with access to
+the unlocked sign-in can read the saved chats. See [the terminal settings](docs/terminal.md#reading-without-a-connection)
+for limits and how to turn this off.
+
 ## Answers stream over the tunnel
 
 The daemon already holds a WebSocket to the server. To follow a chat, it subscribes to one more Action Cable channel on it, `Desktop::ChatChannel`, and relays what arrives to the TUI's `chat` subscription: answer text as it's written, the running tool's progress, and "changed" for everything else, after which the TUI reads the chat again. This beats Server-Sent Events here because the socket is already authenticated and reconnects on its own, it adds no connection per open chat, and on the server it doesn't hold a web worker per watcher. A reconnect subscribes again, and the TUI catches up by reading the chat. The chat list stays current the same way, through one subscription to `Desktop::ChatsChannel` however many terminals show it: new chats appear, titles and the answering state update, deleted chats go, and the projects and the header follow.

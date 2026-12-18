@@ -68,6 +68,42 @@ pub struct Config {
     /// the server.
     #[serde(skip_serializing_if = "PlansConfig::is_default")]
     pub plans: PlansConfig,
+    /// Local copies for offline reading. The organization must also permit them.
+    #[serde(skip_serializing_if = "ChatCacheConfig::is_default")]
+    pub chat_cache: ChatCacheConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatCacheConfig {
+    pub enabled: bool,
+    pub max_mb: u64,
+    pub max_age_days: u64,
+}
+
+impl Default for ChatCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_mb: 200,
+            max_age_days: 30,
+        }
+    }
+}
+
+impl ChatCacheConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn limits(&self) -> Option<crate::chat_cache::Limits> {
+        (self.enabled && self.max_mb > 0 && self.max_age_days > 0).then(|| {
+            crate::chat_cache::Limits {
+                max_bytes: self.max_mb.saturating_mul(1024 * 1024),
+                max_age: std::time::Duration::from_secs(self.max_age_days.min(30) * 24 * 3600),
+            }
+        })
+    }
 }
 
 /// The yes for each agent a chat may think with (docs/own-plans.md):

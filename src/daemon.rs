@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::audit::{AuditEntry, AuditLog};
 use crate::auth::load_credentials;
 use crate::auth::organizations::SavedOrganization;
+use crate::chat_cache::ChatCache;
 
 use crate::chats::{ChatClient, ChatHub, MAX_UPLOAD_BYTES, Question, Upload, chat_number};
 use crate::config::Config;
@@ -1149,6 +1150,7 @@ impl Daemon {
             };
             unreadable = 0;
             let Some(credentials) = credentials else {
+                self.close_chat_cache(true).await;
                 *self.chat_client.lock().await = None;
                 self.chat_files.set(None);
                 if configured {
@@ -1174,6 +1176,7 @@ impl Daemon {
             let max_message_bytes = self.config.lock().await.limits.max_message_bytes;
             let files = self.tool_server().await;
             let proxy_setting = self.config.lock().await.proxy.clone();
+            let origin = credentials.server.origin();
             let tunnel = crate::proxy::for_server(proxy_setting.as_deref(), &credentials.server)
                 .and_then(|proxy| {
                     if let Some(proxy) = &proxy {
@@ -1200,8 +1203,12 @@ impl Daemon {
                 });
             let tunnel = match tunnel {
                 Ok(tunnel) => {
-                    *self.chat_client.lock().await =
-                        Some(Arc::new(ChatClient::new(tunnel.tokens())));
+                    let client = ChatClient::new(tunnel.tokens());
+                    let cache = self
+                        .open_chat_cache(Arc::clone(tunnel.tokens().key()), origin)
+                        .await;
+                    self.chats.set_cache(cache.clone());
+                    *self.chat_client.lock().await = Some(Arc::new(client.with_cache(cache)));
                     self.chat_files.set(Some(tunnel.tokens()));
                     tunnel
                 }
@@ -1215,7 +1222,11 @@ impl Daemon {
                     continue;
                 }
             };
-            if tunnel.run(token).await == TunnelExit::Revoked {
+            let revoked = tunnel.run(token).await == TunnelExit::Revoked;
+            *self.chat_client.lock().await = None;
+            self.chat_files.set(None);
+            self.close_chat_cache(revoked).await;
+            if revoked {
                 // Nothing runs for a device that's gone.
                 self.runner.stop_everything().await;
                 self.wait_for_reload(shutdown).await;
@@ -1282,6 +1293,7 @@ impl Daemon {
             || command_roots(&config) != command_roots(&new)
             || crate::printing::settings::offered(&config)
                 != crate::printing::settings::offered(&new)
+            || config.chat_cache != new.chat_cache
             || config.browser.enabled != new.browser.enabled
             || config.browser.changes != new.browser.changes
             || config.browser.scripts != new.browser.scripts
@@ -1305,8 +1317,13 @@ impl Daemon {
                 self.once.forget(&old.id);
             }
         }
+        let drop_copies = paired_again || (pairing_changed && new.chat_cache.limits().is_none());
         *config = new;
         drop(config);
+        if drop_copies {
+            *self.chat_client.lock().await = None;
+            self.close_chat_cache(true).await;
+        }
         // Runs in folders that no longer allow commands stop now.
         self.runner.prune().await;
         if pairing_changed {
@@ -2004,6 +2021,51 @@ impl Daemon {
             })
             .collect();
         json!({ "suggestions": suggestions })
+    }
+
+    /// Cache failures never stop a live read. The device key is used
+    /// only to derive a separate key for this pairing and server.
+    async fn open_chat_cache(
+        &self,
+        key: Arc<crate::auth::key::DeviceKey>,
+        origin: String,
+    ) -> Option<Arc<ChatCache>> {
+        let Some(limits) = self.config.lock().await.chat_cache.limits() else {
+            self.close_chat_cache(true).await;
+            return None;
+        };
+        let dir = crate::chat_cache::dir(&self.paths);
+        let opened =
+            tokio::task::spawn_blocking(move || ChatCache::open(&dir, &key, &origin, limits)).await;
+        match opened {
+            Ok(Ok(cache)) => Some(Arc::new(cache)),
+            Ok(Err(e)) => {
+                tracing::warn!("can't open the chat cache: {e:#}");
+                None
+            }
+            Err(e) => {
+                tracing::warn!("chat cache task failed: {e}");
+                None
+            }
+        }
+    }
+
+    async fn close_chat_cache(&self, delete: bool) {
+        let cache = self.chats.cache();
+        self.chats.set_cache(None);
+        let paths = self.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(cache) = cache {
+                if delete {
+                    cache.purge();
+                } else {
+                    cache.close();
+                }
+            } else if delete && let Err(e) = crate::chat_cache::purge_dir(&paths) {
+                tracing::warn!("can't remove offline copies: {e}");
+            }
+        })
+        .await;
     }
 
     /// Run one chat API call on a blocking thread, as this device.

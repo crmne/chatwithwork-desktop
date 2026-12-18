@@ -993,6 +993,11 @@ A read longer than one call pages: `read`, `browser_read`, `grep`, `glob` and `l
 
 ## 12. Chats for the terminal UI
 
+**Offline reading.** The server includes `offline_copies` on the chat list,
+transcripts and live account updates. Only the boolean `true` permits saving
+an encrypted copy. Older servers omit it and the daemon keeps no copies.
+The offline response marker `cached_at` is local to the control socket.
+
 `cww tui` shows the owner's chats and asks questions. It never talks to the server: it asks the daemon over the control socket (CONTROL.md), and the daemon calls the server as the device.
 
 **Permission.** Chats are a second permission, apart from answering tools. `cww login` asks for `desktop:chat` in its scope (`--no-chats` leaves it out), and the approval page lets the user decline it. A computer paired without it asks on first use with `POST /desktop/chat_access_request`, and the owner answers in the server's settings. The owner can take chats back at any time without unpairing; the server then refuses the chat API and closes the socket with 4001, so followed chats stop.

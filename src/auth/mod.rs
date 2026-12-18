@@ -195,6 +195,7 @@ impl PendingLogin {
                 }
             }
 
+            crate::chat_cache::purge_dir(paths)?;
             store.set(DEVICE_KEY, &self.key.to_stored())?;
             store.set(REFRESH_TOKEN, &refresh)?;
             let server_config = ServerConfig {
@@ -413,6 +414,7 @@ pub fn logout(paths: &Paths) -> Result<bool> {
     }
     let was_paired = config.server.take().is_some();
     config.save(paths)?;
+    crate::chat_cache::purge_dir(paths)?;
     Ok(was_paired)
 }
 
@@ -537,6 +539,17 @@ mod tests {
         let err = p.wait(&cancel).unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn logging_out_drops_chat_copies_even_if_credentials_are_already_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let dir = crate::chat_cache::dir(&paths);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("list.cwwc"), b"ciphertext").unwrap();
+        assert!(!logout(&paths).unwrap());
+        assert!(!dir.exists());
     }
 
     #[test]

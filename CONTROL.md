@@ -535,6 +535,11 @@ The last `lines` entries (default 50, at most 1000), oldest first. See [Audit en
 
 ### Chats
 
+When the server can't be reached, only `chats` and `chat` may return a saved
+copy, with `cached_at` (RFC 3339) at the top level. This is a reduced,
+read-only response. Show the save time and disable all actions until the
+server answers again. See [saved chats](CHAT_API.md#saved-chats).
+
 The terminal UI's chats go through the daemon, which asks Chat with Work as this computer (PROTOCOL.md, section 12). No client ever holds a token. These requests work while the computer is paired and the owner lets it use their chats; otherwise they fail with a `code` (see [Failures with a code](#failures-with-a-code)).
 
 ```json

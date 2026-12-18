@@ -22,6 +22,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::auth::client::{Body, RefreshError};
 use crate::auth::tokens::Tokens;
+use crate::chat_cache::{ChatCache, Item};
 use crate::control::{ControlEvent, Refusal};
 
 /// A chat number, as the server numbers chats in an organization. Checked
@@ -87,6 +88,9 @@ pub enum Follow {
 pub struct ChatHub {
     state: Mutex<HubState>,
     events: broadcast::Sender<ControlEvent>,
+    /// The chats kept for offline reading, while this computer is paired
+    /// and keeps them.
+    cache: Mutex<Option<Arc<ChatCache>>>,
 }
 
 #[derive(Default)]
@@ -104,7 +108,18 @@ impl ChatHub {
         Self {
             state: Mutex::new(HubState::default()),
             events,
+            cache: Mutex::new(None),
         }
+    }
+
+    /// The offline cache, if there is one now.
+    pub fn cache(&self) -> Option<Arc<ChatCache>> {
+        self.cache.lock().expect("chat hub").clone()
+    }
+
+    /// Keep chats in `cache` from now on, or in none.
+    pub fn set_cache(&self, cache: Option<Arc<ChatCache>>) {
+        *self.cache.lock().expect("chat hub") = cache;
     }
 
     /// One more follower for `chat`. The first one subscribes on the server;
@@ -209,8 +224,19 @@ impl ChatHub {
         }
     }
 
-    /// A change to the chat list the server sent.
+    /// A change to the chat list the server sent. The cached list takes
+    /// it too.
     pub fn publish_list(&self, update: Value) {
+        if let Some(cache) = self.cache()
+            && update.get("event").is_some_and(|e| {
+                matches!(
+                    e.as_str(),
+                    Some("chat" | "removed" | "projects" | "account" | "refused" | "unsupported")
+                )
+            })
+        {
+            cache.queue_list_event(update.clone());
+        }
         let _ = self.events.send(ControlEvent::Chats { update });
     }
 
@@ -223,6 +249,12 @@ impl ChatHub {
 
     /// An update the server sent for `chat`.
     pub fn publish(&self, chat: &str, update: Value) {
+        if update["type"] == "refused"
+            && let Ok(number) = chat.parse::<u64>()
+            && let Some(cache) = self.cache()
+        {
+            cache.queue_list_event(json!({"event": "removed", "number": number}));
+        }
         let _ = self.events.send(ControlEvent::Chat {
             chat: chat.to_string(),
             update,
@@ -344,15 +376,32 @@ pub struct Upload {
 /// Chat with Work's chat API, called as this device. Every call blocks.
 pub struct ChatClient {
     tokens: Arc<Tokens>,
+    cache: Option<Arc<ChatCache>>,
 }
 
 impl ChatClient {
     pub fn new(tokens: Arc<Tokens>) -> Self {
-        Self { tokens }
+        Self {
+            tokens,
+            cache: None,
+        }
+    }
+
+    pub fn with_cache(mut self, cache: Option<Arc<ChatCache>>) -> Self {
+        self.cache = cache;
+        self
     }
 
     pub fn list(&self) -> Result<Value> {
-        self.call("GET", "desktop/chats", Body::Empty)
+        self.read_chat(Item::List, "desktop/chats")
+    }
+
+    fn read_chat(&self, item: Item, path: &str) -> Result<Value> {
+        let fetch = || self.request_chat("GET", path, Body::Empty);
+        match &self.cache {
+            Some(cache) => cache.read_through(item, fetch),
+            None => fetch(),
+        }
     }
 
     pub fn settings_context(&self, bot: Option<&str>) -> Result<Value> {
@@ -478,7 +527,7 @@ impl ChatClient {
 
     pub fn show(&self, chat: &str) -> Result<Value> {
         let chat = chat_number(chat)?;
-        self.call("GET", &format!("desktop/chats/{chat}"), Body::Empty)
+        self.read_chat(Item::Chat(chat.parse()?), &format!("desktop/chats/{chat}"))
     }
 
     /// The models a question can be asked with, and the owner's default.
@@ -856,10 +905,20 @@ impl ChatClient {
 
     pub fn delete(&self, chat: &str) -> Result<Value> {
         let chat = chat_number(chat)?;
-        newer(
+        let result = newer(
             self.call("DELETE", &format!("desktop/chats/{chat}"), Body::Empty),
             "can't delete chats from here yet",
-        )
+        );
+        if let Some(cache) = &self.cache
+            && (result.is_ok()
+                || result.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<Refusal>()
+                        .is_some_and(|r| r.code == "not_found")
+                }))
+        {
+            cache.remove(&Item::Chat(chat.parse()?));
+        }
+        result
     }
 
     pub fn pin(&self, chat: &str, pinned: bool) -> Result<Value> {
@@ -1064,6 +1123,17 @@ impl ChatClient {
     /// says it's expired, or lacks chats that were allowed since it was
     /// issued. Failures come back as [`Refusal`]s with the server's code.
     fn call(&self, method: &str, path: &str, body: Body) -> Result<Value> {
+        let result = self.request_chat(method, path, body);
+        if let Err(error) = &result
+            && let Some(cache) = &self.cache
+            && let Some(reason) = error.downcast_ref::<Refusal>()
+        {
+            cache.check_refusal(reason);
+        }
+        result
+    }
+
+    fn request_chat(&self, method: &str, path: &str, body: Body) -> Result<Value> {
         let mut retried = false;
         loop {
             let token = self.tokens.access_token().map_err(refresh_refusal)?;

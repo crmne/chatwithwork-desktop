@@ -86,7 +86,9 @@ impl SavedOrganization {
     fn forget_secrets(&self, paths: &Paths) -> Result<()> {
         let store = self.store(paths)?;
         store.delete(REFRESH_TOKEN)?;
-        store.delete(DEVICE_KEY)
+        store.delete(DEVICE_KEY)?;
+        crate::chat_cache::purge_dir(&self.runtime_paths(paths)?)?;
+        Ok(())
     }
 }
 

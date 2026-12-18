@@ -61,6 +61,20 @@ impl DeviceKey {
         URL_SAFE_NO_PAD.encode(digest.as_ref())
     }
 
+    /// An AES-256-GCM key derived from the private key with HKDF-SHA256,
+    /// for `purpose` (a fixed label, which also salts it) and `context`
+    /// (such as the server origin). The same device key always derives the
+    /// same key, so nothing more is stored; a new pairing derives another.
+    pub fn derive_aead_key(&self, purpose: &str, context: &str) -> Result<ring::aead::LessSafeKey> {
+        use ring::{aead, hkdf};
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, purpose.as_bytes()).extract(&self.pkcs8);
+        let info = [purpose.as_bytes(), &[0], context.as_bytes()];
+        let okm = prk
+            .expand(&info, &aead::AES_256_GCM)
+            .map_err(|_| anyhow!("deriving a key"))?;
+        Ok(aead::LessSafeKey::new(aead::UnboundKey::from(okm)))
+    }
+
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.pair.sign(message).as_ref().to_vec()
     }
