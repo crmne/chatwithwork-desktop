@@ -2,6 +2,9 @@ name: Release
 
 # A v* tag builds every platform, publishes the GitHub release, then hands
 # over to packaging.yml for .deb, .rpm, AUR, Homebrew and WinGet recipes.
+# A prerelease tag (v1.2.3-beta.1) is published as a GitHub prerelease, never
+# latest, and packaging.yml gives it its .deb, .rpm, Arch package and
+# AppImage and the beta channel of the repositories at pkgs.plenty.is alone.
 # Each release carries the desktop app with cww beside it: a notarized .dmg
 # and a .pkg on macOS, an MSI per architecture on Windows, and archives for
 # Linux. PACKAGING.md ("Release assets") lists every file
@@ -178,7 +181,7 @@ jobs:
       # the windows-signing environment names a certificate profile.
       - name: Install native-packages
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
-        run: gem install native-packages --version 0.16.1 --no-document
+        run: gem install native-packages --version 0.17.0 --no-document
       - name: Sign in to Azure for code signing
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -258,7 +261,7 @@ jobs:
 
       - name: Attest release packages
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
+        uses: crmne/native-packages/.github/actions/attest@7291d6b20a6f94d31b12ef995ae524ce4a46b1af # v0.17.0
         with:
           subject-path: |
             dist/*.tar.gz
@@ -333,7 +336,7 @@ jobs:
         with:
           ruby-version: '4.0'
       - name: Install native packaging
-        run: gem install native-packages --version 0.16.1 --no-document
+        run: gem install native-packages --version 0.17.0 --no-document
 
       - name: Sign and notarize the universal binary
         run: |
@@ -454,7 +457,7 @@ jobs:
 
       - name: Attest macOS packages
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
+        uses: crmne/native-packages/.github/actions/attest@7291d6b20a6f94d31b12ef995ae524ce4a46b1af # v0.17.0
         with:
           subject-path: |
             dist/*.tar.gz
@@ -543,7 +546,7 @@ jobs:
 
       - name: Attest the desktop app archive
         if: startsWith(github.ref, 'refs/tags/')
-        uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
+        uses: crmne/native-packages/.github/actions/attest@7291d6b20a6f94d31b12ef995ae524ce4a46b1af # v0.17.0
         with:
           subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@v7
@@ -599,7 +602,7 @@ jobs:
         env:
           CWW_UPDATE_SIGNING_KEY: ${{ secrets.CWW_UPDATE_SIGNING_KEY }}
         run: |
-          gem install native-packages --version 0.16.1 --no-document
+          gem install native-packages --version 0.17.0 --no-document
           native-packages sign-checksums dist/checksums.txt \
             --public-key app/assets/update-public-key.hex \
             --key-env CWW_UPDATE_SIGNING_KEY
@@ -625,14 +628,20 @@ jobs:
           name: Chat with Work Desktop ${{ needs.release-source.outputs.version }}
           body_path: release-notes.md
           generate_release_notes: false
-          draft: ${{ contains(github.ref_name, '-') }}
+          # A prerelease is published, not a draft: packaging.yml's
+          # release-inputs job reads the release with a read-only token,
+          # which can't see a draft.
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
 
+  # A prerelease too: native-packages builds its .deb, .rpm, Arch package and
+  # AppImage alone, attaches them to the GitHub prerelease, and publishes to
+  # the beta channel of the apt, dnf and pacman repositories, never to the
+  # stable channel, the Flatpak repository, the AUR or Homebrew.
   packaging:
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: publish
     uses: ./.github/workflows/packaging.yml
     with:
@@ -650,6 +659,8 @@ jobs:
   # artifact, which release-asset writers can't change) are signed. The rest
   # of checksums.txt is kept as published: its signature is checked first,
   # and only the Linux packages' lines are added before signing it again.
+  # Stable releases only: a prerelease keeps native-packages' names, and no
+  # updater or download link reads it.
   sign-appimages:
     name: Name and sign the Linux packages
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
@@ -680,7 +691,7 @@ jobs:
           CWW_UPDATE_SIGNING_KEY: ${{ secrets.CWW_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          gem install native-packages --version 0.16.1 --no-document
+          gem install native-packages --version 0.17.0 --no-document
           # This run's packages under their names people read, a copy without
           # the version for releases/latest/download/, and the old names.
           mkdir linux

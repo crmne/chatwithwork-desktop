@@ -11,6 +11,12 @@ name: Packaging
 # again (tidy-release). The repository job then installs the release from
 # pkgs.plenty.is with packaging/install.sh in clean containers.
 #
+# A prerelease (v1.2.3-beta.1) builds only its .deb, .rpm, Arch package and
+# AppImage, attaches them to its GitHub prerelease, and publishes the first
+# three to the beta channel of the apt, dnf and pacman repositories alone:
+# never to the stable channel, the Flatpak repository, the AUR or Homebrew,
+# and with no recipes.
+#
 # Pushes and pull requests that touch packaging build the same packages
 # from this commit instead, and install them in clean containers.
 on:
@@ -47,8 +53,9 @@ on:
       HOMEBREW_TAP_SSH_KEY:
         required: false
       # The signed repositories at pkgs.plenty.is: the repositories' OpenPGP
-      # key and the bucket's R2 credentials. Used only for a stable release
-      # while the variable PUBLISH_HOSTED is true.
+      # key and the bucket's R2 credentials. Used only while the variable
+      # PUBLISH_HOSTED is true: a stable release goes to the stable and the
+      # beta channel, a prerelease to the beta one alone.
       NATIVE_PACKAGES_GPG_KEY:
         required: false
       NATIVE_PACKAGES_GPG_PASSPHRASE:
@@ -214,9 +221,9 @@ jobs:
     needs: [inputs, merge-inputs, release-inputs]
     permissions:
       contents: write
-    # v0.16.1, which publishes the hosted repositories (apt, dnf, pacman and
+    # v0.17.0, which publishes the hosted repositories (apt, dnf, pacman and
     # flatpak in native-packages.yaml) when PUBLISH_HOSTED is true.
-    uses: crmne/native-packages/.github/workflows/package.yml@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
+    uses: crmne/native-packages/.github/workflows/package.yml@7291d6b20a6f94d31b12ef995ae524ce4a46b1af # v0.17.0
     with:
       targets: linux-amd64,linux-arm64
       version: ${{ inputs.version || needs.inputs.outputs.version }}
@@ -285,7 +292,8 @@ jobs:
   # The release as people install it: packaging/install.sh adds
   # pkgs.plenty.is, checks its key's fingerprint, and installs the package
   # the packaging job just published there, in clean containers. Only after
-  # a stable release that published to the repositories.
+  # a stable release that published to the repositories: the installer reads
+  # the stable channel, which a prerelease never reaches.
   repository:
     name: Install from pkgs.plenty.is (${{ matrix.os }}, ${{ matrix.image }})
     needs: packaging

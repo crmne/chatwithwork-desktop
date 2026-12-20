@@ -222,16 +222,46 @@ The background agent's opt-in crash reports ([docs/configuration.md](docs/config
 4. Once the release is published, update WinGet (below). For the first release with Plenty's package repository only, also `packaging/obs/submit.sh X.Y.Z --submit`: OBS's last version, which points its users at the repository (see "openSUSE").
 5. After the first release that publishes to pkgs.plenty.is, check that `flatpak remote-ls plenty` (after `flatpak remote-add --user --if-not-exists plenty https://pkgs.plenty.is/flatpak/plenty.flatpakrepo`) lists `com.chatwithwork.desktop`, that `packaging.yml`'s repository job passed, and, on an openSUSE machine with the Build Service's copy, that the one-line installer leaves `rpm -q --qf '%{VENDOR}\n' chatwithwork-desktop` saying `Plenty` before you remove `home_plenty`.
 
-`release.yml` checks the tag matches `Cargo.toml` and is on `main`, builds every target and the desktop app, signs what it has credentials for (the app bundle and its disk image are notarized and stapled too), attests the archives (`gh attestation verify <file> --repo crmne/chatwithwork-desktop`), and publishes the release with `checksums.txt` and the installers (see [Release assets](#release-assets)). Tags with a `-` (`v1.2.0-beta.1`) become draft prereleases and skip the package managers.
+`release.yml` checks the tag matches `Cargo.toml` and is on `main`, builds every target and the desktop app, signs what it has credentials for (the app bundle and its disk image are notarized and stapled too), attests the archives (`gh attestation verify <file> --repo crmne/chatwithwork-desktop`), and publishes the release with `checksums.txt` and the installers (see [Release assets](#release-assets)). Tags with a `-` (`v1.2.0-beta.1`) become prereleases, never latest; see [Prereleases](#prereleases).
 
-For a stable tag, `packaging.yml` then runs the shared [native-packages](https://github.com/crmne/native-packages/tree/v0.16.1) workflow: it downloads the Linux archives, verifies them against `checksums.txt`, builds and attaches the `.deb`, `.rpm`, Arch package, Flatpak and AppImage, renders every recipe with the published checksums, pushes the AUR and Homebrew ones when enabled, and publishes the packages to Plenty's repositories (below) when `PUBLISH_HOSTED` is true. Its `repository` job then installs the release from pkgs.plenty.is with `packaging/install.sh` in clean Debian, Ubuntu, Fedora, openSUSE and Arch containers (`packaging/test-install-repository.sh`). It attaches the rendered recipes too, as `chatwithwork-desktop-X.Y.Z-packaging.tar.xz`; `tidy-release` takes them off the release again, and they stay in the run's `native-packages` artifact.
+`packaging.yml` then runs the shared [native-packages](https://github.com/crmne/native-packages/tree/v0.17.0) workflow: it downloads the Linux archives, verifies them against `checksums.txt`, builds and attaches the `.deb`, `.rpm`, Arch package, Flatpak and AppImage, renders every recipe with the published checksums, pushes the AUR and Homebrew ones when enabled, and publishes the packages to Plenty's repositories (below) when `PUBLISH_HOSTED` is true. Its `repository` job then installs the release from pkgs.plenty.is with `packaging/install.sh` in clean Debian, Ubuntu, Fedora, openSUSE and Arch containers (`packaging/test-install-repository.sh`). It attaches the rendered recipes too, as `chatwithwork-desktop-X.Y.Z-packaging.tar.xz`; `tidy-release` takes them off the release again, and they stay in the run's `native-packages` artifact.
+
+### Prereleases
+
+A tag with a `-` (`v1.2.0-alpha.N`, `-beta.N`, `-rc.N`) runs the same workflows as a prerelease: everything is built, signed and notarized, and the GitHub release is published marked a prerelease, never latest, so the updater and `releases/latest/download/...` keep giving the stable release. Its notes are `packaging/release-notes/v1.2.0-beta.1.md` if committed, else one placeholder line.
+
+Its Linux packages are the `.deb`, `.rpm`, Arch package and AppImage, built from the same [`native-packages.yaml`](native-packages.yaml), attached to the prerelease under native-packages' names (`sign-appimages` runs for stable releases only, so they aren't renamed or added to `checksums.txt`), and, when `PUBLISH_HOSTED` is true, the first three are published to the **beta channel** of the repositories at pkgs.plenty.is. The beta channel is a repository of its own in each stable one's `beta/` folder (`apt/beta`, `rpm/beta`, `arch/beta`), named `plenty-beta` and signed with the same key (`beta: true` on `apt`, `dnf` and `pacman`). A stable release goes to the stable channel and then to the beta one, so beta always offers the newest release of either kind.
+
+Nobody gets a prerelease without asking: native-packages builds no Flatpak and renders no recipe for one, so the stable channel, the Flatpak repository, the AUR, the Homebrew tap, WinGet, the Nix flake and the stable download links never see it, and the `repository` job, which installs from the stable channel, is skipped. `packaging/install.sh` adds the stable repository only; a machine reads the beta one after adding it by hand:
+
+```sh
+# Debian, Ubuntu
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/plenty-beta.gpg https://pkgs.plenty.is/apt/beta/plenty-beta.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/plenty-beta.sources https://pkgs.plenty.is/apt/beta/plenty-beta.sources
+sudo apt update && sudo apt install chatwithwork-desktop
+
+# Fedora
+sudo curl -fsSLo /etc/yum.repos.d/plenty-beta.repo https://pkgs.plenty.is/rpm/beta/plenty-beta.repo
+sudo dnf install chatwithwork-desktop
+
+# Arch: [plenty-beta] goes above [plenty] in /etc/pacman.conf
+curl -fsSL https://pkgs.plenty.is/arch/beta/plenty-beta.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key B0B95BF2B3E883399AD408210F7B5D50F63E25E8
+printf '\n[plenty-beta]\nSigLevel = Required\nServer = https://pkgs.plenty.is/arch/beta/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu chatwithwork-desktop
+```
+
+The repositories are shared with Plenty's other apps. Every app that publishes there must use native-packages 0.16.1 or later, or its stable release indexes the beta RPMs into the stable repository.
+
+Delete a test prerelease with `gh release delete v1.2.0-beta.1 --cleanup-tag`. That leaves its packages in the beta repositories.
 
 ### Trying changes before a tag
 
 - `gh workflow run release.yml` builds and signs everything, uploading the files as workflow artifacts without publishing.
 - Any push or PR that touches packaging runs `packaging.yml` against the commit: static daemon and glibc GUI builds, `.deb`/`.rpm`/Arch packages, all recipes (with stand-ins for the macOS and Windows assets), and install tests on Ubuntu 24.04, Debian 13, Fedora 41 and latest, openSUSE Tumbleweed and Leap 16.0 (the `.rpm`), on amd64 and arm64, and Arch on amd64.
 - `CWW_PACKAGE=zapfast bash packaging/test-install-repository.sh debian:13-slim` runs the one-line installer against the live pkgs.plenty.is with another of its packages, before Chat with Work Desktop's is there.
-- Locally, with `gem install native-packages --version 0.16.1`, nFPM 2.47.0 and `bsdtar`:
+- Locally, with `gem install native-packages --version 0.17.0`, nFPM 2.47.0 and `bsdtar`:
 
   ```sh
   python3 packaging/test-packaging.py
@@ -328,7 +358,7 @@ FlatPark, the community Flatpak remote, packages releases from their download (e
 | Destination | How it's published | Needs |
 |---|---|---|
 | GitHub release (`.deb`, `.rpm`, Arch package, Flatpak, AppImage) | Automatic | Nothing |
-| Plenty's package repository, https://pkgs.plenty.is: apt, dnf (zypper reads it too), pacman and Flatpak, shared with ZapFast, Takt and Plenty's other apps under the name `plenty` | Automatic for stable releases when `PUBLISH_HOSTED=true` (`apt`, `dnf`, `pacman` and `flatpak.repository` in `native-packages.yaml`, each an R2 bucket prefix; apt, dnf and pacman keep the last five versions, the Flatpak repository only the newest) | `NATIVE_PACKAGES_GPG_KEY` (the repositories' OpenPGP key, fingerprint `B0B95BF2B3E883399AD408210F7B5D50F63E25E8`, armored secret key), `NATIVE_PACKAGES_GPG_PASSPHRASE` if it has one, and `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (an R2 token with Object Read & Write on the `pkgs` bucket alone) |
+| Plenty's package repository, https://pkgs.plenty.is: apt, dnf (zypper reads it too), pacman and Flatpak, shared with ZapFast, Takt and Plenty's other apps under the name `plenty` | Automatic when `PUBLISH_HOSTED=true`: stable releases to every repository, and to the beta channel of apt, dnf and pacman, which is all a prerelease reaches (`apt`, `dnf`, `pacman` and `flatpak.repository` in `native-packages.yaml`, each an R2 bucket prefix; apt, dnf and pacman keep the last five versions, the Flatpak repository only the newest) | `NATIVE_PACKAGES_GPG_KEY` (the repositories' OpenPGP key, fingerprint `B0B95BF2B3E883399AD408210F7B5D50F63E25E8`, armored secret key), `NATIVE_PACKAGES_GPG_PASSPHRASE` if it has one, and `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (an R2 token with Object Read & Write on the `pkgs` bucket alone) |
 | Homebrew, `crmne/homebrew-tap` `Formula/cww.rb` and `Casks/chat-with-work.rb` | Automatic when `PUBLISH_HOMEBREW=true` | `HOMEBREW_TAP_SSH_KEY` (a deploy key with write access to the tap only) or `HOMEBREW_TAP_GITHUB_TOKEN` |
 | AUR `chatwithwork-desktop`, `-bin`, `-git` | Automatic when `PUBLISH_AUR=true` | `AUR_SSH_KEY`, `AUR_KNOWN_HOSTS`, and the three AUR packages registered to that key (the publish step clones them, so a new package needs a first push by hand) |
 | WinGet, `ChatWithWork.Desktop` | By hand, below | A fork of `microsoft/winget-pkgs` |
