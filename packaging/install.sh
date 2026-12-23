@@ -285,7 +285,11 @@ gpgcheck=0
 gpgkey=file://$key_file
 EOF
   added
-  quiet $SUDO dnf install -y "$PACKAGE"
+  # dnf install leaves an installed package at its version, so running the
+  # installer again to update it takes an upgrade too. The repositories'
+  # lists are read again once, for both.
+  quiet $SUDO dnf install -y --refresh "$PACKAGE"
+  quiet $SUDO dnf upgrade -y "$PACKAGE"
   UPDATE="sudo dnf upgrade --refresh"
 }
 
