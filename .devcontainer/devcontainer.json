@@ -1,0 +1,11 @@
+{
+  "name": "Chat with Work Desktop",
+  "build": { "dockerfile": "Dockerfile" },
+  // As CI's Linux job: the scanner and printing tests fail, rather than
+  // skip, when SANE's test device or cupsd is missing.
+  "containerEnv": {
+    "SANE_CONFIG_DIR": "/etc/cww-sane.d",
+    "CWW_SCAN_REQUIRE_SANE": "1",
+    "CWW_PRINT_REQUIRE_CUPS": "1"
+  }
+}
