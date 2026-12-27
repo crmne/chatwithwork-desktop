@@ -107,7 +107,7 @@ async function signIn(): Promise<Page> {
   await expect.poll(async () => `${await popup.locator("#user-code").textContent()} ${await popup.locator("#account-problem").textContent()} ${server.log.join(",")}`, { timeout: 15_000 }).toMatch(/^BCDF-GHJK/);
   // The approval page opened in a tab of its own.
   await expect.poll(() => server.approvalPageSeen).toBe(true);
-  expect(server.pairing).toMatchObject({ platform: "browser", scope: "desktop:serve", client_version: "0.2.0" });
+  expect(server.pairing).toMatchObject({ platform: "browser", scope: "desktop:serve", client_version: "0.2.1" });
   expect(server.pairing!.name).toMatch(/^Chromium on (Linux|macOS|Windows)$/);
   server.approved = true;
   await expect.poll(() => server.subscribed, { timeout: 20_000 }).toBe(true);
