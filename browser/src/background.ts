@@ -252,6 +252,12 @@ async function runMethod(method: string, params: unknown, policy: Policy, viaDir
     }
     if (stopped() && method !== "engine_cancel") throw browserStopped();
     return result;
+  } catch (error) {
+    // Stop lets go of the tab while a call may still be asking it something,
+    // so the call can fail on that first ("not found", a page error): say it
+    // was stopped, unless the error tells what the action already did.
+    if (stopped() && method !== "engine_cancel" && !(error instanceof ToolError && error.afterAction)) throw browserStopped();
+    throw error;
   } finally {
     state.busy--;
     setTimeout(() => void refreshBadge(), 1500);
