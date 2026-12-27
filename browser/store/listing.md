@@ -82,7 +82,7 @@ Certify all three: not sold to third parties; not used or transferred for purpos
 >
 > 1. Install the extension, then press its icon in the toolbar to open its menu. It says "Not signed in".
 > 2. Press Sign in. A tab opens on chatwithwork.com showing a code, the same code as in the menu. Sign in there with the test account below and approve. The menu then says "Connected to" the test account's organization.
-> 3. In the menu, under Sites, type example.com and press Allow, then turn on Allow actions. The menu says Ready.
+> 3. In the menu, under Sites, type example.com and press Allow, then turn on Allow actions. The menu says On.
 > 4. On chatwithwork.com, in a new chat, ask: "Open example.com in my browser and tell me what the page says." The assistant asks to open the page (approve it). A tab opens in the background in a group named "Chat with Work", and the assistant reads it.
 > 5. Ask it to open a site that isn't allowed, such as wikipedia.org: it is refused.
 > 6. Press Stop in the menu: the next request is refused until you press Resume. Recent activity in the menu lists what ran, by site.

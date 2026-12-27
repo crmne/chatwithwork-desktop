@@ -11,6 +11,7 @@ import { focused } from "./positional.js";
 import { ToolError } from "./errors.js";
 import { sentFacts } from "./outcome.js";
 import { siteAllowed } from "./sites.js";
+import { inUse } from "./presence.js";
 
 interface Command { id: number; method: string; params?: Record<string, any>; sessionId?: string }
 interface Operation {
@@ -459,6 +460,7 @@ const command: Method = async (params) => {
   only(params, ["lease", "command"]);
   try {
     const op = operation(params);
+    inUse(op.tab);
     const value = params.command as Command;
     if (!value || typeof value !== "object" || !Number.isSafeInteger(value.id) || typeof value.method !== "string") fail("invalid_argument");
     only(value as unknown as Params, ["id", "method", "params", "sessionId"]);

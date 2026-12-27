@@ -11,7 +11,8 @@ const listener = () => ({ addListener: () => {} });
   tabs: { onRemoved: listener(), onCreated: listener(), onUpdated: listener() },
   downloads: { onCreated: listener() },
   debugger: { onEvent: listener(), onDetach: listener() },
-  runtime: { id: "ours" },
+  runtime: { id: "ours", onConnect: listener() },
+  tabGroups: { onUpdated: listener() },
 };
 const { INSTALL_KEY_GUARD } = await import("../src/changes.js");
 

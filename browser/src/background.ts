@@ -11,10 +11,11 @@ import { browserStopped, ToolError } from "./errors.js";
 import { groupTabs } from "./group.js";
 import { directUploadMethods, fileAccess, uploadMethods } from "./uploads.js";
 import { positionalMethods } from "./positional.js";
+import { present } from "./presence.js";
 import { cancelScript, scriptEvents, scriptMethods } from "./script.js";
 import { DirectConnection } from "./direct/connection.js";
 import { Limiter, limitsFrom } from "./direct/limits.js";
-import { applyChange, DEFAULTS, loadSettings, saveSettings, type Settings } from "./direct/settings.js";
+import { applyChange, DEFAULTS, loadSettings, policyOf, saveSettings, type Settings } from "./direct/settings.js";
 import { recent } from "./direct/audit.js";
 import { chatFiles } from "./direct/files.js";
 import type { Environment } from "./direct/tools.js";
@@ -34,7 +35,7 @@ const state = {
   policy: { sites: [], all_sites: false, blocked_sites: [], stopped: false, changes: false } as Policy,
   // The person pressed Stop in this extension.
   stopped: false,
-  // Calls in progress, for the badge.
+  // Calls in progress, for the icon's title.
   busy: 0,
 };
 
@@ -274,23 +275,30 @@ async function answer(method: string, params: unknown): Promise<{ result: unknow
 }
 
 
+// The icon's badge and the marks on the group's tabs say the same as the
+// menu: ON for as long as Chat with Work can use the browser, not only in
+// the moments it does.
 async function refreshBadge(): Promise<void> {
   const off = state.stopped || (mode === "direct" ? !settings.enabled : state.policy.stopped);
   const ready = mode === "direct" ? direct.snapshot().status === "connected" : state.native === "connected" && state.daemon === "connected";
-  let text = "";
-  let color = "#71717a";
-  let title = "Chat with Work";
+  const rules = mode === "direct" ? policyOf(settings, state.stopped) : state.policy;
+  const sites = rules.all_sites || rules.sites.length > 0;
+  present(ready && !off ? rules : null);
+  let text = "ON";
+  let color = "#16a34a";
+  let title = state.busy > 0 ? "Chat with Work is using a tab" : "Chat with Work is connected";
   if (off) {
     text = "OFF";
+    color = "#71717a";
     title = "Chat with Work: stopped";
   } else if (!ready) {
     text = "!";
     color = "#d97706";
     title = mode === "direct" ? "Chat with Work: not connected" : "Chat with Work: Chat with Work Desktop isn't connected";
-  } else if (state.busy > 0) {
-    text = "ON";
-    color = "#16a34a";
-    title = "Chat with Work is using a tab";
+  } else if (!sites) {
+    text = "!";
+    color = "#d97706";
+    title = "Chat with Work: no sites allowed yet";
   }
   await chrome.action.setBadgeText({ text }).catch(() => {});
   await chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});

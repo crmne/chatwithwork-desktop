@@ -200,9 +200,6 @@ test("a stalled screenshot's late cleanup can't show the indicator while the nex
       if (target.tabId === id && method === "Runtime.evaluate") {
         const expression = String(params?.expression ?? "");
         if (expression === "0" && !spy.release) throw new Error("held");
-        // The indicator's own removal a few seconds after the last call
-        // would hide what this checks.
-        if (expression.endsWith('("chat-with-work-indicator",false)')) return { result: {} };
         if (spy.captures === 1 && !spy.release && expression.includes(")(true,") && expression.includes("data-chat-with-work-capture")) {
           spy.release = true;
           await new Promise((done) => setTimeout(done, 5_000));

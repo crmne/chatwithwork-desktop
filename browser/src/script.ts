@@ -22,6 +22,7 @@ import { CLASSIFY_IN_PAGE, isSensitiveField } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { addToGroup, groupTabs, ourGroupIds, resolveTab } from "./group.js";
 import { siteAllowed } from "./sites.js";
+import { inUse } from "./presence.js";
 
 // Whether a context announced to the script may be its: a page's own world
 // or one the script made, on an allowed site or an opaque origin (no site's
@@ -624,6 +625,7 @@ const command: Method = async (params: Params, policy: Policy) => {
   const cmd = params.command as Command;
   if (!run || run.lease !== params.lease || run.closing || !cmd || typeof cmd.method !== "string") throw new ToolError("not_found", "the script ended");
   run.policy = policy;
+  for (const tabId of run.tabs.keys()) inUse(tabId);
   const answer = answerCommand(run, cmd, policy);
   run.inflight.add(answer);
   try { return await answer; } finally { run.inflight.delete(answer); }

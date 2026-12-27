@@ -21,7 +21,7 @@ import { callOn, cleanUp, evaluateInContext, isolatedContext, relatedNode, send,
 import { isSensitiveField, plainClickable, purchaseReason, submitReason, type ElementFacts } from "./classify.js";
 import { ToolError } from "./errors.js";
 import { openInGroup, resolveTab } from "./group.js";
-import { indicate } from "./page.js";
+import { indicate } from "./presence.js";
 import { ACTIVATION_SURFACE, candidatePoints, guardStatus, HIT_TARGET, INSTALL_POINTER_GUARD, LABEL_AT, LABEL_COUNT, LABEL_DESCENDANT_AT_POINT, OVERLAY_CONTROL_AT, POINTER_STATE, SCROLL_TARGET, visiblePoint, type Point, type PointerState } from "./pointer.js";
 import { rememberRef } from "./engine-refs.js";
 import { fileName, hostOfUrl, siteAllowed } from "./sites.js";

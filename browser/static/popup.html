@@ -24,9 +24,9 @@
     font: 14px/1.45 Geist, system-ui, -apple-system, "Segoe UI", sans-serif; }
   header { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
   header img { width: 24px; height: 24px; }
-  header h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  header h1 { margin: 0; flex: 1; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
   section { padding: 12px 16px; border-bottom: 1px solid var(--line); }
-  .state { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+  .state { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-muted); flex: none; }
   .state--positive .dot { background: var(--positive); }
   .state--attention .dot { background: var(--attention); }
@@ -43,6 +43,12 @@
   button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   [hidden] { display: none !important; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 13px; }
+  /* What's shared, a line each: its name, and what it is on the right. */
+  .fact { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; font-size: 13px; }
+  .fact > :first-child { color: var(--ink-muted); flex: none; }
+  .fact > :last-child { text-align: right; min-width: 0; }
+  .fact li { padding: 0; }
+  .fact button { padding: 0; border: none; background: none; text-decoration: underline; text-underline-offset: 3px; }
   .row small { display: block; color: var(--ink-muted); font-size: 12px; }
   input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ink); flex: none; }
   input[type=text], select { font: inherit; font-size: 13px; width: 100%; padding: 5px 8px; border-radius: 8px;
@@ -60,14 +66,14 @@
 <header>
   <img src="icons/icon-48.png" alt="">
   <h1>Chat with Work</h1>
-</header>
-<section>
   <div id="state" class="state"><span class="dot"></span><span id="state-text">Checking…</span></div>
-  <p id="state-detail"></p>
+</header>
+<section id="problem" hidden>
+  <p id="state-detail" style="margin:0"></p>
 </section>
 <section id="account" hidden>
   <div id="signed-out" hidden>
-    <p style="margin:0">Sign in to let Chat with Work use this browser. Without Chat with Work Desktop, nothing else to install.</p>
+    <p style="margin:0">Sign in to let Chat with Work use this browser.</p>
     <p><button id="sign-in">Sign in</button></p>
     <details id="server-box"><summary class="label" style="cursor:pointer;margin-top:8px">Server</summary>
       <div class="add"><input type="text" id="server" spellcheck="false" aria-label="Server address"><button id="server-save">Save</button></div>
@@ -85,25 +91,15 @@
   <p id="account-problem" class="error"></p>
 </section>
 <section id="switches" hidden>
-  <p class="label">This browser</p>
   <label class="row"><span>Use this browser</span><input type="checkbox" id="enabled"></label>
   <label class="row"><span>Allow actions<small>Open, click, type, choose</small></span><input type="checkbox" id="changes"></label>
   <label class="row"><span>Ask before actions<small>Payments and uploads always ask</small></span><input type="checkbox" id="ask"></label>
   <label class="row"><span>Let bots use it<small>On the same sites, always asking</small></span><input type="checkbox" id="bots"></label>
 </section>
-<section>
-  <p class="label">Its tab group</p>
-  <p id="tabs" style="margin:0"></p>
-</section>
-<section id="uploads" hidden>
-  <p class="label">Uploads</p>
-  <p style="margin:0">To upload files, turn on “Allow access to file URLs” on this extension’s Details page.</p>
-  <p><button id="file-access">Open Details</button></p>
-</section>
-<section id="desktop-sites">
-  <p class="label">Sites</p>
-  <ul id="sites"></ul>
-  <p>Change them in Chat with Work Desktop’s Browser settings.</p>
+<section id="facts" hidden>
+  <div class="fact" id="desktop-sites"><span>Sites</span><ul id="sites"></ul></div>
+  <div class="fact"><span>Tabs</span><span id="tabs"></span></div>
+  <div class="fact" id="uploads" hidden><span>Uploads</span><button id="file-access" title="Turn on “Allow access to file URLs” on the page that opens">Allow file access</button></div>
 </section>
 <section id="direct-sites" hidden>
   <p class="label">Sites</p>

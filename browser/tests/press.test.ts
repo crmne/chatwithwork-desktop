@@ -17,14 +17,14 @@ const removed: ((tabId: number) => void)[] = [];
 
 const listener = () => ({ addListener: () => {} });
 (globalThis as unknown as { chrome: unknown }).chrome = {
-  runtime: { id: "ours" },
+  runtime: { id: "ours", onConnect: listener() },
   tabs: {
     onRemoved: { addListener: (fn: (tabId: number) => void) => removed.push(fn) },
     onCreated: listener(), onUpdated: listener(),
     get: async (tabId: number) => ({ id: tabId, groupId: 1, url: "https://shop.example/" }),
     query: async () => [{ id: TAB, groupId: 1, url: "https://shop.example/" }],
   },
-  tabGroups: { query: async () => [{ id: 1, title: "Chat with Work" }] },
+  tabGroups: { onUpdated: listener(), query: async () => [{ id: 1, title: "Chat with Work" }] },
   downloads: { onCreated: listener() },
   scripting: { executeScript: async () => [{ result: 0 }] },
   dom: {},

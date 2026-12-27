@@ -14,9 +14,9 @@ let resultFails = false;
 
 const listener = () => ({ addListener: () => {} });
 (globalThis as unknown as { chrome: unknown }).chrome = {
-  runtime: { id: "ours" },
+  runtime: { id: "ours", onConnect: listener() },
   tabs: { onRemoved: listener(), onCreated: listener(), onUpdated: listener() },
-  tabGroups: { query: async () => [] },
+  tabGroups: { onUpdated: listener(), query: async () => [] },
   downloads: { onCreated: listener() },
   debugger: {
     attach: async () => {},

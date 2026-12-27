@@ -139,7 +139,7 @@ test("signs in from its menu, connects with its proof as subprotocols, and serve
   await popup.locator("#allow-input").fill(site.origin);
   await popup.locator("#allow").click();
   await popup.locator("#changes").check();
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On");
   tools = (await server.request("tools/list")).result.tools.map((tool: { name: string }) => tool.name);
   expect(tools).toContain("browser_click");
   expect(tools).toContain("browser_upload");
@@ -189,7 +189,7 @@ test("uploads come from the chat's files and downloads go into them, each throug
   await popup.locator("#allow-input").fill(site.origin);
   await popup.locator("#allow").click();
   await popup.locator("#changes").check();
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On");
 
   const opened = await server.call("browser_open", { url: `${site.origin}/form` });
   const tab = opened.structuredContent.tab;
@@ -295,7 +295,7 @@ test("past the call's deadline, an upload stops before the page gets the files, 
   await popup.locator("#allow-input").fill(site.origin);
   await popup.locator("#allow").click();
   await popup.locator("#changes").check();
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On");
 
   const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
   await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
@@ -328,7 +328,7 @@ test("Desktop taking over while an upload is handed over keeps the files from th
   await popup.locator("#allow-input").fill(site.origin);
   await popup.locator("#allow").click();
   await popup.locator("#changes").check();
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On");
 
   const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
   await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");
@@ -359,7 +359,8 @@ process.stdin.resume();
   // Desktop's taking over closes the extension's own connection, so this
   // call may never be answered.
   void server.call("browser_upload", { tab, ref, files: ["hello.txt"], chat_files: [{ ...file, transfer: "grant-taken" }] }).catch(() => {});
-  await expect(popup.locator("#state-text")).toHaveText("Chat with Work Desktop isn't running", { timeout: 15_000 });
+  await expect(popup.locator("#state-text")).toHaveText("Not connected", { timeout: 15_000 });
+  await expect(popup.locator("#state-detail")).toHaveText("Open Chat with Work Desktop.");
   // Long enough for every step left to have run, had it gone on.
   await new Promise((resolve) => setTimeout(resolve, 15_000));
   await page.evaluate("clearInterval(window.timer)");
@@ -372,7 +373,7 @@ test("a site taken off the list while an upload is handed over keeps the files f
   await popup.locator("#allow-input").fill(site.origin);
   await popup.locator("#allow").click();
   await popup.locator("#changes").check();
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On");
 
   const tab = (await server.call("browser_open", { url: `${site.origin}/slow-form` })).structuredContent.tab;
   await expect.poll(async () => (await server.call("browser_read", { tab })).structuredContent?.text ?? "", { timeout: 15_000 }).toContain("Attach");

@@ -231,13 +231,13 @@ test("the computer's kill switch refuses every call", async () => {
 test("Stop in the extension's menu refuses every call until Resume", async () => {
   const popup = await setup.context.newPage();
   await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On, reading only");
   await popup.click("#stop");
   await expect(popup.locator("#state-text")).toHaveText("Stopped");
   await setup.daemon.waitForEvent((e) => e.event === "state" && e.stopped === true);
   expect((await setup.daemon.call("tabs")).error?.code).toBe("browser_stopped");
   await popup.click("#resume");
-  await expect(popup.locator("#state-text")).toHaveText("Ready");
+  await expect(popup.locator("#state-text")).toHaveText("On, reading only");
   expect((await setup.daemon.call("tabs")).error).toBeUndefined();
   await popup.close();
 });

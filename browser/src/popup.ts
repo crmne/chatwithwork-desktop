@@ -28,61 +28,59 @@ const $ = (id: string) => document.getElementById(id)!;
 
 let current: PopupState | null = null;
 
+// How it stands, in a word or two beside the name, the same as the icon's
+// badge. Only what the person has to do about it gets a sentence.
+function show(tone: "positive" | "attention" | "negative", text: string, detail = ""): void {
+  $("state").className = `state state--${tone}`;
+  $("state-text").textContent = text;
+  $("state-detail").textContent = detail;
+  $("problem").hidden = !detail;
+}
+
+function showTabs(state: PopupState): void {
+  $("tabs").textContent = state.tabs ? `${state.tabs} open` : "None open";
+}
+
+// The rest are in Chat with Work Desktop's settings, where they're changed.
+const SITES_SHOWN = 5;
+
+function siteNames(state: PopupState): string[] {
+  const allowed = state.all_sites ? ["All sites"] : state.sites.length ? state.sites : ["None yet"];
+  const names = [...allowed, ...(state.blocked_sites ?? []).map((site) => `Not ${site}`)];
+  if (names.length <= SITES_SHOWN) return names;
+  return [...names.slice(0, SITES_SHOWN - 1), `and ${names.length - SITES_SHOWN + 1} more`];
+}
+
 function render(state: PopupState): void {
   current = state;
   if (state.mode === "direct") return renderDirect(state);
   for (const id of ["account", "switches", "direct-sites", "activity-box", "sign-out"]) $(id).hidden = true;
   $("desktop-sites").hidden = false;
-  const box = $("state");
-  let tone = "positive";
-  let text = "Ready";
-  let detail = state.changes
-    ? "Chat with Work can read and act in its tab group, on permitted sites."
-    : "Chat with Work can read the tabs in its tab group, on the sites below.";
+  const connected = state.native === "connected" && state.daemon === "connected";
   if (state.stopped) {
-    tone = "negative";
-    text = "Stopped";
-    detail = "Chat with Work can't use the browser until you resume it.";
+    show("negative", "Stopped");
   } else if (state.stoppedOnComputer) {
-    tone = "negative";
-    text = "Stopped on this computer";
-    detail = "Resume it from Chat with Work Desktop's menu, or with cww browser resume.";
+    show("negative", "Stopped", "Resume it in Chat with Work Desktop.");
   } else if (state.native !== "connected") {
-    tone = "attention";
-    text = "Chat with Work Desktop isn't installed";
-    detail = "Install Chat with Work Desktop, then turn on the browser in its settings.";
+    show("attention", "Not connected", "Install Chat with Work Desktop, then turn on the browser in its settings.");
   } else if (state.daemon === "not_running") {
-    tone = "attention";
-    text = "Chat with Work Desktop isn't running";
-    detail = "Open Chat with Work Desktop, or start it with cww daemon install.";
+    show("attention", "Not connected", "Open Chat with Work Desktop.");
   } else if (state.daemon === "refused") {
-    tone = "negative";
-    text = "Not turned on";
-    detail = state.error || "Turn on the browser in Chat with Work Desktop's settings.";
-  } else if (state.daemon !== "connected") {
-    tone = "attention";
-    text = "Connecting…";
-    detail = "";
+    show("negative", "Not turned on", state.error || "Turn on the browser in Chat with Work Desktop's settings.");
+  } else if (!connected) {
+    show("attention", "Connecting…");
   } else if (!state.all_sites && state.sites.length === 0) {
-    tone = "attention";
-    text = "No sites allowed yet";
-    detail = "Allow the sites Chat with Work may use in Chat with Work Desktop's settings.";
+    show("attention", "No sites yet", "Allow some in Chat with Work Desktop's settings.");
+  } else {
+    show("positive", state.changes ? "On" : "On, reading only");
   }
-  box.className = `state state--${tone}`;
-  $("state-text").textContent = text;
-  $("state-detail").textContent = detail;
-  $("tabs").textContent =
-    state.tabs === 0
-      ? "No tabs yet. Chat with Work opens its tabs in its own group. Drag a tab in to share it."
-      : `${state.tabs} ${state.tabs === 1 ? "tab" : "tabs"} in the “Chat with Work” group.`;
-  const list = $("sites");
-  list.replaceChildren(
-    ...(state.all_sites ? ["All sites", ...(state.blocked_sites ?? []).map((site) => `Blocked: ${site}`)] : [...(state.sites.length ? state.sites : ["None yet"]), ...(state.blocked_sites ?? []).map((site) => `Blocked: ${site}`)]).map((site) => {
-      const item = document.createElement("li");
-      item.textContent = site;
-      return item;
-    }),
-  );
+  $("facts").hidden = !connected;
+  $("sites").replaceChildren(...siteNames(state).map((site) => {
+    const item = document.createElement("li");
+    item.textContent = site;
+    return item;
+  }));
+  showTabs(state);
   // Uploads need the browser's file access switch, which only the person
   // can turn on.
   $("uploads").hidden = !state.changes || state.fileAccess !== false;
@@ -115,30 +113,25 @@ function renderDirect(state: PopupState): void {
   $("activity-box").hidden = !signedIn || !state.audit?.length;
   $("sign-out").hidden = !signedIn;
 
-  let tone = "positive";
-  let text = "Ready";
-  let detail = settings.changes ? "Chat with Work can read and act in its tab group, on the sites below." : "Chat with Work can read the tabs in its tab group, on the sites below.";
   if (direct.status === "signed_out" || direct.status === "unsupported") {
-    tone = "attention"; text = "Not signed in"; detail = "";
+    show("attention", "Not signed in");
   } else if (direct.status === "pairing") {
-    tone = "attention"; text = "Waiting for approval"; detail = "";
+    show("attention", "Waiting for approval");
   } else if (state.stopped) {
-    tone = "negative"; text = "Stopped"; detail = "Chat with Work can't use the browser until you resume it.";
+    show("negative", "Stopped");
   } else if (!settings.enabled) {
-    tone = "negative"; text = "Off"; detail = "Turn on Use this browser to let Chat with Work use it.";
+    show("negative", "Off");
   } else if (direct.status === "unavailable") {
-    tone = "negative"; text = "Turned off by your organization"; detail = direct.message;
+    show("negative", "Turned off", direct.message || "Your organization turned it off.");
   } else if (direct.status !== "connected") {
-    tone = "attention"; text = direct.status === "connecting" ? "Connecting…" : "Offline"; detail = direct.message;
+    show("attention", direct.status === "connecting" ? "Connecting…" : "Offline", direct.message);
   } else if (!settings.all_sites && settings.sites.length === 0) {
-    tone = "attention"; text = "No sites allowed yet"; detail = "Allow the sites Chat with Work may use below.";
+    show("attention", "No sites yet", "Allow the sites Chat with Work may use below.");
+  } else {
+    show("positive", settings.changes ? "On" : "On, reading only");
   }
-  $("state").className = `state state--${tone}`;
-  $("state-text").textContent = text;
-  $("state-detail").textContent = detail;
-  $("tabs").textContent = state.tabs === 0
-    ? "No tabs yet. Chat with Work opens its tabs in its own group. Drag a tab in to share it."
-    : `${state.tabs} ${state.tabs === 1 ? "tab" : "tabs"} in the “Chat with Work” group.`;
+  $("facts").hidden = !signedIn;
+  showTabs(state);
 
   for (const key of ["enabled", "changes", "ask", "bots"] as const) {
     const box = $(key) as HTMLInputElement;

@@ -231,15 +231,16 @@ test("the daemon serves the extension, and its kill switch reaches it", async ()
 
     const popup = await context.newPage();
     await popup.goto(`chrome-extension://${EXTENSION_ID}/popup.html`);
-    await expect(popup.locator("#state-text")).toHaveText("Ready");
+    await expect(popup.locator("#state-text")).toHaveText("On, reading only");
     await expect(popup.locator("#sites li")).toHaveText(["github.com"]);
 
     cww("browser", "stop");
     await popup.reload();
-    await expect(popup.locator("#state-text")).toHaveText("Stopped on this computer");
+    await expect(popup.locator("#state-text")).toHaveText("Stopped");
+    await expect(popup.locator("#state-detail")).toHaveText("Resume it in Chat with Work Desktop.");
     cww("browser", "resume");
     await popup.reload();
-    await expect(popup.locator("#state-text")).toHaveText("Ready");
+    await expect(popup.locator("#state-text")).toHaveText("On, reading only");
 
     // Stop in the extension shows in the daemon's status.
     await popup.click("#stop");
