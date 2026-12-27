@@ -56,6 +56,10 @@ pub struct Plan {
     /// Trusted installed code only: exact executable and its immutable
     /// module directory. Never a shared folder or writable CWW state.
     pub helper: Option<(PathBuf, PathBuf)>,
+    /// Shared folders that didn't exist when the process was confined.
+    /// Landlock attaches a rule to a folder that exists, so the process
+    /// can't read one made later: a new worker has to start for it.
+    pub missing: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -76,9 +80,48 @@ impl Plan {
             socket: paths.socket_path(),
             keychain,
             helper: None,
+            missing: Vec::new(),
         }
     }
 
+    /// Note the shared folders that don't exist now, which the sandbox
+    /// can't give this process (Landlock only: Seatbelt's rules name paths,
+    /// which a folder made later still matches).
+    pub fn note_missing(mut self) -> Self {
+        if cfg!(target_os = "linux") {
+            self.missing = self
+                .roots
+                .iter()
+                .chain(&self.writable)
+                .filter(|p| !p.exists())
+                .cloned()
+                .collect();
+            self.missing.sort();
+            self.missing.dedup();
+        }
+        self
+    }
+
+    /// Whether this process has the rights a shared folder at `path`
+    /// needs, as it is now: read, and change too when `writable`, from a
+    /// folder the sandbox gave it; or there's no folder there (missing,
+    /// or something else), which no new worker would change.
+    pub fn grants(&self, path: &std::path::Path, writable: bool) -> bool {
+        let given = |allowed: &&PathBuf| !self.missing.contains(allowed);
+        !path.is_dir()
+            || if writable {
+                self.writable
+                    .iter()
+                    .filter(given)
+                    .any(|a| path.starts_with(a))
+            } else {
+                self.roots
+                    .iter()
+                    .chain(&self.writable)
+                    .filter(given)
+                    .any(|a| path.starts_with(a))
+            }
+    }
     pub fn with_helper(mut self, executable: PathBuf, modules: PathBuf) -> Self {
         self.helper = Some((executable, modules));
         self
@@ -118,6 +161,10 @@ impl Plan {
             && roots
                 .iter()
                 .all(|root| self.roots.iter().any(|allowed| root.starts_with(allowed)))
+            // A folder made since this process was confined needs a new one.
+            && roots
+                .iter()
+                .all(|root| self.grants(root, writable.contains(root)))
     }
 }
 
@@ -160,12 +207,20 @@ pub fn disabled(reason: &str) {
 
 /// Confine this process. Must run before any other thread starts.
 pub fn confine(plan: Plan) -> Status {
+    let plan = plan.note_missing();
     // Read the system's watch quota while /proc/sys is still readable: the
     // confined daemon can't, and would guess too high.
     let _ = crate::reader::watch::default_limit();
     // And this computer's memory, for commands' default memory limit.
     let _ = crate::config::default_command_memory_mb();
     let status = sys::confine(&plan);
+    // And the ones gone while the rules were made, which got none either.
+    let mut plan = plan;
+    let before = std::mem::take(&mut plan.missing);
+    plan = plan.note_missing();
+    plan.missing.extend(before);
+    plan.missing.sort();
+    plan.missing.dedup();
     let _ = PLAN.set(plan);
     let _ = STATUS.set(status.clone());
     status
@@ -535,6 +590,66 @@ mod sys {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_made_after_confining_needs_a_new_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (here, later) = (base.join("here"), base.join("bots/solco"));
+        std::fs::create_dir_all(&here).unwrap();
+        let nested = here.join("made-later");
+        let roots = vec![here.clone(), later.clone(), nested.clone()];
+        let plan = Plan {
+            roots: roots.clone(),
+            ..Plan::default()
+        }
+        .note_missing();
+        // Still missing: nothing to read, no restart.
+        assert!(plan.covers(&roots, &[]));
+        std::fs::create_dir_all(&later).unwrap();
+        assert!(!plan.grants(&later, false));
+        assert!(!plan.covers(&roots, &[]));
+        // A folder made inside one the sandbox gave is readable already.
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(plan.grants(&nested, false));
+        assert!(plan.covers(&[here, nested], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_where_a_folder_was_missing_needs_no_new_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let later = tmp.path().canonicalize().unwrap().join("later");
+        let plan = Plan {
+            roots: vec![later.clone()],
+            ..Plan::default()
+        }
+        .note_missing();
+        std::fs::write(&later, "x").unwrap();
+        assert!(plan.covers(&[later], &[]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_allows_changes_needs_write_rights_not_just_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let shared = base.join("shared");
+        let work = shared.join("work");
+        std::fs::create_dir_all(&shared).unwrap();
+        let plan = Plan {
+            roots: vec![shared.clone(), work.clone()],
+            ..Plan::default()
+        }
+        .with_changes(vec![work.clone()], Vec::new())
+        .note_missing();
+        std::fs::create_dir_all(&work).unwrap();
+        // Readable through `shared`, but its write rights were never given.
+        assert!(plan.grants(&work, false));
+        assert!(!plan.grants(&work, true));
+        assert!(!plan.covers(&[shared, work.clone()], &[work]));
+    }
+
     #[test]
     fn seatbelt_helper_grant_is_one_executable_and_read_only_modules() {
         let plan = Plan::default().with_helper(
@@ -699,6 +814,7 @@ mod tests {
             socket: "/Users/u/.local/state/cww/cww.sock".into(),
             keychain: true,
             helper: None,
+            missing: Vec::new(),
         };
         let profile = seatbelt::profile(&plan);
         assert!(profile.contains(r#"(subpath "/Users/u/My \"odd\" folder")"#));
